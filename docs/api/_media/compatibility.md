@@ -2,7 +2,7 @@
 
 **Verdict: compatible as-is with OpenCode 2.4.2.** One type-only narrowing in `src/host/v2-hooks.ts` was required by 2.4.2's wider `SessionRequest.messages` type; no runtime behavior changed.
 
-Forge requires OpenCode `>=2.2.2` (`engines.opencode`) and is verified against `2.4.2`. The floor is the version whose `session.hook('experimental.idle')` Forge registers to track background work, so older hosts are not supported.
+Forge requires OpenCode `>=2.4.0` (`engines.opencode`) and is verified against `2.4.2`. The floor is the first release whose tool options accept `codemode: { pinned }`, which Forge uses to pin its tools in the Code Mode catalog; it also covers `session.hook('experimental.idle')` (2.2.2), which Forge registers to track background work. Older hosts are not supported.
 
 `VERIFIED_OPENCODE_VERSION` in `src/constants/plugin.ts` is the single source of truth for the verified version. `test/constants/plugin.test.ts` fails when it drifts from the `@opencode/plugin` and `@opencode/client` pins, from the `README.md` claim, or from this document.
 
@@ -14,7 +14,7 @@ Forge requires OpenCode `>=2.2.2` (`engines.opencode`) and is verified against `
 | `@opencode/client` | `2.4.2` (devDependency) | `V2Event` union consumed by `src/host/v2-events.ts`. |
 | `@opentui/core` | `0.9.9` (devDependency) | Renderer the host provides to TUI plugins. |
 | `@opentui/solid` | `0.9.9` (devDependency) | JSX runtime for `src/tui.tsx`. |
-| `engines.opencode` | `>=2.2.2` | Supported floor, required for `session.hook('experimental.idle')`. |
+| `engines.opencode` | `>=2.4.0` | Supported floor, required for `codemode: { pinned }` tool options and `session.hook('experimental.idle')`. |
 | `peerDependencies` on `@opentui/*` | `>=0.1.105` | Published range, deliberately looser than the dev pin. |
 
 `@opencode/plugin@2.4.2` declares optional peers on `@opentui/core` and `@opentui/solid` at `>=0.8.0`. Because they are optional peers, the looser published `>=0.1.105` range still installs; the TUI surface is only verified at `0.9.9`, the version `@opencode/plugin@2.4.2` is built against and the one the dev pins use.
@@ -29,7 +29,7 @@ Forge requires OpenCode `>=2.2.2` (`engines.opencode`) and is verified against `
 | TUI plugin (`src/tui.tsx`, `@opentui` 0.9.9 provided by the host) | `cli.json` directory entry resolution and TUI plugin setup | TUI load probe: palette search for `sandbox` lists "Sandbox settings", "Toggle sandbox", and "Build sandbox template" in group `Forge`; no error naming forge, `@opentui`, or `solid` | Pass (load only; see *Not verified*) |
 | RPC (`FORGE_RPC`, `src/client/v2-workspaces.ts`) | `Plugin.Context` RPC/workspace types used by the TUI client | `pnpm typecheck` against `@opencode/plugin@2.4.2`; types only, no runtime contract | Pass |
 | Client types (`@opencode/client` `V2Event`) | Event union and `location` shape used by normalization and ownership | `pnpm typecheck`; event probe confirmed every observed type is in the union | Pass |
-| Code Mode tool options (`registerForgeToolsV2`) | Non-phase tools register with `codemode: { pinned: true }`; `loop-handoff` and `loop-complete` with `codemode: false` | `pnpm typecheck` against `@opencode/plugin@2.4.2`; OpenCode source: `Tool.Options.codemode` accepts `{ pinned }` from 2.4.0, while 2.2.x and 2.3.x read pinning only from the top-level `pinned` and place every tool whose `codemode` is not `false` in Code Mode | Pass on 2.4.x; on 2.2.x and 2.3.x the tools stay in Code Mode unpinned, reachable through `search` |
+| Code Mode tool options (`registerForgeToolsV2`) | Non-phase tools register with `codemode: { pinned: true }`; `loop-handoff` and `loop-complete` with `codemode: false` | `pnpm typecheck` against `@opencode/plugin@2.4.2`; OpenCode source: `Tool.Options.codemode` accepts `{ pinned }` from 2.4.0; 2.2.x and 2.3.x read pinning only from the top-level `pinned`, which is why the floor is 2.4.0 | Pass |
 | TUI dashboard (`src/tui/dashboard/`) | Renders through the TUI plugin surface and reads only `FORGE_RPC`; store, view model, and machine diagram unit-tested | `pnpm test --project node test/tui` | Pass (logic only; see *Not verified*) |
 | Sandbox (`msb`) | Not exercised by these probes | `msb` runtime only; `pnpm test` covers the TypeScript facade | Not exercised |
 

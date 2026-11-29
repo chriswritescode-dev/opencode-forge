@@ -24,7 +24,7 @@
 pnpm add opencode-forge
 ```
 
-Forge requires OpenCode 2.2.2 or newer (`engines.opencode` is `>=2.2.2`) and is verified on OpenCode 2.4.2; see [OpenCode Compatibility](_media/compatibility.md).
+Forge requires OpenCode 2.4.0 or newer (`engines.opencode` is `>=2.4.0`) and is verified on OpenCode 2.4.2; see [OpenCode Compatibility](_media/compatibility.md).
 
 ### Install
 
