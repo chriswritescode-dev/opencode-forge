@@ -344,6 +344,7 @@ export async function registerForgeHooksV2(
     const userIndex = findLastIndex(event.messages, (message) => message.role === 'user')
     if (userIndex === -1) return
     const message = event.messages[userIndex]
+    if (message.role !== 'user') return
     event.messages[userIndex] = { ...message, content: [...message.content, { type: 'text', text: reminder }] }
   })
 
