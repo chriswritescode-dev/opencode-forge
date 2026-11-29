@@ -1,8 +1,8 @@
 # OpenCode Compatibility
 
-**Verdict: compatible as-is with OpenCode 2.2.2.** No Forge source change was required for this release.
+**Verdict: compatible as-is with OpenCode 2.4.2.** One type-only narrowing in `src/host/v2-hooks.ts` was required by 2.4.2's wider `SessionRequest.messages` type; no runtime behavior changed.
 
-Forge requires OpenCode `>=2.2.2` (`engines.opencode`) and is verified against `2.2.2`. The floor is the version whose `session.hook('experimental.idle')` Forge registers to track background work, so older hosts are not supported.
+Forge requires OpenCode `>=2.2.2` (`engines.opencode`) and is verified against `2.4.2`. The floor is the version whose `session.hook('experimental.idle')` Forge registers to track background work, so older hosts are not supported.
 
 `VERIFIED_OPENCODE_VERSION` in `src/constants/plugin.ts` is the single source of truth for the verified version. `test/constants/plugin.test.ts` fails when it drifts from the `@opencode/plugin` and `@opencode/client` pins, from the `README.md` claim, or from this document.
 
@@ -10,24 +10,24 @@ Forge requires OpenCode `>=2.2.2` (`engines.opencode`) and is verified against `
 
 | Package | Pin | Why |
 | --- | --- | --- |
-| `@opencode/plugin` | `2.2.2` (dependency) | Types for `define`, `Plugin.Context`, `shell.hook`, TUI slots and keymaps. |
-| `@opencode/client` | `2.2.2` (devDependency) | `V2Event` union consumed by `src/host/v2-events.ts`. |
-| `@opentui/core` | `0.7.0` (devDependency) | Renderer the host provides to TUI plugins. |
-| `@opentui/solid` | `0.7.0` (devDependency) | JSX runtime for `src/tui.tsx`. |
+| `@opencode/plugin` | `2.4.2` (dependency) | Types for `define`, `Plugin.Context`, `shell.hook`, TUI slots and keymaps. |
+| `@opencode/client` | `2.4.2` (devDependency) | `V2Event` union consumed by `src/host/v2-events.ts`. |
+| `@opentui/core` | `0.9.9` (devDependency) | Renderer the host provides to TUI plugins. |
+| `@opentui/solid` | `0.9.9` (devDependency) | JSX runtime for `src/tui.tsx`. |
 | `engines.opencode` | `>=2.2.2` | Supported floor, required for `session.hook('experimental.idle')`. |
 | `peerDependencies` on `@opentui/*` | `>=0.1.105` | Published range, deliberately looser than the dev pin. |
 
-`@opencode/plugin@2.2.2` declares optional peers on `@opentui/core` and `@opentui/solid` pinned exactly to `0.7.0`. Because they are optional peers, the looser published `>=0.1.105` range still installs; the TUI surface is only verified at `0.7.0`, which is what the host ships.
+`@opencode/plugin@2.4.2` declares optional peers on `@opentui/core` and `@opentui/solid` at `>=0.8.0`. Because they are optional peers, the looser published `>=0.1.105` range still installs; the TUI surface is only verified at `0.9.9`, the version `@opencode/plugin@2.4.2` is built against and the one the dev pins use.
 
 ## Verified surfaces
 
 | Surface | What was checked | Evidence | Result |
 | --- | --- | --- | --- |
-| Server plugin API (`src/index.ts`, `src/host/v2.ts`) | `define` from `@opencode/plugin/promise/plugin`, plugin init through `setupForgeV2`, process-wide tool registration (`registerForgeToolsV2`), `shell.hook('create.before')` typing | `pnpm build` + load probe: `msg="loading plugin"` for `opencode-forge.js`, five Forge agents in `opencode debug agents`, `forge.db` created, no `level=ERROR`/`level=WARN` | Pass |
-| Event stream (`src/host/v2-events.ts`) | Whether 2.2.2 publishes `session.status` / `session.idle`, and whether `session.execution.*` still brackets a turn | Event probe: **0** `session.status` and **0** `session.idle` events; `session.execution.started` and `session.execution.succeeded` once per run | Pass — the existing drops in `normalizeV2Event` are still required |
-| Per-location delivery (`createV2SessionOwnership`) | Whether a location's plugin instance still receives another location's session events | Two locations in one server: the `proj` instance received `session.execution.started`/`succeeded` for the session created in the `wt` worktree | Pass — per-location filtering is still required |
-| TUI plugin (`src/tui.tsx`, `@opentui` 0.7.0 provided by the host) | `cli.json` directory entry resolution and TUI plugin setup | TUI load probe: palette search for `sandbox` lists "Toggle sandbox" and "Build sandbox template" in group `Forge`; no error naming forge, `@opentui`, or `solid` | Pass (load only; see *Not verified*) |
-| RPC (`FORGE_RPC`, `src/client/v2-workspaces.ts`) | `Plugin.Context` RPC/workspace types used by the TUI client | `pnpm typecheck` against `@opencode/plugin@2.2.2`; types only, no runtime contract | Pass |
+| Server plugin API (`src/index.ts`, `src/host/v2.ts`) | `define` from `@opencode/plugin/promise/plugin`, plugin init through `setupForgeV2`, process-wide tool registration (`registerForgeToolsV2`), `shell.hook('create.before')` typing | `pnpm build` + load probe: `msg="loading plugin"` for `opencode-forge.js`, six Forge agents (`architect`, `auditor`, `auditor-loop`, `code`, `code-loop`, `minion`) among the 13 reported by `opencode debug agents`, `forge.db` created, no `level=ERROR`/`level=WARN` | Pass |
+| Event stream (`src/host/v2-events.ts`) | Whether 2.4.2 publishes `session.status` / `session.idle`, and whether `session.execution.*` still brackets a turn | Event probe: **0** `session.status` and **0** `session.idle` events; `session.execution.started` and `session.execution.succeeded` once per run (three of each across the two-session run, with the worktree session counted twice) | Pass — the existing drops in `normalizeV2Event` are still required |
+| Per-location delivery (`createV2SessionOwnership`) | Whether a location's plugin instance still receives another location's session events | Two locations in one server: the `proj` instance recorded `session.execution.started`/`succeeded` for the session created in the `wt` worktree, and its other session events too | Pass — per-location filtering is still required |
+| TUI plugin (`src/tui.tsx`, `@opentui` 0.9.9 provided by the host) | `cli.json` directory entry resolution and TUI plugin setup | TUI load probe: palette search for `sandbox` lists "Sandbox settings", "Toggle sandbox", and "Build sandbox template" in group `Forge`; no error naming forge, `@opentui`, or `solid` | Pass (load only; see *Not verified*) |
+| RPC (`FORGE_RPC`, `src/client/v2-workspaces.ts`) | `Plugin.Context` RPC/workspace types used by the TUI client | `pnpm typecheck` against `@opencode/plugin@2.4.2`; types only, no runtime contract | Pass |
 | Client types (`@opencode/client` `V2Event`) | Event union and `location` shape used by normalization and ownership | `pnpm typecheck`; event probe confirmed every observed type is in the union | Pass |
 | TUI dashboard (`src/tui/dashboard/`) | Renders through the TUI plugin surface and reads only `FORGE_RPC`; store, view model, and machine diagram unit-tested | `pnpm test --project node test/tui` | Pass (logic only; see *Not verified*) |
 | Sandbox (`msb`) | Not exercised by these probes | `msb` runtime only; `pnpm test` covers the TypeScript facade | Not exercised |
@@ -37,7 +37,7 @@ Forge requires OpenCode `>=2.2.2` (`engines.opencode`) and is verified against `
 All probes run outside the repository. Command-line `--standalone` keeps every server private to the probe, and an isolated `HOME`/XDG tree keeps the real profile untouched.
 
 ```bash
-export PROBE=$(mktemp -d)
+export PROBE=$(mktemp -d -p "${TMPDIR:-/tmp}" forge-probe-XXXX)
 export HOME=$PROBE/home \
        XDG_CONFIG_HOME=$PROBE/config \
        XDG_DATA_HOME=$PROBE/data \
@@ -58,13 +58,13 @@ git -c user.email=probe@example.com -c user.name=probe commit --allow-empty -m i
 
 ```bash
 mkdir -p "$PROBE/cli" && cd "$PROBE/cli"
-curl -sSL -o cli.tgz https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.2.2.tgz
+curl -sSL -o cli.tgz https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.4.2.tgz
 tar xzf cli.tgz          # macOS: @opencode/cli-darwin-arm64; Linux arm64: @opencode/cli-linux-arm64
-./package/bin/opencode --version   # opencode v2.2.2
+./package/bin/opencode --version   # opencode v2.4.2
 export BIN=$PROBE/cli/package/bin/opencode
 ```
 
-Result: `opencode v2.2.2`.
+Result: `opencode v2.4.2`.
 
 ### Probe 2 — server plugin load
 
@@ -79,7 +79,7 @@ The installer writes `<XDG_CONFIG_HOME>/opencode/plugin/opencode-forge.js` and t
 
 Results:
 
-- `debug agents --standalone` returned 12 agents, including `architect`, `architect-auto`, `auditor`, `auditor-loop` and `code`.
+- `debug agents --standalone` returned 13 agents, six of them Forge's: `architect`, `auditor`, `auditor-loop`, `code`, `code-loop` and `minion`; the rest are the host's built-ins (`build`, `compaction`, `explore`, `general`, `plan`, `summary`, `title`).
 - `<XDG_DATA_HOME>/opencode/forge/forge.db` exists.
 - `<XDG_DATA_HOME>/opencode/log/opencode.log` contains `msg="loading plugin" id=…/plugin/opencode-forge.js … role=server` and no `level=ERROR` or `level=WARN` line.
 
@@ -100,13 +100,13 @@ tmux kill-session -t oc
 Result: the palette search lists Forge's commands, which only exist when the TUI plugin's `setup` ran:
 
 ```text
-Commands                                                                     esc
-sandbox
-Toggle sandbox        Run this session's agent shell, …            Forge
-Build sandbox template Build the sandbox template image and …      Forge
+sandbox                                                                      esc
+Sandbox settings     Set CPUs, memory, and LAN access for …          Forge
+Toggle sandbox       Turn the host-session sandbox on or off         Forge
+Build sandbox template Build the sandbox template image and …        Forge
 ```
 
-The TUI surface writes no `loading plugin` line for `cli.json` entries at the default log level, so the palette is the load evidence for this surface. No log line mentions forge, `@opentui`, or `solid` as an error.
+The palette opens only with an empty prompt, and the first `C-p` sent during startup can be consumed before the prompt is focused; press it again (after clearing any typed text) if the palette does not appear. The TUI surface writes no `loading plugin` line for `cli.json` entries at the default log level, so the palette is the load evidence for this surface. No log line mentions forge, `@opentui`, or `solid` as an error.
 
 ### Probe 4 — event stream with a fake provider
 
@@ -265,15 +265,17 @@ $BIN service stop
 kill "$(cat "$PROBE/ev/stub.pid")"
 ```
 
-Analysis of `events.log` (74 lines in the first run and 77 in a review re-run, 2 sessions; the exact count varies):
+Results of the single-location run: 27 events, including one `session.execution.started`, one `session.execution.succeeded`, one `session.step.started`/`ended` pair, and the session text deltas; no `session.status` and no `session.idle`.
 
-- `session.status`: **0**. `session.idle`: **0**. Neither type is published by 2.2.2.
-- `session.execution.started` and `session.execution.succeeded`: present once per session inside its own location, **twice** for the worktree session because both plugin instances received it.
-- Cross-location delivery: the `proj` instance recorded `session.execution.started` and `session.execution.succeeded` for the session created in the `wt` location, and every other session-scoped event for it too. `createV2SessionOwnership` in `src/host/v2-events.ts` is what turns that into a single owner, so it remains required.
+Analysis of `events.log` for the two-location run (90 lines, 2 sessions; the exact count varies):
+
+- `session.status`: **0**. `session.idle`: **0**. Neither type is published by 2.4.2.
+- `session.execution.started` and `session.execution.succeeded`: present once per session inside its own location, **three** of each across the run because the worktree session's pair was recorded by both plugin instances.
+- Cross-location delivery: the `proj` instance recorded `session.execution.started` and `session.execution.succeeded` for the session created in the `wt` location, and every other session-scoped event for it too (62 events in the `proj` instance, 28 in `wt`). `createV2SessionOwnership` in `src/host/v2-events.ts` is what turns that into a single owner, so it remains required.
 
 Both runs printed `pong` and exited 0.
 
-A review re-run on 2026-10-29 reproduced probes 1–4 on 2.2.2 with the same results.
+The probes were re-run on 2026-11-29 against OpenCode 2.4.2; the 2026-10-29 run against 2.2.2 produced the same event shape (no `session.status`/`session.idle`, cross-location delivery on).
 
 ## Not verified
 
@@ -287,4 +289,4 @@ These need a real model or `msb` and remain owner manual checks:
 
 ## Follow-ups
 
-None. No Forge defect surfaced on OpenCode 2.2.2, so the probe run made no source change.
+None. The only source change for 2.4.2 is the type-only narrowing in `src/host/v2-hooks.ts` (`if (message.role !== 'user') return`), which tells TypeScript which member of the widened `SessionRequest.messages` union `findLastIndex` selected; it runs no new behavior. No Forge runtime defect surfaced on OpenCode 2.4.2.
