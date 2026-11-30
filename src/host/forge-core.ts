@@ -18,7 +18,7 @@ import { createMsbRuntime, describeMsbUnavailable } from '../sandbox/msb'
 import { collectLegacySandboxConfigWarnings } from '../sandbox/config-warnings'
 import { defaultGitService } from '../utils/git-service'
 import { resolveSandboxContextForLoop, isSandboxConfigEnabled, isSandboxEnabled, isHostSessionsDefaultEnabled, resolveSandboxMountConfigs, type SandboxContext } from '../sandbox/context'
-import { readLoopSandboxSettings, readSandboxOverrides, resolveSandboxAllowLan, resolveSandboxResources } from '../sandbox/loop-settings'
+import { readLoopSandboxSettings, readSandboxOverrides, resolvePublishedPortRange, resolveSandboxAllowLan, resolveSandboxResources } from '../sandbox/loop-settings'
 import { describeInvalidLoopSecrets } from '../sandbox/secrets'
 import { createEnvironmentProbe } from '../sandbox/env-probe'
 import { resolveOpencodeTmpDir, resolveForgeDataDir } from '../utils/opencode-paths'
@@ -531,6 +531,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     logger.log('Sandbox disabled via config (sandbox.enabled=false); running in worktree-only mode')
   } else {
     const sandboxMountConfigs = resolveSandboxMountConfigs(config)
+    const publishedPortRange = resolvePublishedPortRange(config.sandbox?.network?.publishedPorts, logger)
     try {
       const sandboxConfig: Parameters<typeof createSandboxManager>[1] = {
         image: config.sandbox?.image ?? DEFAULT_SANDBOX_IMAGE,
@@ -549,6 +550,9 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
           : readSandboxOverrides(loopsRepo.get(projectId, worktreeName)?.sandboxSettings),
         resolveIdleTimeout: (worktreeName) => isFolderManagerKey(projectId, worktreeName)
           ? FOLDER_SANDBOX_IDLE_TIMEOUT
+          : undefined,
+        resolvePublishedPortRange: (worktreeName) => isHostSessionManagerKey(projectId, worktreeName)
+          ? publishedPortRange
           : undefined,
       }
       if (sandboxMountConfigs.length > 0) sandboxConfig.customMounts = sandboxMountConfigs

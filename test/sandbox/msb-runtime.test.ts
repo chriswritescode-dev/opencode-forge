@@ -25,6 +25,7 @@ import {
   checkMsbAvailability,
   describeMsbUnavailable,
   createMsbRuntime,
+  MsbPortInUseError,
   MSB_DEFAULT_TIMEOUT,
 } from '../../src/sandbox/msb'
 import type { CommandRunner, SandboxRuntime } from '../../src/sandbox/msb'
@@ -447,6 +448,45 @@ describe('create args', () => {
     const withoutTimeout = buildMsbCreateArgs('forge-c', ws, { image: 'img' })
     expect(withoutTimeout).not.toContain('--idle-timeout')
     expect(withoutTimeout.join(' ')).not.toContain('30m')
+  })
+
+  test('publishes each host port on an explicit loopback binding', () => {
+    const ws = [{ hostDir: '/a', containerDir: '/a' }]
+    const publishedFlags = (args: string[]): string[] =>
+      args.flatMap((arg, index) => (arg === '-p' ? [args[index + 1]] : []))
+    const args = buildMsbCreateArgs('forge-c', ws, { image: 'img', publishedPorts: [47123, 47124] })
+    expect(publishedFlags(args)).toEqual(['127.0.0.1:47123:47123', '127.0.0.1:47124:47124'])
+    expect(buildMsbCreateArgs('forge-c', ws, { image: 'img' })).not.toContain('-p')
+    expect(buildMsbCreateArgs('forge-c', ws, { image: 'img', publishedPorts: [] })).not.toContain('-p')
+  })
+
+  test('published ports switch restricted egress to --net-default-egress so inbound traffic still arrives', () => {
+    const ws = [{ hostDir: '/a', containerDir: '/a' }]
+    const withPorts = buildMsbCreateArgs('forge-c', ws, {
+      image: 'img',
+      networkAllow: ['registry.npmjs.org'],
+      publishedPorts: [47123, 47124],
+    })
+    expect(withPorts.slice(withPorts.indexOf('--net-default-egress'), withPorts.indexOf('--net-default-egress') + 2))
+      .toEqual(['--net-default-egress', 'deny'])
+    expect(withPorts).not.toContain('--net-default')
+    expect(withPorts).toContain('allow@registry.npmjs.org')
+
+    const withoutPort = buildMsbCreateArgs('forge-c', ws, {
+      image: 'img',
+      networkAllow: ['registry.npmjs.org'],
+    })
+    expect(withoutPort.slice(withoutPort.indexOf('--net-default'), withoutPort.indexOf('--net-default') + 2))
+      .toEqual(['--net-default', 'deny'])
+    expect(withoutPort).not.toContain('--net-default-egress')
+
+    const emptyPorts = buildMsbCreateArgs('forge-c', ws, {
+      image: 'img',
+      networkAllow: ['registry.npmjs.org'],
+      publishedPorts: [],
+    })
+    expect(emptyPorts).not.toContain('--net-default-egress')
+    expect(emptyPorts).toContain('--net-default')
   })
 
   test('a host shared by allow and secrets emits exactly one matching --net-rule allow@host', () => {
@@ -1105,6 +1145,52 @@ describe('inspect runtime settings parsing', () => {
     expect(parseMsbInspectRuntimeSettings('{"config":{}}')).toBeNull()
     expect(parseMsbInspectRuntimeSettings(JSON.stringify({ config: { resources: { cpus: '2', memory_mib: 4096 } } }))).toBeNull()
   })
+
+  test('reads every published tcp host port sorted ascending', () => {
+    const stdout = JSON.stringify({
+      config: {
+        resources,
+        network: {
+          ports: [
+            { guest_port: 47124, host_bind: '127.0.0.1', host_port: 47124, protocol: 'tcp' },
+            { guest_port: 47123, host_bind: '127.0.0.1', host_port: 47123, protocol: 'tcp' },
+          ],
+        },
+      },
+    })
+    expect(parseMsbInspectRuntimeSettings(stdout)).toEqual({
+      cpus: 2,
+      memoryMib: 4096,
+      allowLan: false,
+      publishedPorts: [47123, 47124],
+    })
+  })
+
+  test('omits the published ports for an empty ports array or an absent network', () => {
+    const emptyPorts = JSON.stringify({ config: { resources, network: { enabled: true, ports: [] } } })
+    expect(parseMsbInspectRuntimeSettings(emptyPorts)).toEqual({ cpus: 2, memoryMib: 4096, allowLan: false })
+    const noNetwork = JSON.stringify({ config: { resources } })
+    expect(parseMsbInspectRuntimeSettings(noNetwork)).toEqual({ cpus: 2, memoryMib: 4096, allowLan: false })
+  })
+
+  test('skips non-tcp and malformed port entries instead of failing the whole payload', () => {
+    const stdout = JSON.stringify({
+      config: {
+        resources,
+        network: {
+          ports: [
+            { host_port: 53, protocol: 'udp' },
+            { guest_port: 1 },
+            null,
+            { host_port: 'not-a-port', protocol: 'tcp' },
+            { host_port: 47125, protocol: 'tcp' },
+            { host_port: 47123, protocol: 'tcp' },
+          ],
+        },
+      },
+    })
+    expect(parseMsbInspectRuntimeSettings(stdout)?.publishedPorts).toEqual([47123, 47125])
+  })
 })
 
 describe('msbSizeToMib', () => {
@@ -1329,6 +1415,73 @@ describe('runtime', () => {
     expect(calls[0].args).toContain('deny')
     expect(calls[0].args).toContain('--mount-named')
     expect(calls[0].args).toContain('forge-c-docker-data:/var/lib/docker:kind=disk,size=32g')
+  })
+
+  test('createSandbox forwards published ports and denies egress only', async () => {
+    const { calls, runner } = recordingRunner()
+    const rt = createMsbRuntime(logger, { run: runner })
+    await rt.createSandbox('forge-c', [{ hostDir: '/work', containerDir: '/work' }], {
+      image: 'oc-forge-sandbox:latest',
+      restrictEgress: true,
+      publishedPorts: [47123, 47124],
+    })
+    const published = calls[0].args.flatMap((arg, index) => (arg === '-p' ? [calls[0].args[index + 1]] : []))
+    expect(published).toEqual(['127.0.0.1:47123:47123', '127.0.0.1:47124:47124'])
+    expect(calls[0].args.join(' ')).toContain('--net-default-egress deny')
+    expect(calls[0].args).not.toContain('--net-default')
+  })
+
+  test('createSandbox throws MsbPortInUseError when msb reports the port is already bound', async () => {
+    const { runner } = recordingRunner(() => ({
+      stdout: '',
+      stderr: 'failed to publish TCP port 127.0.0.1:47124: Address already in use (os error 48)',
+      exitCode: 1,
+    }))
+    const rt = createMsbRuntime(logger, { run: runner })
+    const err = await rt
+      .createSandbox('forge-c', [{ hostDir: '/work', containerDir: '/work' }], {
+        image: 'oc-forge-sandbox:latest',
+        publishedPorts: [47123, 47124],
+      })
+      .catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(MsbPortInUseError)
+    if (err instanceof Error) {
+      expect(err.message).toContain('Failed to create sandbox: failed to publish TCP port 127.0.0.1:47124')
+    }
+  })
+
+  test('createSandbox detects a collision worded on stdout and carries the same failure message', async () => {
+    const { runner } = recordingRunner(() => ({
+      stdout: 'error: a port is already bound on the host',
+      stderr: 'boom',
+      exitCode: 1,
+    }))
+    const rt = createMsbRuntime(logger, { run: runner })
+    const err = await rt
+      .createSandbox('forge-c', [{ hostDir: '/work', containerDir: '/work' }], {
+        image: 'oc-forge-sandbox:latest',
+        publishedPorts: [47123, 47124],
+      })
+      .catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(MsbPortInUseError)
+    if (err instanceof Error) expect(err.message).toBe('Failed to create sandbox: boom')
+  })
+
+  test('createSandbox throws MsbPortInUseError when the --replace retry hits the collision', async () => {
+    const { calls, runner } = recordingRunner((rec) =>
+      rec.args.includes('--replace')
+        ? { stdout: '', stderr: 'failed to publish TCP port 127.0.0.1:47124: Address already in use (os error 48)', exitCode: 1 }
+        : { stdout: '', stderr: alreadyExistsStderr, exitCode: 1 },
+    )
+    const rt = createMsbRuntime(logger, { run: runner })
+    await expect(
+      rt.createSandbox('forge-x', [{ hostDir: '/work', containerDir: '/work' }], {
+        image: 'oc-forge-sandbox:latest',
+        publishedPorts: [47123, 47124],
+      }),
+    ).rejects.toBeInstanceOf(MsbPortInUseError)
+    expect(calls).toHaveLength(2)
+    expect(calls[1].args).toEqual([...calls[0].args, '--replace'])
   })
 
   test('createSandbox forwards env and secrets into the create args', async () => {

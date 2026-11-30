@@ -133,6 +133,36 @@ describe('buildSandboxContextNote', () => {
     expect(note.split('\n')[0]).toBe('[Sandbox] This session runs inside a container: bash tool commands execute in that container, not on the host. OS-specific commands or tools may differ from the host system.')
     expect(note).toContain(SANDBOX_CONTEXT_NOTE)
   })
+
+  it('adds the published ports guidance telling the agent to listen on 0.0.0.0', () => {
+    const note = buildSandboxContextNote(
+      { switched: false, to: null },
+      { settings: { ...settings, publishedPorts: [28100, 28101] } },
+    )
+
+    expect(note).toContain(
+      '[Sandbox] Published ports: 28100 and 28101, the same numbers inside the sandbox and on the host. Servers the user should open in their browser must listen on 0.0.0.0 (servers bound to 127.0.0.1 or localhost are not reachable from the host); the user opens http://localhost:28100. A frontend on 28100 can call a backend on 28101 at http://localhost:28101, or proxy backend requests through 28100. No other sandbox ports are reachable from the host.',
+    )
+  })
+
+  it('omits the backend sentence when only one port is published', () => {
+    const note = buildSandboxContextNote(
+      { switched: false, to: null },
+      { settings: { ...settings, publishedPorts: [28100] } },
+    )
+
+    expect(note).toContain(
+      '[Sandbox] Published port: 28100, the same number inside the sandbox and on the host. Servers the user should open in their browser must listen on 0.0.0.0 (servers bound to 127.0.0.1 or localhost are not reachable from the host); the user opens http://localhost:28100. No other sandbox ports are reachable from the host.',
+    )
+    expect(note).not.toContain('A frontend on')
+  })
+
+  it('omits the published ports guidance when the sandbox publishes no port', () => {
+    const note = buildSandboxContextNote({ switched: false, to: null }, { settings })
+
+    expect(note).not.toContain('[Sandbox] Published port')
+    expect(note).not.toContain('0.0.0.0:')
+  })
 })
 
 describe('buildSandboxOffNote', () => {
