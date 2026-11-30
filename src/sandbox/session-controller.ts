@@ -70,9 +70,11 @@ const MAX_SUPERSEDE_ITERATIONS = 8
 const MAX_FAST_IDLE_POLLS = 4
 const MAX_REMOVAL_RETRY_DELAY_MS = 30_000
 
+export const HOST_SESSION_KEY_PREFIX = 'host-session-'
+
 export function deriveManagerKey(projectId: string): string {
   const digest = createHash('sha256').update(projectId).digest('hex')
-  return `host-session-${digest.slice(0, 12)}`
+  return `${HOST_SESSION_KEY_PREFIX}${digest.slice(0, 12)}`
 }
 
 export function deriveFolderManagerKey(projectId: string, projectRoot: string, directory: string): string {

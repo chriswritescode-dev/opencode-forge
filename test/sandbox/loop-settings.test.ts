@@ -1,10 +1,13 @@
 import { describe, expect, test } from 'vitest'
 import {
+  DEFAULT_PUBLISHED_PORT_RANGE,
   readLoopSandboxSettings,
   readSandboxOverrides,
+  resolvePublishedPortRange,
   resolveSandboxResources,
   SANDBOX_RESOURCE_DEFAULTS,
 } from '../../src/sandbox/loop-settings'
+import { createMockLogger } from '../helpers/logger'
 
 describe('readLoopSandboxSettings', () => {
   test('keeps valid fields and normalizes sizes', () => {
@@ -67,6 +70,35 @@ describe('readSandboxOverrides', () => {
 
   test('is undefined when only the enabled flag is set', () => {
     expect(readSandboxOverrides({ enabled: false })).toBeUndefined()
+  })
+})
+
+describe('resolvePublishedPortRange', () => {
+  test('defaults when no range is configured', () => {
+    expect(resolvePublishedPortRange(undefined, createMockLogger())).toEqual(DEFAULT_PUBLISHED_PORT_RANGE)
+  })
+
+  test('keeps a valid range', () => {
+    expect(resolvePublishedPortRange({ start: 30000, end: 30010 }, createMockLogger())).toEqual({ start: 30000, end: 30010 })
+  })
+
+  test('accepts the smallest range that can hold one pair', () => {
+    expect(resolvePublishedPortRange({ start: 30000, end: 30001 }, createMockLogger())).toEqual({ start: 30000, end: 30001 })
+  })
+
+  test('logs once and falls back to the default for invalid ranges', () => {
+    const logger = createMockLogger()
+    for (const config of [
+      { start: 80, end: 90 },
+      { start: 30000, end: 29999 },
+      { start: 30000, end: 70000 },
+      { start: 30000.5, end: 30010 },
+      { start: 30000, end: 30000 },
+      null,
+    ]) {
+      expect(resolvePublishedPortRange(config, logger)).toEqual(DEFAULT_PUBLISHED_PORT_RANGE)
+    }
+    expect(logger.log).toHaveBeenCalledTimes(6)
   })
 })
 
