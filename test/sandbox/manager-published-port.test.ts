@@ -131,6 +131,21 @@ describe('SandboxManager published ports', () => {
     }
   })
 
+  test('treats a port bound only on IPv6 loopback as busy', async () => {
+    const { start: port } = await findFreeRange(1)
+    const server = createServer()
+    const bound = await new Promise<boolean>((resolve) => {
+      server.once('error', () => resolve(false))
+      server.listen(port, '::1', () => resolve(true))
+    })
+    if (!bound) return
+    try {
+      expect(await isHostPortFree(port)).toBe(false)
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
   test('removes the failed sandbox after MsbPortInUseError and tries the next pair', async () => {
     const runtime = createMockSandboxRuntime()
     const logger = createMockLogger()

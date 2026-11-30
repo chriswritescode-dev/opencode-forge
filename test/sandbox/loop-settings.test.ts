@@ -94,10 +94,11 @@ describe('resolvePublishedPortRange', () => {
       { start: 30000, end: 70000 },
       { start: 30000.5, end: 30010 },
       { start: 30000, end: 30000 },
+      null,
     ]) {
       expect(resolvePublishedPortRange(config, logger)).toEqual(DEFAULT_PUBLISHED_PORT_RANGE)
     }
-    expect(logger.log).toHaveBeenCalledTimes(5)
+    expect(logger.log).toHaveBeenCalledTimes(6)
   })
 })
 

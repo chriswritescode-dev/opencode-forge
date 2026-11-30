@@ -32,12 +32,19 @@ export function orderPublishedPortCandidates(key: string, range: PublishedPortRa
   return candidates
 }
 
-export function isHostPortFree(port: number): Promise<boolean> {
+const UNSUPPORTED_ADDRESS_CODES = new Set(['EADDRNOTAVAIL', 'EAFNOSUPPORT'])
+
+function isPortFreeOn(port: number, host: string): Promise<boolean> {
   return new Promise((resolve) => {
     const server = createServer()
-    server.once('error', () => resolve(false))
-    server.listen(port, '127.0.0.1', () => {
+    server.once('error', (err: NodeJS.ErrnoException) => resolve(UNSUPPORTED_ADDRESS_CODES.has(err.code ?? '')))
+    server.listen(port, host, () => {
       server.close(() => resolve(true))
     })
   })
+}
+
+export async function isHostPortFree(port: number): Promise<boolean> {
+  const results = await Promise.all([isPortFreeOn(port, '127.0.0.1'), isPortFreeOn(port, '::1')])
+  return results.every(Boolean)
 }
