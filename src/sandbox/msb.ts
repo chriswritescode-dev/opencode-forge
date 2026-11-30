@@ -481,7 +481,9 @@ function resolvePublishedPorts(network: z.infer<typeof jsonValueSchema> | undefi
   const ports: number[] = []
   for (const raw of withPorts.data.ports) {
     const entry = msbPublishedPortSchema.safeParse(raw)
-    if (entry.success && entry.data.protocol === 'tcp') ports.push(entry.data.host_port)
+    if (entry.success && (entry.data.protocol === undefined || entry.data.protocol.toLowerCase() === 'tcp')) {
+      ports.push(entry.data.host_port)
+    }
   }
   if (ports.length === 0) return undefined
   return ports.sort((a, b) => a - b)

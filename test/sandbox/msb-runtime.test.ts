@@ -1166,6 +1166,27 @@ describe('inspect runtime settings parsing', () => {
     })
   })
 
+  test('counts a port with no protocol or an upper-case tcp, and skips udp', () => {
+    const stdout = JSON.stringify({
+      config: {
+        resources,
+        network: {
+          ports: [
+            { host_port: 47123 },
+            { host_port: 47124, protocol: 'TCP' },
+            { host_port: 47125, protocol: 'udp' },
+          ],
+        },
+      },
+    })
+    expect(parseMsbInspectRuntimeSettings(stdout)).toEqual({
+      cpus: 2,
+      memoryMib: 4096,
+      allowLan: false,
+      publishedPorts: [47123, 47124],
+    })
+  })
+
   test('omits the published ports for an empty ports array or an absent network', () => {
     const emptyPorts = JSON.stringify({ config: { resources, network: { enabled: true, ports: [] } } })
     expect(parseMsbInspectRuntimeSettings(emptyPorts)).toEqual({ cpus: 2, memoryMib: 4096, allowLan: false })

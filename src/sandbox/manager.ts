@@ -10,6 +10,7 @@ import { mkdirSync, existsSync } from 'fs'
 import { readFile } from 'fs/promises'
 import { defaultGitService, type GitService } from '../utils/git-service'
 import { canonicalizePath, isSameOrDescendantPath, type SandboxMount } from './path'
+import { HOST_SESSION_KEY_PREFIX } from './session-controller'
 import { formatTemplateBuildCommands, type SandboxImageExtension } from './template'
 
 export interface SandboxManagerConfig {
@@ -556,7 +557,7 @@ export function createSandboxManager(
 
   async function collectClaimedPublishedPorts(containerName: string): Promise<Set<number>> {
     const claimed = new Set<number>()
-    const names = await runtime.listSandboxesByPrefix('forge-')
+    const names = await runtime.listSandboxesByPrefix(`forge-${HOST_SESSION_KEY_PREFIX}`)
     const settings = await Promise.all(
       names
         .filter((name) => name !== containerName)

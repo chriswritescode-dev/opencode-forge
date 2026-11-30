@@ -58,13 +58,13 @@ describe('SandboxManager published ports', () => {
     expect(manager.getActive('test')?.settings).toMatchObject({ publishedPorts: expected })
   })
 
-  test('skips a pair when either of its ports is claimed by another forge sandbox', async () => {
+  test('skips a pair when either of its ports is claimed by another host-session sandbox', async () => {
     const runtime = createMockSandboxRuntime()
     const logger = createMockLogger()
     const range = await findFreeRange(6)
     const candidates = orderPublishedPortCandidates('forge-test', range)
-    runtime.setSandboxes(['forge-test', 'forge-other'])
-    runtime.setSandboxSettings('forge-other', {
+    runtime.setSandboxes(['forge-test', 'forge-host-session-other'])
+    runtime.setSandboxSettings('forge-host-session-other', {
       cpus: 4,
       memoryMib: 8192,
       allowLan: false,
@@ -80,6 +80,29 @@ describe('SandboxManager published ports', () => {
 
     const createCalls = runtime.getCreateSandboxCalls()
     expect((createCalls[0][2] as CreateOpts).publishedPorts).toEqual(candidates[1])
+  })
+
+  test('ignores ports recorded on sandboxes outside the host-session key prefix', async () => {
+    const runtime = createMockSandboxRuntime()
+    const range = await findFreeRange(2)
+    const candidates = orderPublishedPortCandidates('forge-test', range)
+    runtime.setSandboxes(['forge-test', 'forge-some-loop'])
+    runtime.setSandboxSettings('forge-some-loop', {
+      cpus: 4,
+      memoryMib: 8192,
+      allowLan: false,
+      publishedPorts: [candidates[0][0], candidates[0][1]],
+    })
+    const manager = createSandboxManager(
+      runtime,
+      { image: 'img', resolvePublishedPortRange: () => range },
+      createMockLogger(),
+    )
+
+    await manager.start('test', '/path')
+
+    const createCalls = runtime.getCreateSandboxCalls()
+    expect((createCalls[0][2] as CreateOpts).publishedPorts).toEqual(candidates[0])
   })
 
   test('skips a pair when either of its ports is already bound on the host', async () => {
