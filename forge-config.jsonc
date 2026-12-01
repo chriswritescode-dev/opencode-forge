@@ -191,7 +191,8 @@
     //   // the servers must listen on 0.0.0.0:P (and 0.0.0.0:P+1); one bound to 127.0.0.1 there is
     //   // unreachable. Published on host loopback only, never the LAN, and loop sandboxes get no ports.
     //   // A trailing odd port is unused, so the default gives 15 pairs. Non-integer, inverted, outside
-    //   // 1024–65535, or shorter-than-2-port values are logged and these defaults are used.
+    //   // 1024–65535, or shorter-than-2-port values are logged and these defaults are used. Set to false
+    //   // to disable port publishing entirely, so no host ports are mapped.
     //   "publishedPorts": { "start": 28100, "end": 28129 }
     // },
     // Additional host directories to bind-mount into the sandbox at their identical host path.

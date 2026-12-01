@@ -86,6 +86,12 @@ describe('resolvePublishedPortRange', () => {
     expect(resolvePublishedPortRange({ start: 30000, end: 30001 }, createMockLogger())).toEqual({ start: 30000, end: 30001 })
   })
 
+  test('disables publishing when set to false', () => {
+    const logger = createMockLogger()
+    expect(resolvePublishedPortRange(false, logger)).toBeUndefined()
+    expect(logger.log).not.toHaveBeenCalled()
+  })
+
   test('logs once and falls back to the default for invalid ranges', () => {
     const logger = createMockLogger()
     for (const config of [

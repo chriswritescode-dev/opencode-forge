@@ -87,10 +87,11 @@ export interface SandboxRuntimeSettings {
 export const DEFAULT_PUBLISHED_PORT_RANGE: PublishedPortRange = { start: 28100, end: 28129 }
 
 export function resolvePublishedPortRange(
-  config: { start: number; end: number } | null | undefined,
+  config: { start: number; end: number } | false | null | undefined,
   logger: Logger,
-): PublishedPortRange {
+): PublishedPortRange | undefined {
   if (config === undefined) return { ...DEFAULT_PUBLISHED_PORT_RANGE }
+  if (config === false) return undefined
   if (
     config !== null &&
     Number.isInteger(config.start) &&
