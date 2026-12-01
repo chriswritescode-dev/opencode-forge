@@ -85,7 +85,7 @@ export interface SandboxNetworkConfig {
   allow?: string[]
   secrets?: SandboxSecretConfig[]
   allowLan?: boolean
-  publishedPorts?: { start: number; end: number }
+  publishedPorts?: { start: number; end: number } | false
 }
 
 export interface SandboxResources {
