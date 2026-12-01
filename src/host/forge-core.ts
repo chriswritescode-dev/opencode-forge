@@ -37,6 +37,7 @@ import { parseAutoApproveDenyRules } from '../utils/auto-approve-policy'
 import { createTools } from '../tools'
 import { createToolExecuteBeforeHook, createToolExecuteAfterHook, createPlanApprovalEventHook } from '../hooks'
 import { createSandboxToolBeforeHook, createSandboxToolAfterHook } from '../hooks/sandbox-tools'
+import { createTeamNoticeProvider, createTeamToolBeforeHook } from '../hooks/team-coordination'
 import type { ToolAfterInput, ToolAfterOutput, ToolBeforeInput, ToolBeforeOutput } from '../hooks/tool-hook-types'
 import type { ToolDefinition } from '../tools/tool'
 import type { ForgeWorkspaceAdapter } from '../workspace/forge-adapter'
@@ -80,6 +81,7 @@ export interface ForgeCore {
   onEvent(input: { event: ForgeEvent }): Promise<void>
   toolBefore(input: ToolBeforeInput, output: ToolBeforeOutput): Promise<void>
   toolAfter(input: ToolAfterInput, output: ToolAfterOutput): Promise<void>
+  teamNotices(sessionID: string): Promise<string | null>
   compacting(input: { sessionID: string }, output: { context: string[]; prompt?: string }): Promise<void>
   architectReminderFor(agent: string | undefined): string | null
   systemAddendumFor(agent: string | undefined): string | null
@@ -1028,6 +1030,8 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     resolveSandboxForSession,
     logger,
   })
+  const teamBeforeHook = createTeamToolBeforeHook({ client: forgeClient, logger })
+  const teamNoticeProvider = createTeamNoticeProvider({ client: forgeClient, logger })
 
   const architectReminderFor = (agent: string | undefined): string | null => {
     if (messagesTransformConfig?.enabled === false) return null
@@ -1292,6 +1296,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       }
       await toolExecuteBeforeHook!(input, output)
       await sandboxBeforeHook!(input, output)
+      await teamBeforeHook(input, output)
     },
     toolAfter: async (input, output) => {
       let resolved: Awaited<ReturnType<typeof sessionLoopResolver.resolveActiveLoopForSession>> | null = null
@@ -1309,6 +1314,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       await sandboxAfterHook!(input, output)
       await toolExecuteAfterHook!(input, output)
     },
+    teamNotices: teamNoticeProvider,
     compacting: async (input, output) => {
       logger.log(`Compacting triggered`)
       await sessionHooks.onCompacting(input, output)

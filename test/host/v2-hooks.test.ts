@@ -79,6 +79,7 @@ interface StubCoreOptions {
   systemAddendumFor?: ForgeHooksV2Core['systemAddendumFor']
   toolBefore?: ForgeHooksV2Core['toolBefore']
   toolAfter?: ForgeHooksV2Core['toolAfter']
+  teamNotices?: ForgeHooksV2Core['teamNotices']
   chatMessage?: ForgeHooksV2Core['chatMessage']
   syncSandboxInstructions?: ForgeHooksV2Core['syncSandboxInstructions']
   compacting?: ForgeHooksV2Core['compacting']
@@ -108,6 +109,7 @@ function createStubCore(options: StubCoreOptions = {}): StubCore {
       after.push({ tool: input.tool, output: output.output })
       await options.toolAfter?.(input, output)
     },
+    teamNotices: options.teamNotices ?? (async () => null),
     chatMessage: async (input, output) => {
       const parts = (output as { parts: Array<{ text: string }> }).parts
       prompts.push({ sessionID: input.sessionID, messageID: input.messageID, text: parts[0]!.text })
@@ -645,6 +647,126 @@ describe('registerForgeHooksV2 tool hooks', () => {
     await invokeHook(hooks, 'tool', 'execute.after', event)
 
     expect(after).toEqual([{ tool: 'bash', output: 'command failed' }])
+  })
+
+  test('execute.after appends a team notice to string content', async () => {
+    const { ctx, hooks } = createFakeV2Context()
+    const { core } = createStubCore({ teamNotices: async () => '<team-activity>\nnote\n</team-activity>' })
+    await registerHooks(ctx, core)
+
+    const event = {
+      tool: 'edit',
+      sessionID: 'ses_1',
+      agent: 'code',
+      messageID: 'msg_1',
+      id: 'call_1',
+      codemode: false,
+      input: { path: 'src/a.ts' },
+      status: 'completed' as const,
+      result: { content: 'edited', metadata: {} },
+    }
+    await invokeHook(hooks, 'tool', 'execute.after', event)
+
+    expect(event.result.content).toBe('edited\n\n<team-activity>\nnote\n</team-activity>')
+  })
+
+  test('execute.after appends the notice as a text part while keeping a non-text part', async () => {
+    const { ctx, hooks } = createFakeV2Context()
+    const { core } = createStubCore({ teamNotices: async () => 'team notice' })
+    await registerHooks(ctx, core)
+
+    const event = {
+      tool: 'edit',
+      sessionID: 'ses_1',
+      agent: 'code',
+      messageID: 'msg_1',
+      id: 'call_1',
+      codemode: false,
+      input: { path: 'src/a.ts' },
+      status: 'completed' as const,
+      result: {
+        content: [
+          { type: 'text' as const, text: 'edited' },
+          { type: 'file' as const, uri: 'file:///tmp/a.ts', mime: 'text/typescript' },
+        ],
+        metadata: {},
+      },
+    }
+    await invokeHook(hooks, 'tool', 'execute.after', event)
+
+    expect(event.result.content).toEqual([
+      { type: 'text', text: 'edited' },
+      { type: 'file', uri: 'file:///tmp/a.ts', mime: 'text/typescript' },
+      { type: 'text', text: 'team notice' },
+    ])
+  })
+
+  test('execute.after does not request a notice in codemode', async () => {
+    const { ctx, hooks } = createFakeV2Context()
+    const teamNotices = vi.fn(async () => 'team notice')
+    const { core } = createStubCore({ teamNotices })
+    await registerHooks(ctx, core)
+
+    const event = {
+      tool: 'edit',
+      sessionID: 'ses_1',
+      agent: 'code',
+      messageID: 'msg_1',
+      id: 'call_1',
+      codemode: true,
+      input: { path: 'src/a.ts' },
+      status: 'completed' as const,
+      result: { content: 'edited', metadata: {} },
+    }
+    await invokeHook(hooks, 'tool', 'execute.after', event)
+
+    expect(teamNotices).not.toHaveBeenCalled()
+    expect(event.result.content).toBe('edited')
+  })
+
+  test('execute.after does not request a notice when the result has no content', async () => {
+    const { ctx, hooks } = createFakeV2Context()
+    const teamNotices = vi.fn(async () => 'team notice')
+    const { core } = createStubCore({ teamNotices })
+    await registerHooks(ctx, core)
+
+    const event = {
+      tool: 'edit',
+      sessionID: 'ses_1',
+      agent: 'code',
+      messageID: 'msg_1',
+      id: 'call_1',
+      codemode: false,
+      input: { path: 'src/a.ts' },
+      status: 'completed' as const,
+      result: { content: undefined, metadata: {} },
+    }
+    await invokeHook(hooks, 'tool', 'execute.after', event)
+
+    expect(teamNotices).not.toHaveBeenCalled()
+    expect(event.result.content).toBeUndefined()
+  })
+
+  test('execute.after does not request a notice for a failed tool', async () => {
+    const { ctx, hooks } = createFakeV2Context()
+    const teamNotices = vi.fn(async () => 'team notice')
+    const { core } = createStubCore({ teamNotices })
+    await registerHooks(ctx, core)
+
+    const event = {
+      tool: 'edit',
+      sessionID: 'ses_1',
+      agent: 'code',
+      messageID: 'msg_1',
+      id: 'call_1',
+      codemode: false,
+      input: { path: 'src/a.ts' },
+      status: 'error' as const,
+      error: { message: 'boom' },
+    }
+    await invokeHook(hooks, 'tool', 'execute.after', event)
+
+    expect(teamNotices).not.toHaveBeenCalled()
   })
 })
 

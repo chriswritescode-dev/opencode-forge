@@ -22,7 +22,7 @@ export function buildMinionAgent(
     id: 'opencode-minion',
     displayName: 'minion',
     description:
-      'Proactively use for fast implementation of exactly one explicitly scoped edit, bug fix, refactor, cleanup, validation fix, or coding change when detailed instructions are available. Minions can be launched in batches of up to four.',
+      'Proactively use for fast implementation of exactly one explicitly scoped edit, bug fix, refactor, cleanup, validation fix, or coding change when detailed instructions are available. Minions can be launched in batches of up to eight.',
     mode: 'subagent',
     color: '#22c55e',
     tools: {

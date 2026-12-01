@@ -21,6 +21,7 @@ See also: [Agents and Slash Commands](agents-and-commands.md), [Configuration](c
 | `loop-status` | List loops, inspect one loop, or restart a restartable loop. | [`src/tools/loop.ts`](../src/tools/loop.ts) |
 | `loop-handoff` | Record the coder or auditor handoff for the current loop phase, then end the turn. | [`src/tools/loop-handoff.ts`](../src/tools/loop-handoff.ts) |
 | `loop-complete` | Record the post-action report for the current loop phase, then end the turn. | [`src/tools/loop-handoff.ts`](../src/tools/loop-handoff.ts) |
+| `team-note` | Post one short note to the other agents working in parallel under the same orchestrator, and to the orchestrator. | [`src/tools/team-note.ts`](../src/tools/team-note.ts) |
 
 ## Plan Tools
 
@@ -214,6 +215,20 @@ Both tools share these rules:
 - A record is applied once and only by the session that wrote it. The loop never parses assistant text to decide that a turn ended.
 - `loop-handoff` is rejected in `post_action` with an error that says to use `loop-complete`; `loop-complete` is rejected outside `post_action`.
 - Agent availability: the `architect` agent excludes both tools; the `auditor` subagent excludes both; the `minion` subagent excludes both; the `auditor-loop` agent excludes `loop-complete`; the `code` agent excludes neither.
+
+## Team Tools
+
+### `team-note`
+
+Posts one short note to the team board. A team is the set of subagent sessions under one parent session plus that parent. Subagents receive notes attached to their next tool result, and the parent session receives notes from its subagents the same way, so a parent session can use it to tell all of its running subagents something at once. Use it only for what the other agents cannot see from file activity: a changed shared interface, type, or signature, or a constraint that affects their work. It is not for progress updates or questions.
+
+Arguments:
+
+| Argument | Description |
+|---|---|
+| `text` | The note, one short specific line of 1 to 500 characters. |
+
+Available to every agent. The board lives in server memory and is empty after a server restart. Forge registers it as a Code Mode tool, so agents call it inside `execute` as `tools["team-note"]({ text })`.
 
 ## Sandbox Shell
 

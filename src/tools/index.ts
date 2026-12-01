@@ -6,6 +6,7 @@ import { createLoopTools } from './loop'
 import { createLoopHandoffTools } from './loop-handoff'
 import { createSectionReadTool } from './section-read'
 import { createPlanAdjustTool } from './plan-adjust'
+import { createTeamNoteTool } from './team-note'
 import type { ToolContext } from './types'
 import type { ToolDefinition } from './tool'
 
@@ -20,6 +21,7 @@ export function createTools(ctx: ToolContext) {
     ...createLoopHandoffTools(ctx),
     'section-read': createSectionReadTool(ctx),
     'plan-adjust': createPlanAdjustTool(ctx),
+    'team-note': createTeamNoteTool(ctx),
   }
 }
 
