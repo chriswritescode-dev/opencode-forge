@@ -64,7 +64,7 @@ describe('Agent definitions', () => {
       expect(addendum).not.toContain('## Briefing')
       expect(addendum).not.toContain('## Reviewing')
       expect(addendum).not.toContain('## Fixing')
-      expect(addendum).not.toContain('up to four minions concurrently')
+      expect(addendum).not.toContain('up to eight minions concurrently')
       expect(addendum).not.toContain('Minions write the code')
       expect(addendum).toContain('# Project Plan and Review Tools')
       expect(addendum).toContain('Never attempt to remove, delete, or clear review findings')
@@ -121,8 +121,8 @@ describe('Agent definitions', () => {
       expect(prompt).toContain('Delegate a single task even when no parallel work exists')
       expect(prompt).toContain('Edit directly only when needed')
       expect(prompt).toContain('when minions are unavailable')
-      expect(prompt).toContain('up to four minions concurrently')
-      expect(prompt).toContain('target files do not overlap')
+      expect(prompt).toContain('up to eight minions concurrently')
+      expect(prompt).toContain('Plan their target files so they do not overlap')
       expect(prompt).toContain('inspect and reconcile')
       expect(prompt).toContain('A minion report is a claim, not evidence')
       expect(prompt).toContain('Read the actual diff')
@@ -268,7 +268,7 @@ describe('Agent definitions', () => {
       expect(minionAgent.id).toBe('opencode-minion')
       expect(minionAgent.displayName).toBe('minion')
       expect(minionAgent.mode).toBe('subagent')
-      expect(minionAgent.description).toContain('batches of up to four')
+      expect(minionAgent.description).toContain('batches of up to eight')
     })
 
     test('minion agent replaces the default prompt with a full system prompt', () => {
