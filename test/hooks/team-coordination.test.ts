@@ -44,6 +44,7 @@ describe('team coordination', () => {
     statuses?: SessionStatus
     statusImpl?: () => Promise<SessionStatus>
     createdAt?: Record<string, number>
+    getSessionDirectory?: (sessionID: string) => Promise<string | null>
   } = {}) {
     const createdAt = options.createdAt ?? {}
     const sessionFor = (id: string, overrides: Partial<Session> = {}): Session =>
@@ -64,7 +65,8 @@ describe('team coordination', () => {
     const status = vi.fn(options.statusImpl ?? (async () => options.statuses ?? {}))
     const { client } = createFakeForgeClient({ session: { get, status } })
     const logger = createMockLogger()
-    return { deps: { client, logger }, get, status, logger }
+    const getSessionDirectory = options.getSessionDirectory ?? (async () => directory)
+    return { deps: { client, logger, getSessionDirectory }, get, status, logger }
   }
 
   function input(tool: string, sessionID: string, args: ToolArgs) {
@@ -143,6 +145,54 @@ describe('team coordination', () => {
     await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
 
     expect(status).not.toHaveBeenCalled()
+  })
+
+  test('a failing status lookup refuses the edit with the normal conflict message', async () => {
+    const { deps, logger } = createDeps({
+      statusImpl: async () => {
+        throw new Error('status boom')
+      },
+    })
+    const hook = createTeamToolBeforeHook(deps)
+
+    await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+
+    await expect(
+      hook(input('edit', B, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
+    ).rejects.toThrow(/Refusing to edit src\/a\.ts: Alice is editing it/)
+    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining('[team]'))
+  })
+
+  test('a relative path resolves against the freshly returned session directory', async () => {
+    const moved = mkdtempSync(join(tmpdir(), 'forge-team-moved-'))
+    try {
+      let current = directory
+      const { deps } = createDeps({ getSessionDirectory: async () => current })
+      const hook = createTeamToolBeforeHook(deps)
+
+      await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+      expect(foreignClaimOwners(ROOT, B, [key('src/a.ts')])).toEqual([A])
+
+      current = moved
+      await hook(input('edit', B, { path: 'src/b.ts' }), { args: { path: 'src/b.ts' } })
+
+      expect(foreignClaimOwners(ROOT, A, [resolveToolPath('src/b.ts', moved)])).toEqual([B])
+      expect(foreignClaimOwners(ROOT, A, [key('src/b.ts')])).toEqual([])
+    } finally {
+      rmSync(moved, { recursive: true, force: true })
+    }
+  })
+
+  test('the hook claims nothing when the session directory cannot be resolved', async () => {
+    const { deps, logger } = createDeps({ getSessionDirectory: async () => null })
+    const hook = createTeamToolBeforeHook(deps)
+
+    await expect(
+      hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
+    ).resolves.toBeUndefined()
+
+    expect(foreignClaimOwners(ROOT, B, [key('src/a.ts')])).toEqual([])
+    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining('[team]'))
   })
 
   test('a patch whose second file is claimed by a live sibling throws and claims neither', async () => {

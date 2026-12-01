@@ -4,7 +4,7 @@ import type { Database } from 'bun:sqlite'
 import type { Session } from '../../src/client/port'
 import { createTeamNoteTool } from '../../src/tools/team-note'
 import { createToolManifest } from '../../src/tools'
-import { resetTeamBoard, takeTeamEvents } from '../../src/services/team-board'
+import { resetTeamBoard, hasTeam, postNote, takeTeamEvents } from '../../src/services/team-board'
 import { createFakeForgeClient } from '../helpers/fake-client'
 import { buildToolContext } from '../helpers/tool-context'
 import { createTestDb } from '../helpers/test-db'
@@ -87,6 +87,38 @@ describe('team-note tool', () => {
         text: 'run the node project only',
       },
     ])
+  })
+
+  test('a nested orchestrator posts to its own team and its parent team', async () => {
+    postNote('ses_child', 'ses_grandchild', 'seed')
+    const tool = teamToolFor(async (sessionID) => sessionInfo(sessionID, 'ses_parent'))
+
+    const result = await tool.execute({ text: 'shared note' }, callContext('ses_child'))
+
+    expect(result).toBe('Note posted to the team.')
+    expect(
+      takeTeamEvents({ teamID: 'ses_parent', sessionID: 'ses_other', isLive: () => true, since: 0 }).map(
+        (event) => event.text,
+      ),
+    ).toEqual(['shared note'])
+    expect(
+      takeTeamEvents({ teamID: 'ses_child', sessionID: 'ses_other', isLive: () => true, since: 0 }).map(
+        (event) => event.text,
+      ),
+    ).toEqual(['seed', 'shared note'])
+  })
+
+  test('a child without its own team posts only to the parent team and does not create one', async () => {
+    const tool = teamToolFor(async (sessionID) => sessionInfo(sessionID, 'ses_parent'))
+
+    await tool.execute({ text: 'only the parent team' }, callContext('ses_child'))
+
+    expect(hasTeam('ses_child')).toBe(false)
+    expect(
+      takeTeamEvents({ teamID: 'ses_parent', sessionID: 'ses_other', isLive: () => true, since: 0 }).map(
+        (event) => event.text,
+      ),
+    ).toEqual(['only the parent team'])
   })
 
   test('a failed session lookup posts nothing and reports it', async () => {

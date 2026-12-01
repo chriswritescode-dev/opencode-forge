@@ -6,6 +6,7 @@ import {
   foreignClaimOwners,
   formatTeamEvents,
   hasTeamWaits,
+  hasTeam,
   hasUnseenTeamEvents,
   postNote,
   recordWait,
@@ -51,7 +52,6 @@ describe('team-board', () => {
       sessionID: 'ses_child',
       parentID: null,
       title: 'Child',
-      directory: '/repo',
       createdAt: 0,
     })
     expect(second).toBe(first)
@@ -84,12 +84,11 @@ describe('team-board', () => {
         sessionID: 'ses_child',
         parentID: 'ses_root',
         title: '',
-        directory: '/repo',
         createdAt: 0,
       }),
     ).toBe('ses_root')
     expect(
-      teamIdFor({ sessionID: 'ses_root', parentID: null, title: '', directory: '/repo', createdAt: 0 }),
+      teamIdFor({ sessionID: 'ses_root', parentID: null, title: '', createdAt: 0 }),
     ).toBe('ses_root')
   })
 
@@ -383,6 +382,16 @@ describe('team-board', () => {
     expect(hasTeamWaits('root', 'c')).toBe(false)
     expect(hasTeamWaits('ghost', 'b')).toBe(false)
     expect(hasUnseenTeamEvents('ghost', 'b')).toBe(false)
+  })
+
+  test('hasTeam reports an existing team and does not create one', () => {
+    expect(hasTeam('root')).toBe(false)
+    expect(hasTeam('ghost')).toBe(false)
+
+    postNote('root', 'a', 'hello')
+
+    expect(hasTeam('root')).toBe(true)
+    expect(hasTeam('ghost')).toBe(false)
   })
 
   test('takeFreedFiles keeps a file held by a live owner', () => {

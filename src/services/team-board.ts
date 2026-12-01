@@ -6,7 +6,6 @@ export interface TeamMember {
   sessionID: string
   parentID: string | null
   title: string
-  directory: string
   createdAt: number
 }
 
@@ -79,7 +78,6 @@ export async function resolveTeamMember(
     sessionID,
     parentID: session.parentID ?? null,
     title: session.title,
-    directory: session.directory,
     createdAt: session.time.created,
   }
   store.members.set(sessionID, member)
@@ -88,6 +86,10 @@ export async function resolveTeamMember(
 
 export function teamIdFor(member: TeamMember): string {
   return member.parentID ?? member.sessionID
+}
+
+export function hasTeam(teamID: string): boolean {
+  return store.teams.get(teamID) !== undefined
 }
 
 function getOrCreateTeam(teamID: string): Team {

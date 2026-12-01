@@ -24,6 +24,10 @@ interface TeamCoordinationDeps {
   logger: Logger
 }
 
+interface TeamBeforeHookDeps extends TeamCoordinationDeps {
+  getSessionDirectory: (sessionID: string) => Promise<string | null>
+}
+
 async function buildLivenessPredicate(deps: TeamCoordinationDeps): Promise<(sessionID: string) => boolean> {
   const statuses = await deps.client.session.status()
   return (sessionID: string): boolean => {
@@ -38,7 +42,7 @@ function fileDisplay(key: string, directory: string): string {
   return rel
 }
 
-export function createTeamToolBeforeHook(deps: TeamCoordinationDeps): ToolBeforeHook {
+export function createTeamToolBeforeHook(deps: TeamBeforeHookDeps): ToolBeforeHook {
   return async (input, output) => {
     if (!WRITE_FILE_TOOLS.has(input.tool)) return
 
@@ -49,13 +53,26 @@ export function createTeamToolBeforeHook(deps: TeamCoordinationDeps): ToolBefore
     const targets = fileToolTargets(input.tool, output.args)
     if (targets.length === 0) return
 
+    const directory = await deps.getSessionDirectory(input.sessionID)
+    if (directory === null) {
+      deps.logger.debug(
+        `[team] could not resolve the directory for session ${input.sessionID}, so no claim was made`,
+      )
+      return
+    }
+
     const files: TeamFile[] = targets.map((target) => {
-      const key = resolveToolPath(target, member.directory)
-      return { key, display: fileDisplay(key, member.directory) }
+      const key = resolveToolPath(target, directory)
+      return { key, display: fileDisplay(key, directory) }
     })
 
     const isLive = foreignClaimOwners(teamID, input.sessionID, files.map((file) => file.key)).length > 0
-      ? await buildLivenessPredicate(deps)
+      ? await buildLivenessPredicate(deps).catch((err) => {
+          deps.logger.debug(
+            `[team] status lookup failed for session ${input.sessionID}: ${errorMessage(err)}`,
+          )
+          return () => true
+        })
       : () => false
 
     const conflict = claimFiles({ teamID, sessionID: input.sessionID, files, isLive })

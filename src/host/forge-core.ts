@@ -1030,7 +1030,11 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     resolveSandboxForSession,
     logger,
   })
-  const teamBeforeHook = createTeamToolBeforeHook({ client: forgeClient, logger })
+  const teamBeforeHook = createTeamToolBeforeHook({
+    client: forgeClient,
+    logger,
+    getSessionDirectory: async (id) => (await hostSessionIdentityLookup(id))?.directory ?? null,
+  })
   const teamNoticeProvider = createTeamNoticeProvider({ client: forgeClient, logger })
 
   const architectReminderFor = (agent: string | undefined): string | null => {

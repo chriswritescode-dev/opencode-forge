@@ -1,6 +1,6 @@
 import { tool, type ToolDefinition } from './tool'
 import type { ToolContext } from './types'
-import { postNote, resolveTeamMember, teamIdFor } from '../services/team-board'
+import { hasTeam, postNote, resolveTeamMember, teamIdFor } from '../services/team-board'
 
 const z = tool.schema
 
@@ -16,6 +16,9 @@ export function createTeamNoteTool(ctx: ToolContext): ToolDefinition {
         return 'Could not resolve this session, so the note was not posted.'
       }
       postNote(teamIdFor(member), context.sessionID, args.text)
+      if (member.parentID !== null && hasTeam(context.sessionID)) {
+        postNote(context.sessionID, context.sessionID, args.text)
+      }
       return 'Note posted to the team.'
     },
   })
