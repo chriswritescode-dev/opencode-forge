@@ -193,8 +193,12 @@ export function takeFreedFiles(input: {
   return freed
 }
 
+function toSingleLine(text: string): string {
+  return text.replace(/<\/?team-activity>/gi, '').replace(/\s+/g, ' ').trim()
+}
+
 export function postNote(teamID: string, sessionID: string, text: string): void {
-  appendEvent(getOrCreateTeam(teamID), { sessionID, kind: 'note', text })
+  appendEvent(getOrCreateTeam(teamID), { sessionID, kind: 'note', text: toSingleLine(text) })
 }
 
 function cursorFor(team: Team, sessionID: string): number {

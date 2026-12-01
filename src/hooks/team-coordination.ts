@@ -68,7 +68,7 @@ export function createTeamToolBeforeHook(deps: TeamBeforeHookDeps): ToolBeforeHo
 
     const isLive = foreignClaimOwners(teamID, input.sessionID, files.map((file) => file.key)).length > 0
       ? await buildLivenessPredicate(deps).catch((err) => {
-          deps.logger.debug(
+          deps.logger.error(
             `[team] status lookup failed for session ${input.sessionID}: ${errorMessage(err)}`,
           )
           return () => true

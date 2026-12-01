@@ -160,7 +160,7 @@ describe('team coordination', () => {
     await expect(
       hook(input('edit', B, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
     ).rejects.toThrow(/Refusing to edit src\/a\.ts: Alice is editing it/)
-    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining('[team]'))
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('[team] status lookup failed'))
   })
 
   test('a relative path resolves against the freshly returned session directory', async () => {
