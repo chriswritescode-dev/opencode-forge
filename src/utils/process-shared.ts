@@ -26,7 +26,7 @@ export interface ForgeSharedRegistries {
   'loop-registry.v2': Map<string, Set<string>>
   'sandbox-secret-providers.v1': Map<string, SandboxSecretProvider>
   'sandbox-template-build.v1': SandboxTemplateBuildTracker
-  'team-board.v2': TeamBoardStore
+  'team-board.v3': TeamBoardStore
 }
 
 declare global {

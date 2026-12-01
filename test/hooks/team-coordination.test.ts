@@ -6,7 +6,7 @@ import type { Session, SessionStatus } from '../../src/client/port'
 import { resolveToolPath } from '../../src/hooks/sandbox-tools'
 import { createTeamNoticeProvider, createTeamToolBeforeHook } from '../../src/hooks/team-coordination'
 import type { ToolArgs } from '../../src/hooks/tool-hook-types'
-import { foreignClaimOwners, postNote, resetTeamBoard } from '../../src/services/team-board'
+import { foreignClaimOwners, postNote, releaseFailedClaims, resetTeamBoard } from '../../src/services/team-board'
 import { createFakeForgeClient } from '../helpers/fake-client'
 import { createMockLogger } from '../helpers/logger'
 
@@ -215,6 +215,19 @@ describe('team coordination', () => {
 
     expect(foreignClaimOwners(ROOT, B, [key('src/b.ts')])).toEqual([])
     expect(foreignClaimOwners(ROOT, A, [key('src/b.ts')])).toEqual([])
+  })
+
+  test('the hook records the claim under the tool call id so a failed call can release it', async () => {
+    const { deps } = createDeps()
+    const hook = createTeamToolBeforeHook(deps)
+
+    await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    expect(foreignClaimOwners(ROOT, B, [key('src/a.ts')])).toEqual([A])
+
+    releaseFailedClaims('call_1')
+
+    expect(foreignClaimOwners(ROOT, B, [key('src/a.ts')])).toEqual([])
+    expect(await createTeamNoticeProvider(deps)(B)).toBeNull()
   })
 
   test('the notice provider reports a sibling edit once', async () => {

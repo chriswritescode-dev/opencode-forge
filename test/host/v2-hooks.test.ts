@@ -80,6 +80,7 @@ interface StubCoreOptions {
   toolBefore?: ForgeHooksV2Core['toolBefore']
   toolAfter?: ForgeHooksV2Core['toolAfter']
   teamNotices?: ForgeHooksV2Core['teamNotices']
+  teamToolFailed?: ForgeHooksV2Core['teamToolFailed']
   chatMessage?: ForgeHooksV2Core['chatMessage']
   syncSandboxInstructions?: ForgeHooksV2Core['syncSandboxInstructions']
   compacting?: ForgeHooksV2Core['compacting']
@@ -110,6 +111,7 @@ function createStubCore(options: StubCoreOptions = {}): StubCore {
       await options.toolAfter?.(input, output)
     },
     teamNotices: options.teamNotices ?? (async () => null),
+    teamToolFailed: options.teamToolFailed ?? (() => {}),
     chatMessage: async (input, output) => {
       const parts = (output as { parts: Array<{ text: string }> }).parts
       prompts.push({ sessionID: input.sessionID, messageID: input.messageID, text: parts[0]!.text })
@@ -647,6 +649,51 @@ describe('registerForgeHooksV2 tool hooks', () => {
     await invokeHook(hooks, 'tool', 'execute.after', event)
 
     expect(after).toEqual([{ tool: 'bash', output: 'command failed' }])
+  })
+
+  test('execute.after releases the failed call claims', async () => {
+    const { ctx, hooks } = createFakeV2Context()
+    const teamToolFailed = vi.fn()
+    const { core, after } = createStubCore({ teamToolFailed })
+    await registerHooks(ctx, core)
+
+    const event = {
+      tool: 'edit',
+      sessionID: 'ses_1',
+      agent: 'code',
+      messageID: 'msg_1',
+      id: 'call_1',
+      codemode: false,
+      input: { path: 'src/a.ts' },
+      status: 'error' as const,
+      error: { message: 'oldString not found' },
+    }
+    await invokeHook(hooks, 'tool', 'execute.after', event)
+
+    expect(teamToolFailed).toHaveBeenCalledWith('call_1')
+    expect(after).toEqual([{ tool: 'edit', output: 'oldString not found' }])
+  })
+
+  test('execute.after keeps the claim of a successful call', async () => {
+    const { ctx, hooks } = createFakeV2Context()
+    const teamToolFailed = vi.fn()
+    const { core } = createStubCore({ teamToolFailed })
+    await registerHooks(ctx, core)
+
+    const event = {
+      tool: 'edit',
+      sessionID: 'ses_1',
+      agent: 'code',
+      messageID: 'msg_1',
+      id: 'call_1',
+      codemode: false,
+      input: { path: 'src/a.ts' },
+      status: 'completed' as const,
+      result: { content: 'edited', metadata: {} },
+    }
+    await invokeHook(hooks, 'tool', 'execute.after', event)
+
+    expect(teamToolFailed).not.toHaveBeenCalled()
   })
 
   test('execute.after appends a team notice to string content', async () => {

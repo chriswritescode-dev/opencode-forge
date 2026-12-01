@@ -38,6 +38,7 @@ import { createTools } from '../tools'
 import { createToolExecuteBeforeHook, createToolExecuteAfterHook, createPlanApprovalEventHook } from '../hooks'
 import { createSandboxToolBeforeHook, createSandboxToolAfterHook } from '../hooks/sandbox-tools'
 import { createTeamNoticeProvider, createTeamToolBeforeHook } from '../hooks/team-coordination'
+import { releaseFailedClaims } from '../services/team-board'
 import type { ToolAfterInput, ToolAfterOutput, ToolBeforeInput, ToolBeforeOutput } from '../hooks/tool-hook-types'
 import type { ToolDefinition } from '../tools/tool'
 import type { ForgeWorkspaceAdapter } from '../workspace/forge-adapter'
@@ -82,6 +83,7 @@ export interface ForgeCore {
   toolBefore(input: ToolBeforeInput, output: ToolBeforeOutput): Promise<void>
   toolAfter(input: ToolAfterInput, output: ToolAfterOutput): Promise<void>
   teamNotices(sessionID: string): Promise<string | null>
+  teamToolFailed(callID: string): void
   compacting(input: { sessionID: string }, output: { context: string[]; prompt?: string }): Promise<void>
   architectReminderFor(agent: string | undefined): string | null
   systemAddendumFor(agent: string | undefined): string | null
@@ -1319,6 +1321,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       await toolExecuteAfterHook!(input, output)
     },
     teamNotices: teamNoticeProvider,
+    teamToolFailed: (callID) => releaseFailedClaims(callID),
     compacting: async (input, output) => {
       logger.log(`Compacting triggered`)
       await sessionHooks.onCompacting(input, output)

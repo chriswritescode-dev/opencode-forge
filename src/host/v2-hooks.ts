@@ -31,6 +31,7 @@ export type ForgeHooksV2Core = Pick<
   | 'toolBefore'
   | 'toolAfter'
   | 'teamNotices'
+  | 'teamToolFailed'
   | 'chatMessage'
   | 'syncSandboxInstructions'
   | 'compacting'
@@ -287,6 +288,7 @@ export async function registerForgeHooksV2(
       args: toolArgsSchema.safeParse(event.input).data ?? {},
     }
     if (event.status === 'error') {
+      core.teamToolFailed(input.callID)
       await core.toolAfter(input, { title: '', output: event.error.message, metadata: {} })
       return
     }
