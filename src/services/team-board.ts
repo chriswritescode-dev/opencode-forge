@@ -16,6 +16,7 @@ export interface TeamEvent {
   kind: 'edit' | 'note' | 'wait'
   text: string
   to?: string
+  key?: string
 }
 
 export interface TeamFile {
@@ -36,23 +37,33 @@ export interface Team {
   waits: Map<string, Map<string, TeamFile>>
 }
 
+export interface ClaimedCall {
+  teamID: string
+  sessionID: string
+  keys: string[]
+  seqs: number[]
+}
+
 export interface TeamBoardStore {
   members: LRUCache<TeamMember>
   teams: LRUCache<Team>
+  callClaims: LRUCache<ClaimedCall>
 }
 
 const MAX_TEAM_EVENTS = 100
 
 const TEAM_LABEL_MAX_LENGTH = 60
 
-const store = processShared('team-board.v2', () => ({
+const store = processShared('team-board.v3', () => ({
   members: new LRUCache<TeamMember>(1000),
   teams: new LRUCache<Team>(200),
+  callClaims: new LRUCache<ClaimedCall>(1000),
 }))
 
 export function resetTeamBoard(): void {
   store.members.clear()
   store.teams.clear()
+  store.callClaims.clear()
 }
 
 async function fetchSession(
@@ -106,12 +117,14 @@ function getOrCreateTeam(teamID: string): Team {
   return team
 }
 
-function appendEvent(team: Team, event: Omit<TeamEvent, 'seq' | 'at'>): void {
-  team.events.push({ seq: team.nextSeq, at: Date.now(), ...event })
+function appendEvent(team: Team, event: Omit<TeamEvent, 'seq' | 'at'>): number {
+  const seq = team.nextSeq
+  team.events.push({ seq, at: Date.now(), ...event })
   team.nextSeq += 1
   if (team.events.length > MAX_TEAM_EVENTS) {
     team.events.splice(0, team.events.length - MAX_TEAM_EVENTS)
   }
+  return seq
 }
 
 export function foreignClaimOwners(
@@ -134,6 +147,7 @@ export function claimFiles(input: {
   sessionID: string
   files: ReadonlyArray<TeamFile>
   isLive: (sessionID: string) => boolean
+  callID?: string
 }): TeamClaimConflict | null {
   const team = getOrCreateTeam(input.teamID)
   for (const file of input.files) {
@@ -142,15 +156,41 @@ export function claimFiles(input: {
       return { file, ownerSessionID: owner }
     }
   }
+  const claimedKeys: string[] = []
+  const claimedSeqs: number[] = []
   for (const file of input.files) {
     if (team.claims.get(file.key) === input.sessionID) continue
     team.claims.set(file.key, input.sessionID)
-    appendEvent(team, { sessionID: input.sessionID, kind: 'edit', text: file.display })
+    claimedKeys.push(file.key)
+    claimedSeqs.push(
+      appendEvent(team, { sessionID: input.sessionID, kind: 'edit', text: file.display, key: file.key }),
+    )
   }
   for (const file of input.files) {
     team.waits.get(input.sessionID)?.delete(file.key)
   }
+  if (input.callID !== undefined && claimedKeys.length > 0) {
+    store.callClaims.set(input.callID, {
+      teamID: input.teamID,
+      sessionID: input.sessionID,
+      keys: claimedKeys,
+      seqs: claimedSeqs,
+    })
+  }
   return null
+}
+
+export function releaseFailedClaims(callID: string): void {
+  const entry = store.callClaims.get(callID)
+  if (entry === undefined) return
+  store.callClaims.delete(callID)
+  const team = store.teams.get(entry.teamID)
+  if (team === undefined) return
+  for (const key of entry.keys) {
+    if (team.claims.get(key) === entry.sessionID) team.claims.delete(key)
+  }
+  const seqs = new Set(entry.seqs)
+  team.events = team.events.filter((event) => !seqs.has(event.seq))
 }
 
 export function recordWait(
@@ -239,7 +279,14 @@ export function takeTeamEvents(input: {
   if (team === undefined) return []
   const taken = team.events.filter((event) => event.seq >= cursorFor(team, input.sessionID))
   team.cursors.set(input.sessionID, team.nextSeq)
-  return taken.filter((event) => event.at >= input.since && isEventVisible(input, event))
+  return taken.filter(
+    (event) =>
+      (event.at >= input.since ||
+        (event.kind === 'edit' &&
+          event.key !== undefined &&
+          team.claims.get(event.key) === event.sessionID)) &&
+      isEventVisible(input, event),
+  )
 }
 
 export function teamMemberLabel(teamID: string, sessionID: string): string {

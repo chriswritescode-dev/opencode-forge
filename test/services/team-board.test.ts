@@ -10,6 +10,7 @@ import {
   hasUnseenTeamEvents,
   postNote,
   recordWait,
+  releaseFailedClaims,
   resetTeamBoard,
   resolveTeamMember,
   takeFreedFiles,
@@ -172,8 +173,49 @@ describe('team-board', () => {
     const events = takeTeamEvents({ teamID: 'root', sessionID: 'b', isLive: liveAlways, since: 0 })
 
     expect(events).toEqual([
-      { seq: 1, at: expect.any(Number), sessionID: 'a', kind: 'edit', text: 'src/a.ts' },
+      { seq: 1, at: expect.any(Number), sessionID: 'a', kind: 'edit', text: 'src/a.ts', key: 'f1' },
     ])
+  })
+
+  test('releaseFailedClaims releases only the files that call newly claimed', () => {
+    const owned = { key: 'f1', display: 'src/a.ts' }
+    const added = { key: 'f2', display: 'src/b.ts' }
+    claimFiles({ teamID: 'root', sessionID: 'a', files: [owned], isLive: liveAlways })
+    claimFiles({ teamID: 'root', sessionID: 'a', files: [owned, added], isLive: liveAlways, callID: 'call_1' })
+
+    releaseFailedClaims('call_1')
+
+    expect(foreignClaimOwners('root', 'b', ['f1'])).toEqual(['a'])
+    expect(foreignClaimOwners('root', 'b', ['f2'])).toEqual([])
+  })
+
+  test('releaseFailedClaims removes the edit events that call appended', () => {
+    claimFiles({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [{ key: 'f1', display: 'src/a.ts' }],
+      isLive: liveAlways,
+      callID: 'call_1',
+    })
+
+    releaseFailedClaims('call_1')
+
+    expect(takeTeamEvents({ teamID: 'root', sessionID: 'b', isLive: liveAlways, since: 0 })).toEqual([])
+  })
+
+  test('releaseFailedClaims ignores an unknown call id', () => {
+    claimFiles({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [{ key: 'f1', display: 'src/a.ts' }],
+      isLive: liveAlways,
+      callID: 'call_1',
+    })
+
+    releaseFailedClaims('call_unknown')
+
+    expect(foreignClaimOwners('root', 'b', ['f1'])).toEqual(['a'])
+    expect(takeTeamEvents({ teamID: 'root', sessionID: 'b', isLive: liveAlways, since: 0 })).toHaveLength(1)
   })
 
   test('foreignClaimOwners returns other owners only and does not create a team', () => {
@@ -276,6 +318,37 @@ describe('team-board', () => {
 
     expect(all.map((event) => event.text)).toEqual(['early', 'late'])
     expect(all.map((event) => event.at)).toEqual([1000, 3000])
+  })
+
+  test('takeTeamEvents delivers a live pre-creation edit but not a pre-creation note', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(1000))
+    postNote('root', 'a', 'early note')
+    claimFiles({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [{ key: 'f1', display: 'src/a.ts' }],
+      isLive: liveAlways,
+    })
+
+    const events = takeTeamEvents({ teamID: 'root', sessionID: 'b', isLive: liveAlways, since: 2000 })
+
+    expect(events.map((event) => event.text)).toEqual(['src/a.ts'])
+  })
+
+  test('takeTeamEvents drops a pre-creation edit whose claim is gone', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(1000))
+    claimFiles({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [{ key: 'f1', display: 'src/a.ts' }],
+      isLive: liveAlways,
+      callID: 'call_1',
+    })
+    releaseFailedClaims('call_1')
+
+    expect(takeTeamEvents({ teamID: 'root', sessionID: 'b', isLive: liveAlways, since: 2000 })).toEqual([])
   })
 
   test('takeTeamEvents returns nothing on a second take or an unknown team', () => {

@@ -75,7 +75,7 @@ export function createTeamToolBeforeHook(deps: TeamBeforeHookDeps): ToolBeforeHo
         })
       : () => false
 
-    const conflict = claimFiles({ teamID, sessionID: input.sessionID, files, isLive })
+    const conflict = claimFiles({ teamID, sessionID: input.sessionID, files, isLive, callID: input.callID })
     if (conflict) {
       recordWait(teamID, input.sessionID, conflict.file, conflict.ownerSessionID)
       throw new Error(

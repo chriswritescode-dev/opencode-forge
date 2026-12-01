@@ -127,7 +127,7 @@ describe('Agent definitions', () => {
       expect(prompt).toContain('A minion report is a claim, not evidence')
       expect(prompt).toContain('Read the actual diff')
       expect(prompt).toContain('Send inaccurate, incomplete, or out-of-scope work back')
-      expect(prompt).toContain('After two failed attempts on the same task')
+      expect(prompt).toContain('After one failed retry on the same task')
       expect(prompt).toContain('files changed, behavior implemented, validation run')
       expect(prompt).toContain('execute-plan')
       expect(prompt).toContain('loop-cancel')
