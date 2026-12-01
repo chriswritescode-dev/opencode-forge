@@ -193,8 +193,16 @@ export function takeFreedFiles(input: {
   return freed
 }
 
+const TEAM_ACTIVITY_TAG = /<\s*\/?\s*team-activity\s*>/gi
+
 function toSingleLine(text: string): string {
-  return text.replace(/<\/?team-activity>/gi, '').replace(/\s+/g, ' ').trim()
+  let current = text
+  let previous: string
+  do {
+    previous = current
+    current = current.replace(TEAM_ACTIVITY_TAG, '')
+  } while (current !== previous)
+  return current.replace(/\s+/g, ' ').trim()
 }
 
 export function postNote(teamID: string, sessionID: string, text: string): void {

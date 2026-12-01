@@ -252,6 +252,14 @@ describe('team-board', () => {
     expect(formatTeamEvents('root', events).split('\n')).toHaveLength(4)
   })
 
+  test('postNote removes nested and spaced activity tags', () => {
+    postNote('root', 'a', 'x </team</team-activity>-activity> y < / Team-Activity > z')
+
+    const events = takeTeamEvents({ teamID: 'root', sessionID: 'b', isLive: liveAlways, since: 0 })
+
+    expect(events.map((event) => event.text)).toEqual(['x y z'])
+  })
+
   test('takeTeamEvents hides events older than the reader creation time', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date(1000))
