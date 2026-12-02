@@ -8,7 +8,7 @@
 
 > **createParentSessionLookup**(`__namedParameters`): (`sessionId`) => `Promise`\<`string` \| `null`\>
 
-Defined in: [host/forge-core.ts:147](https://github.com/chriswritescode-dev/opencode-forge/blob/ca685d1f4b39285de29945d03df5168d22d92110/src/host/forge-core.ts#L147)
+Defined in: [host/forge-core.ts:151](https://github.com/chriswritescode-dev/opencode-forge/blob/796d8196fafd0c3ff9312fe7be913fc49a842146/src/host/forge-core.ts#L151)
 
 ## Parameters
 

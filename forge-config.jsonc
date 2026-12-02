@@ -183,7 +183,17 @@
     //   // even when public egress is open. Exposes every service on your LAN to agent-run commands.
     //   // Applied at create time; the loop settings dialog and the `Sandbox settings` dialog can
     //   // override it per sandbox. Defaults to false.
-    //   "allowLan": false
+    //   "allowLan": false,
+    //   // Inclusive host port range split into aligned pairs ([start, start+1], [start+2, start+3], …),
+    //   // from which each host-session sandbox gets ONE pair of consecutive published TCP ports, so a
+    //   // dev server running inside it opens in the host browser at http://localhost:P; a backend on
+    //   // P+1 is reachable at http://localhost:P+1. The same numbers are used inside the guest, where
+    //   // the servers must listen on 0.0.0.0:P (and 0.0.0.0:P+1); one bound to 127.0.0.1 there is
+    //   // unreachable. Published on host loopback only, never the LAN, and loop sandboxes get no ports.
+    //   // A trailing odd port is unused, so the default gives 15 pairs. Non-integer, inverted, outside
+    //   // 1024–65535, or shorter-than-2-port values are logged and these defaults are used. Set to false
+    //   // to disable port publishing entirely, so no host ports are mapped.
+    //   "publishedPorts": { "start": 28100, "end": 28129 }
     // },
     // Additional host directories to bind-mount into the sandbox at their identical host path.
     // "readonly" defaults to true (read-only); set false to grant the sandbox read-write access.

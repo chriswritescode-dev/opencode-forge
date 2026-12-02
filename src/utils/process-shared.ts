@@ -7,6 +7,7 @@ import type { IdleGateStore } from '../loop/idle-gate'
 import type { InFlightEntry } from '../loop/in-flight-guard'
 import type { SandboxSecretProvider } from '../sandbox/secrets'
 import type { SandboxTemplateBuildTracker } from '../sandbox/template'
+import type { TeamBoardStore } from '../services/team-board'
 import type { LRUCache } from './lru-cache'
 
 export interface ForgeSharedRegistries {
@@ -27,6 +28,7 @@ export interface ForgeSharedRegistries {
   'sandbox-template-build.v1': SandboxTemplateBuildTracker
   'start-owner.v1': string
   'start-in-flight.v2': Map<string, Set<string>>
+  'team-board.v3': TeamBoardStore
 }
 
 declare global {

@@ -63,6 +63,16 @@ The `minion` subagent implements exactly one scoped change and never delegates. 
 
 Source: [`buildMinionAgent()`](../src/agents/minion.ts).
 
+## Team coordination
+
+Subagents launched under the same parent session form a team. Forge coordinates them without any setup:
+
+- **File claims.** The first `edit`, `write`, or `patch` a subagent makes to a file claims it. A sibling's edit to a file claimed by a subagent that is still running is refused with the owner's name. Forge then tells the owner that the sibling is waiting, and tells the sibling when the file is free. A claim stops blocking as soon as its owner is no longer running.
+- **Activity notices.** A subagent's tool results end with a `<team-activity>` block whenever siblings have started editing new files or posted notes since its last tool call.
+- **Notes.** `team-note` posts one short line to every agent in the team. The parent session receives notes, but not file activity, attached to its next tool result, and can post notes to all of its subagents the same way.
+
+The board lives in the OpenCode server's memory, so it is empty after a server restart. Edits made through the shell are not tracked. The `code` agent's prompt allows up to eight concurrent `minion` subagents.
+
 ## Slash Commands
 
 | Command | Description | Agent | Subtask |

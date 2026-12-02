@@ -1,4 +1,4 @@
-import type { MsbTemplateStatus, SandboxWorkspace, SandboxRuntime, SandboxState } from '../../src/sandbox/msb'
+import { MsbPortInUseError, type MsbTemplateStatus, type SandboxWorkspace, type SandboxRuntime, type SandboxState } from '../../src/sandbox/msb'
 import type { SandboxResources, SandboxSecretConfig } from '../../src/types'
 import type { SandboxRuntimeSettings } from '../../src/sandbox/loop-settings'
 
@@ -12,6 +12,7 @@ type MockCreateSandboxOpts = {
   secretEnv?: Record<string, string>
   restrictEgress?: boolean
   idleTimeout?: string
+  publishedPorts?: number[]
 }
 
 /**
@@ -36,6 +37,7 @@ export interface MockSandboxRuntime extends SandboxRuntime {
   setTemplateExists(exists: boolean): void
   setTemplateStatus(status: MsbTemplateStatus): void
   setRemoveThrow(shouldThrow: boolean): void
+  setPublishedPortFailures(count: number): void
 }
 
 /**
@@ -55,6 +57,7 @@ export function createMockSandboxRuntime(): MockSandboxRuntime {
   let shouldBeAvailable = true
   let templateStatus: MsbTemplateStatus = { kind: 'present' }
   let shouldRemoveThrow = false
+  let publishedPortFailures = 0
 
   const mock: MockSandboxRuntime = {
     checkAvailable: async () => shouldBeAvailable
@@ -68,6 +71,10 @@ export function createMockSandboxRuntime(): MockSandboxRuntime {
       opts?: MockCreateSandboxOpts,
     ) => {
       createSandboxCalls.push([name, workspaces, opts])
+      if (opts?.publishedPorts !== undefined && publishedPortFailures > 0) {
+        publishedPortFailures -= 1
+        throw new MsbPortInUseError(`ports ${opts.publishedPorts.join(',')} are already bound`)
+      }
       sandboxStates.set(name, 'running')
     },
     removeSandbox: async (name: string) => {
@@ -133,6 +140,9 @@ export function createMockSandboxRuntime(): MockSandboxRuntime {
     },
     setRemoveThrow: (shouldThrow: boolean) => {
       shouldRemoveThrow = shouldThrow
+    },
+    setPublishedPortFailures: (count: number) => {
+      publishedPortFailures = count
     },
   }
   return mock

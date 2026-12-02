@@ -1,4 +1,5 @@
 import type { Plugin } from '@opencode/plugin'
+import { LOOP_PHASE_TOOL_NAMES } from '../constants/loop'
 import { canonicalizePath } from '../sandbox/path'
 import { createToolManifest } from '../tools'
 import { tool, type ToolDefinition } from '../tools/tool'
@@ -45,6 +46,11 @@ function formatIssues(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; 
     .join('\n')
 }
 
+function toolOptions(name: string) {
+  const direct = name === 'team-note' || LOOP_PHASE_TOOL_NAMES.some((phaseName) => phaseName === name)
+  return direct ? { codemode: false as const } : { codemode: { pinned: true } }
+}
+
 export async function registerForgeToolsV2(
   ctx: Plugin.Context,
   tools: Promise<Record<string, ToolDefinition>>,
@@ -63,7 +69,7 @@ export async function registerForgeToolsV2(
         name,
         description: def.description,
         input: toJsonSchema(schema),
-        options: { codemode: false },
+        options: toolOptions(name),
         execute: async (input, context) => {
           const directory = await resolveSessionDirectory(ctx, context.sessionID)
           const pending = registry.get(canonicalizePath(directory))

@@ -1,7 +1,8 @@
 import { z } from 'zod'
 import type { WorkspaceExtra } from '../client/port'
-import type { LoopSandboxSettings, SandboxOverrides, SandboxResources, SandboxSecretConfig } from '../types'
+import type { Logger, LoopSandboxSettings, SandboxOverrides, SandboxResources, SandboxSecretConfig } from '../types'
 import { resolveSandboxSecret } from './secrets'
+import { PUBLISHED_PORTS_PER_SANDBOX, type PublishedPortRange } from './published-port'
 
 export const MSB_SIZE_RE = /^\d+(\.\d+)?[kmg]b?$/i
 
@@ -80,6 +81,32 @@ export interface SandboxRuntimeSettings {
   cpus: number
   memoryMib: number
   allowLan: boolean
+  publishedPorts?: number[]
+}
+
+export const DEFAULT_PUBLISHED_PORT_RANGE: PublishedPortRange = { start: 28100, end: 28129 }
+
+export function resolvePublishedPortRange(
+  config: { start: number; end: number } | false | null | undefined,
+  logger: Logger,
+): PublishedPortRange | undefined {
+  if (config === undefined) return { ...DEFAULT_PUBLISHED_PORT_RANGE }
+  if (config === false) return undefined
+  if (
+    config !== null &&
+    Number.isInteger(config.start) &&
+    Number.isInteger(config.end) &&
+    config.start >= 1024 &&
+    config.start <= config.end &&
+    config.end <= 65535 &&
+    config.end - config.start + 1 >= PUBLISHED_PORTS_PER_SANDBOX
+  ) {
+    return { start: config.start, end: config.end }
+  }
+  logger.log(
+    `Sandbox: invalid sandbox.network.publishedPorts ${JSON.stringify(config)}; using ${DEFAULT_PUBLISHED_PORT_RANGE.start}-${DEFAULT_PUBLISHED_PORT_RANGE.end}`,
+  )
+  return { ...DEFAULT_PUBLISHED_PORT_RANGE }
 }
 
 export function resolveSandboxResources(config?: SandboxResources, override?: SandboxResources): Required<SandboxResources> {

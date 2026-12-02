@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import type { SandboxRuntime, SandboxWorkspace, CreateSandboxOpts, SandboxState } from './msb'
-import { buildNetworkAllow, egressRestrictionRequested, describeMsbUnavailable, msbSizeToMib, normalizeMsbSize, parseMsbCpus, SANDBOX_CACHE_DIR, type MsbAvailability } from './msb'
+import { buildNetworkAllow, egressRestrictionRequested, describeMsbUnavailable, msbSizeToMib, normalizeMsbSize, parseMsbCpus, MsbPortInUseError, SANDBOX_CACHE_DIR, type MsbAvailability } from './msb'
 import { fetchSandboxSecretValues, resolveSandboxSecret, resolveSandboxSecretFilePath } from './secrets'
 import { resolveSandboxAllowLan, resolveSandboxResources, type SandboxRuntimeSettings } from './loop-settings'
+import { isHostPortFree, orderPublishedPortCandidates, type PublishedPortRange } from './published-port'
 import type { Logger, SandboxNetworkConfig, SandboxOverrides, SandboxResources, SandboxMountConfig, SandboxSecretConfig } from '../types'
 import { resolve, join, isAbsolute, basename, dirname, posix as posixPath } from 'path'
 import { mkdirSync, existsSync } from 'fs'
 import { readFile } from 'fs/promises'
 import { defaultGitService, type GitService } from '../utils/git-service'
 import { canonicalizePath, isSameOrDescendantPath, type SandboxMount } from './path'
+import { HOST_SESSION_KEY_PREFIX } from './session-controller'
 import { formatTemplateBuildCommands, type SandboxImageExtension } from './template'
 
 export interface SandboxManagerConfig {
@@ -28,6 +30,7 @@ export interface SandboxManagerConfig {
   fallbackSkillsDir?: string
   network?: SandboxNetworkConfig
   resolveIdleTimeout?: (worktreeName: string) => string | undefined
+  resolvePublishedPortRange?: (worktreeName: string) => PublishedPortRange | undefined
 }
 
 function normalizeContainerPath(path: string): string {
@@ -564,6 +567,59 @@ export function createSandboxManager(
     return { overrides, resources, cpus, memoryMib, allowLan, settings }
   }
 
+  async function collectClaimedPublishedPorts(containerName: string): Promise<Set<number>> {
+    const claimed = new Set<number>()
+    const names = await runtime.listSandboxesByPrefix(`forge-${HOST_SESSION_KEY_PREFIX}`)
+    const settings = await Promise.all(
+      names
+        .filter((name) => name !== containerName)
+        .map(async (name) => {
+          try {
+            return await runtime.readSandboxSettings(name)
+          } catch {
+            return null
+          }
+        }),
+    )
+    for (const setting of settings) {
+      for (const port of setting?.publishedPorts ?? []) claimed.add(port)
+    }
+    return claimed
+  }
+
+  async function createSandboxWithPublishedPorts(
+    worktreeName: string,
+    containerName: string,
+    workspaces: SandboxWorkspace[],
+    createOpts: CreateSandboxOpts,
+  ): Promise<number[] | undefined> {
+    const range = config.resolvePublishedPortRange?.(worktreeName)
+    if (!range) {
+      await runtime.createSandbox(containerName, workspaces, createOpts)
+      return undefined
+    }
+    const claimed = await collectClaimedPublishedPorts(containerName)
+    for (const ports of orderPublishedPortCandidates(containerName, range)) {
+      if (ports.some((port) => claimed.has(port))) continue
+      if (!(await Promise.all(ports.map((port) => isHostPortFree(port)))).every(Boolean)) continue
+      try {
+        await runtime.createSandbox(containerName, workspaces, { ...createOpts, publishedPorts: ports })
+        return ports
+      } catch (err) {
+        if (!(err instanceof MsbPortInUseError)) throw err
+        logger.log(`Sandbox: ports ${ports.join(',')} were taken while creating ${containerName}; trying the next pair`)
+        try {
+          await runtime.removeSandbox(containerName)
+        } catch (removeErr) {
+          logger.log(`Sandbox: could not remove ${containerName} after a port conflict: ${removeErr instanceof Error ? removeErr.message : String(removeErr)}`)
+        }
+      }
+    }
+    logger.log(`Sandbox: no published ports available for ${containerName} in range ${range.start}-${range.end}; creating it without any`)
+    await runtime.createSandbox(containerName, workspaces, createOpts)
+    return undefined
+  }
+
   function resolvePassthroughEnv(excluded: ReadonlySet<string>): string[] {
     const names: string[] = []
     const seen = new Set<string>()
@@ -874,12 +930,15 @@ export function createSandboxManager(
     if (Object.keys(secretEnv).length > 0) createOpts.secretEnv = secretEnv
     const idleTimeout = config.resolveIdleTimeout?.(worktreeName)
     if (idleTimeout) createOpts.idleTimeout = idleTimeout
-    await runtime.createSandbox(containerName, workspaces, createOpts)
+    const publishedPorts = await createSandboxWithPublishedPorts(worktreeName, containerName, workspaces, createOpts)
     warnedSandboxVars.delete(containerName)
     await prepareCacheDisk(containerName)
     convergedSecrets.add(containerName)
     recordHandledSecretEnvs(containerName, secrets)
-    registerActiveSandbox(worktreeName, containerName, projectDir, startedAt, mounts, { settings: target.settings })
+    const createdSettings = target.settings === undefined
+      ? undefined
+      : publishedPorts === undefined ? target.settings : { ...target.settings, publishedPorts }
+    registerActiveSandbox(worktreeName, containerName, projectDir, startedAt, mounts, { settings: createdSettings })
     logger.log(`Sandbox ${containerName} started`)
 
     return { containerName }
@@ -1072,7 +1131,9 @@ export function createSandboxManager(
     }
     logger.log(`Sandbox ${active.containerName}: resizing to cpus=${cpus} memory=${memoryMib}MiB (restarts the sandbox)`)
     await runtime.resizeSandbox(active.containerName, { cpus: target.resources.cpus, memory: target.resources.memory })
-    active.settings = { cpus, memoryMib, allowLan: current.allowLan }
+    const resizedSettings: SandboxRuntimeSettings = { cpus, memoryMib, allowLan: current.allowLan }
+    if (current.publishedPorts !== undefined) resizedSettings.publishedPorts = current.publishedPorts
+    active.settings = resizedSettings
     lastLivenessCheck.set(worktreeName, Date.now())
     return 'resized'
   }

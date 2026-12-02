@@ -18,7 +18,7 @@ import { createMsbRuntime, describeMsbUnavailable } from '../sandbox/msb'
 import { collectLegacySandboxConfigWarnings } from '../sandbox/config-warnings'
 import { defaultGitService } from '../utils/git-service'
 import { resolveSandboxContextForLoop, isSandboxConfigEnabled, isSandboxEnabled, isHostSessionsDefaultEnabled, resolveSandboxMountConfigs, type SandboxContext } from '../sandbox/context'
-import { readLoopSandboxSettings, readSandboxOverrides, resolveSandboxAllowLan, resolveSandboxResources } from '../sandbox/loop-settings'
+import { readLoopSandboxSettings, readSandboxOverrides, resolvePublishedPortRange, resolveSandboxAllowLan, resolveSandboxResources } from '../sandbox/loop-settings'
 import { describeInvalidLoopSecrets } from '../sandbox/secrets'
 import { createEnvironmentProbe } from '../sandbox/env-probe'
 import { resolveOpencodeTmpDir, resolveForgeDataDir } from '../utils/opencode-paths'
@@ -37,6 +37,8 @@ import { parseAutoApproveDenyRules } from '../utils/auto-approve-policy'
 import { createTools } from '../tools'
 import { createToolExecuteBeforeHook, createToolExecuteAfterHook, createPlanApprovalEventHook } from '../hooks'
 import { createSandboxToolBeforeHook, createSandboxToolAfterHook } from '../hooks/sandbox-tools'
+import { createTeamNoticeProvider, createTeamToolBeforeHook } from '../hooks/team-coordination'
+import { releaseFailedClaims } from '../services/team-board'
 import type { ToolAfterInput, ToolAfterOutput, ToolBeforeInput, ToolBeforeOutput } from '../hooks/tool-hook-types'
 import type { ToolDefinition } from '../tools/tool'
 import type { ForgeWorkspaceAdapter } from '../workspace/forge-adapter'
@@ -80,6 +82,8 @@ export interface ForgeCore {
   onEvent(input: { event: ForgeEvent }): Promise<void>
   toolBefore(input: ToolBeforeInput, output: ToolBeforeOutput): Promise<void>
   toolAfter(input: ToolAfterInput, output: ToolAfterOutput): Promise<void>
+  teamNotices(sessionID: string): Promise<string | null>
+  teamToolFailed(callID: string): void
   compacting(input: { sessionID: string }, output: { context: string[]; prompt?: string }): Promise<void>
   architectReminderFor(agent: string | undefined): string | null
   systemAddendumFor(agent: string | undefined): string | null
@@ -531,6 +535,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     logger.log('Sandbox disabled via config (sandbox.enabled=false); running in worktree-only mode')
   } else {
     const sandboxMountConfigs = resolveSandboxMountConfigs(config)
+    const publishedPortRange = resolvePublishedPortRange(config.sandbox?.network?.publishedPorts, logger)
     try {
       const sandboxConfig: Parameters<typeof createSandboxManager>[1] = {
         image: config.sandbox?.image ?? DEFAULT_SANDBOX_IMAGE,
@@ -549,6 +554,9 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
           : readSandboxOverrides(loopsRepo.get(projectId, worktreeName)?.sandboxSettings),
         resolveIdleTimeout: (worktreeName) => isFolderManagerKey(projectId, worktreeName)
           ? FOLDER_SANDBOX_IDLE_TIMEOUT
+          : undefined,
+        resolvePublishedPortRange: (worktreeName) => isHostSessionManagerKey(projectId, worktreeName)
+          ? publishedPortRange
           : undefined,
       }
       if (sandboxMountConfigs.length > 0) sandboxConfig.customMounts = sandboxMountConfigs
@@ -1038,6 +1046,12 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     resolveSandboxForSession,
     logger,
   })
+  const teamBeforeHook = createTeamToolBeforeHook({
+    client: forgeClient,
+    logger,
+    getSessionDirectory: async (id) => (await hostSessionIdentityLookup(id))?.directory ?? null,
+  })
+  const teamNoticeProvider = createTeamNoticeProvider({ client: forgeClient, logger })
 
   const architectReminderFor = (agent: string | undefined): string | null => {
     if (messagesTransformConfig?.enabled === false) return null
@@ -1305,6 +1319,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       }
       await toolExecuteBeforeHook!(input, output)
       await sandboxBeforeHook!(input, output)
+      await teamBeforeHook(input, output)
     },
     toolAfter: async (input, output) => {
       let resolved: Awaited<ReturnType<typeof sessionLoopResolver.resolveActiveLoopForSession>> | null = null
@@ -1322,6 +1337,8 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       await sandboxAfterHook!(input, output)
       await toolExecuteAfterHook!(input, output)
     },
+    teamNotices: teamNoticeProvider,
+    teamToolFailed: (callID) => releaseFailedClaims(callID),
     compacting: async (input, output) => {
       logger.log(`Compacting triggered`)
       await sessionHooks.onCompacting(input, output)

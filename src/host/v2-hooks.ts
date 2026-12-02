@@ -30,6 +30,8 @@ export type ForgeHooksV2Core = Pick<
   ForgeCore,
   | 'toolBefore'
   | 'toolAfter'
+  | 'teamNotices'
+  | 'teamToolFailed'
   | 'chatMessage'
   | 'syncSandboxInstructions'
   | 'compacting'
@@ -189,6 +191,18 @@ const SUBAGENT_TOOL = 'subagent'
 
 type CompactionOutput = { context: string[]; prompt?: string }
 
+type ToolResultContent =
+  | string
+  | ReadonlyArray<
+      | { readonly type: 'text'; readonly text: string }
+      | { readonly type: 'file'; readonly uri: string; readonly mime: string; readonly name?: string }
+    >
+
+function appendTeamNotice(content: ToolResultContent, notice: string): ToolResultContent {
+  if (Array.isArray(content)) return [...content, { type: 'text' as const, text: notice }]
+  return `${content}\n\n${notice}`
+}
+
 const subagentLaunchInputSchema = z.looseObject({
   agent: z.string().optional(),
   model: z.unknown(),
@@ -274,6 +288,7 @@ export async function registerForgeHooksV2(
       args: toolArgsSchema.safeParse(event.input).data ?? {},
     }
     if (event.status === 'error') {
+      core.teamToolFailed(input.callID)
       await core.toolAfter(input, { title: '', output: event.error.message, metadata: {} })
       return
     }
@@ -286,6 +301,12 @@ export async function registerForgeHooksV2(
         ...event.result,
         content: [{ type: 'text', text: output.output }],
         metadata: output.metadata,
+      }
+    }
+    if (!event.codemode && event.result.content !== undefined) {
+      const notice = await core.teamNotices(event.sessionID)
+      if (notice !== null) {
+        event.result = { ...event.result, content: appendTeamNotice(event.result.content, notice) }
       }
     }
   })
@@ -344,6 +365,7 @@ export async function registerForgeHooksV2(
     const userIndex = findLastIndex(event.messages, (message) => message.role === 'user')
     if (userIndex === -1) return
     const message = event.messages[userIndex]
+    if (message.role !== 'user') return
     event.messages[userIndex] = { ...message, content: [...message.content, { type: 'text', text: reminder }] }
   })
 

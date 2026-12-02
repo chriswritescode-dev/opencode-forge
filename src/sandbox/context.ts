@@ -79,10 +79,33 @@ function formatMemory(mib: number): string {
   return mib >= 1024 && mib % 1024 === 0 ? `${mib / 1024} GiB` : `${mib} MiB`
 }
 
+function formatPublishedPortsLine(ports: number[]): string {
+  const first = ports[0]
+  const rest = ports.slice(1)
+  const label = ports.length === 1 ? 'Published port' : 'Published ports'
+  const list = ports.length === 2 ? `${ports[0]} and ${ports[1]}` : ports.join(', ')
+  const same = ports.length === 1
+    ? 'the same number inside the sandbox and on the host'
+    : 'the same numbers inside the sandbox and on the host'
+  const backend = rest.length === 1
+    ? `a backend on ${rest[0]} at http://localhost:${rest[0]}`
+    : `backends at ${rest.map((port) => `http://localhost:${port}`).join(', ')}`
+  const reach = rest.length > 0
+    ? ` A frontend on ${first} can call ${backend}, or proxy backend requests through ${first}.`
+    : ''
+  return `[Sandbox] ${label}: ${list}, ${same}. Servers the user should open in their browser must listen on 0.0.0.0 (servers bound to 127.0.0.1 or localhost are not reachable from the host); the user opens http://localhost:${first}.${reach} No other sandbox ports are reachable from the host.`
+}
+
 export function formatSandboxSettingsLine(settings: SandboxRuntimeSettings): string {
   const cpus = `${settings.cpus} CPU${settings.cpus === 1 ? '' : 's'}`
   const lan = settings.allowLan ? 'allowed' : 'blocked'
-  return `[Sandbox] Resources: ${cpus}, ${formatMemory(settings.memoryMib)} memory. LAN (private network) access: ${lan}.`
+  const lines = [
+    `[Sandbox] Resources: ${cpus}, ${formatMemory(settings.memoryMib)} memory. LAN (private network) access: ${lan}.`,
+  ]
+  if (settings.publishedPorts !== undefined && settings.publishedPorts.length > 0) {
+    lines.push(formatPublishedPortsLine(settings.publishedPorts))
+  }
+  return lines.join('\n')
 }
 
 export function detectSandboxChange(previous: SandboxContext | undefined, next: SandboxContext): SandboxChange | undefined {

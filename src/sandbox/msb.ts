@@ -247,6 +247,7 @@ export function buildMsbCreateArgs(
     secretConfPath?: string
     allowLan?: boolean
     idleTimeout?: string
+    publishedPorts?: number[]
   },
 ): string[] {
   if (workspaces.length === 0) {
@@ -256,6 +257,11 @@ export function buildMsbCreateArgs(
   if (opts.cpus !== undefined) args.push('-c', String(opts.cpus))
   if (opts.memory) args.push('-m', opts.memory)
   if (opts.idleTimeout) args.push('--idle-timeout', opts.idleTimeout)
+  if (opts.publishedPorts !== undefined && opts.publishedPorts.length > 0) {
+    for (const port of opts.publishedPorts) {
+      args.push('-p', `127.0.0.1:${port}:${port}`)
+    }
+  }
   for (const ws of workspaces) {
     args.push(
       '-v',
@@ -271,7 +277,8 @@ export function buildMsbCreateArgs(
   const restrictEgress =
     opts.restrictEgress === true || (opts.networkAllow ?? []).some((host) => host.trim() !== '')
   if (restrictEgress) {
-    args.push('--net-default', 'deny')
+    if (opts.publishedPorts !== undefined && opts.publishedPorts.length > 0) args.push('--net-default-egress', 'deny')
+    else args.push('--net-default', 'deny')
     for (const host of opts.networkAllow ?? []) {
       const trimmed = host.trim()
       if (trimmed) args.push('--net-rule', `allow@${trimmed}`)
@@ -464,6 +471,25 @@ const msbPolicyRuleSchema = z.looseObject({
   }),
 })
 
+const msbPublishedPortSchema = z.looseObject({
+  host_port: z.number(),
+  protocol: z.string().optional(),
+})
+
+function resolvePublishedPorts(network: z.infer<typeof jsonValueSchema> | undefined): number[] | undefined {
+  const withPorts = z.looseObject({ ports: z.array(z.unknown()) }).safeParse(network)
+  if (!withPorts.success) return undefined
+  const ports: number[] = []
+  for (const raw of withPorts.data.ports) {
+    const entry = msbPublishedPortSchema.safeParse(raw)
+    if (entry.success && (entry.data.protocol === undefined || entry.data.protocol.toLowerCase() === 'tcp')) {
+      ports.push(entry.data.host_port)
+    }
+  }
+  if (ports.length === 0) return undefined
+  return ports.sort((a, b) => a - b)
+}
+
 function isAllowLanRule(rule: z.infer<typeof jsonValueSchema>): boolean {
   const parsed = msbPolicyRuleSchema.safeParse(rule)
   return (
@@ -483,7 +509,14 @@ export function parseMsbInspectRuntimeSettings(stdout: string): SandboxRuntimeSe
   const policy = msbNetworkPolicySchema.safeParse(network)
   const rules = policy.success ? policy.data.policy.rules : []
   const allowLan = rules.some((rule) => isAllowLanRule(rule))
-  return { cpus: resources.cpus, memoryMib: resources.memory_mib, allowLan }
+  const settings: SandboxRuntimeSettings = {
+    cpus: resources.cpus,
+    memoryMib: resources.memory_mib,
+    allowLan,
+  }
+  const publishedPorts = resolvePublishedPorts(network)
+  if (publishedPorts !== undefined) settings.publishedPorts = publishedPorts
+  return settings
 }
 
 const msbImageEntrySchema = z.looseObject({
@@ -591,6 +624,7 @@ export interface CreateSandboxOpts {
   secretEnv?: Record<string, string>
   allowLan?: boolean
   idleTimeout?: string
+  publishedPorts?: number[]
 }
 
 export interface SandboxExecOpts {
@@ -627,6 +661,14 @@ const MSB_REMOVE_MISSING_RE = /not found|no such sandbox|unknown sandbox|does no
 const MSB_VOLUME_REMOVE_MISSING_RE = /not found|no such volume|unknown volume|does not exist/i
 
 const MSB_CREATE_EXISTS_RE = /already exists/i
+const MSB_PORT_IN_USE_RE = /address already in use|port is already bound/i
+
+export class MsbPortInUseError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'MsbPortInUseError'
+  }
+}
 
 export function createMsbRuntime(logger: Logger, opts?: { run?: CommandRunner }): SandboxRuntime {
   const run: CommandRunner =
@@ -699,10 +741,15 @@ export function createMsbRuntime(logger: Logger, opts?: { run?: CommandRunner })
         secretConfPath,
         allowLan: opts.allowLan,
         idleTimeout: opts.idleTimeout,
+        publishedPorts: opts.publishedPorts,
       })
       const result = await run(args, { timeout: MSB_DEFAULT_TIMEOUT, env: opts.secretEnv })
       if (result.exitCode !== 0) {
-        if (!MSB_CREATE_EXISTS_RE.test(`${result.stdout}\n${result.stderr}`)) {
+        const combined = `${result.stdout}\n${result.stderr}`
+        if (MSB_PORT_IN_USE_RE.test(combined)) {
+          throw new MsbPortInUseError(`Failed to create sandbox: ${result.stderr}`)
+        }
+        if (!MSB_CREATE_EXISTS_RE.test(combined)) {
           throw new Error(`Failed to create sandbox: ${result.stderr}`)
         }
         logger.log(
@@ -710,6 +757,10 @@ export function createMsbRuntime(logger: Logger, opts?: { run?: CommandRunner })
         )
         const replaced = await run([...args, '--replace'], { timeout: MSB_DEFAULT_TIMEOUT, env: opts.secretEnv })
         if (replaced.exitCode !== 0) {
+          const replacedCombined = `${replaced.stdout}\n${replaced.stderr}`
+          if (MSB_PORT_IN_USE_RE.test(replacedCombined)) {
+            throw new MsbPortInUseError(`Failed to create sandbox: ${replaced.stderr}`)
+          }
           throw new Error(`Failed to create sandbox: ${replaced.stderr}`)
         }
       }

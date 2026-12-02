@@ -6,10 +6,11 @@ import type { SandboxContext } from '../sandbox/context'
 import { executeSandboxGlob, executeSandboxGrep } from '../sandbox/exec-fs'
 import { canonicalizeExistingPath, canonicalizePath, findContainingMount, isInsideAnyMount } from '../sandbox/path'
 
-const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'edit', 'write', 'patch'])
+export const WRITE_FILE_TOOLS: ReadonlySet<string> = new Set(['edit', 'write', 'patch'])
+const FILE_TOOLS: ReadonlySet<string> = new Set(['read', ...WRITE_FILE_TOOLS])
 const PATCH_FILE_HEADER = /^\*\*\* (?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$/gm
 
-function fileToolTargets(tool: string, args: ToolArgs): string[] {
+export function fileToolTargets(tool: string, args: ToolArgs): string[] {
   if (tool === 'patch') {
     const text = args.patchText
     return text === undefined ? [] : [...text.matchAll(PATCH_FILE_HEADER)].map((match) => match[1])
@@ -18,7 +19,7 @@ function fileToolTargets(tool: string, args: ToolArgs): string[] {
   return path === undefined ? [] : [path]
 }
 
-function resolveToolPath(path: string, baseDir: string): string {
+export function resolveToolPath(path: string, baseDir: string): string {
   const expanded = path === '~' || path.startsWith('~/') ? join(homedir(), path.slice(1)) : path
   return canonicalizeExistingPath(resolve(baseDir, expanded))
 }

@@ -74,16 +74,20 @@ function sessionAt(directory: string) {
 }
 
 describe('registerForgeToolsV2', () => {
-  test('registers every Forge tool with its V1 name, description, and direct options', async () => {
+  test('registers every Forge tool with its V1 name, description, and Code Mode options', async () => {
     const forgeTools = createTools(stubContext())
     const registered = await registerTools(stubContext())
+    const directNames = ['loop-handoff', 'loop-complete', 'team-note']
 
     expect(registered.map((tool) => tool.name)).toEqual(Object.keys(forgeTools))
     for (const tool of registered) {
       expect(tool.name).toMatch(/^[A-Za-z0-9_-]{1,64}$/)
       expect(tool.description).toBe(forgeTools[tool.name].description)
-      expect(tool.options).toEqual({ codemode: false })
+      expect(tool.options).toEqual(directNames.includes(tool.name) ? { codemode: false } : { codemode: { pinned: true } })
       expect(tool.input).toMatchObject({ type: 'object' })
+    }
+    for (const name of directNames) {
+      expect(registered.map((tool) => tool.name)).toContain(name)
     }
   })
 
