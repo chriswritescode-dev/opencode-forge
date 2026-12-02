@@ -118,9 +118,10 @@ RUN CARGO_HOME=/opt/forge/.cargo RUSTUP_HOME=/opt/forge/.rustup \
        /opt/forge/.cargo/bin/rustup component add clippy rustfmt \
     && chmod -R a+rX /opt/forge/.cargo /opt/forge/.rustup
 
-# Playwright's Chromium browser is installed globally with the same pnpm setup
-# used by the rest of the sandbox image. Binaries are linked into /usr/local/bin
-# so they are on PATH for arbitrary container UIDs.
+# Playwright's Chromium browser and Chromium headless shell are installed
+# globally with the same pnpm setup used by the rest of the sandbox image.
+# The Chromium build is linked into /usr/local/bin so it is on PATH for
+# arbitrary container UIDs.
 #
 # --store-dir is load-bearing and must NOT be dropped to inherit the ENV store.
 # pnpm does not copy a globally installed package into PNPM_HOME: the global
@@ -138,7 +139,12 @@ RUN CARGO_HOME=/opt/forge/.cargo RUSTUP_HOME=/opt/forge/.rustup \
 # Playwright's own Chromium build, not branded Google Chrome, because Google
 # publishes no linux/arm64 Chrome build and the image must build on both
 # architectures; `install --with-deps` pulls the runtime libraries Chromium needs.
-# The installed executable is linked to /usr/local/bin/chromium.
+# The installed executable is linked to /usr/local/bin/chromium. Chromium headless
+# shell is the build Playwright launches for headless tests; Playwright's Chromium
+# install ships it, and the image adds the headless-shell revision Playwright 1.63
+# pins near the end of this file (matching the legacy ffmpeg revision below). Browser
+# builds are revision-locked, so a project on another Playwright version still
+# installs its own matching shell.
 #
 # The install then deletes whatever it cached under /opt/forge/cache, since that
 # path is shadowed at runtime and those bytes would be unreachable weight on the
@@ -148,8 +154,9 @@ RUN CARGO_HOME=/opt/forge/.cargo RUSTUP_HOME=/opt/forge/.rustup \
 # sandbox manager, which chowns and chmods the mounted cache disk at create time;
 # no build step establishes them.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/forge/.local/share/ms-playwright
+ARG PLAYWRIGHT_VERSION=1.65.2
 ARG PLAYWRIGHT_LEGACY_FFMPEG_VERSION=1.63.0
-RUN pnpm add -g playwright-core@latest --global-bin-dir /usr/local/bin --store-dir /opt/forge/.local/share/pnpm/store \
+RUN pnpm add -g playwright-core@${PLAYWRIGHT_VERSION} --global-bin-dir /usr/local/bin --store-dir /opt/forge/.local/share/pnpm/store \
     && playwright_root="$(readlink -f "$(find "$(pnpm root -g)" -maxdepth 4 -path '*/node_modules/playwright-core' -print -quit)")" \
     && node "$playwright_root/cli.js" install --with-deps chromium \
     && pnpm dlx "playwright-core@${PLAYWRIGHT_LEGACY_FFMPEG_VERSION}" install ffmpeg \
@@ -477,6 +484,19 @@ RUN git lfs install --system \
     && git config --system --add safe.directory '*' \
     && git config --system user.name "Forge Sandbox" \
     && git config --system user.email "forge-sandbox@localhost"
+
+# Chromium headless shell is the build Playwright launches for headless tests.
+# The Playwright block above installs the shell for the image's global
+# playwright-core; this step adds the shell for the Playwright 1.63 release the
+# legacy ffmpeg revision covers too. It runs last so changing the compatibility
+# version does not invalidate any earlier image layer. Browsers are
+# revision-locked, so a project on another Playwright version still installs its
+# own matching shell.
+ARG PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION=1.63.0
+RUN playwright-core install chromium-headless-shell \
+    && pnpm dlx "playwright-core@${PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION}" install chromium-headless-shell \
+    && rm -rf /opt/forge/cache/* /opt/forge/cache/.[!.]* /opt/forge/cache/..?* \
+    && chmod -R 0777 /opt/forge
 
 # Return to the image's default user. `msb exec` (without `-u`) runs commands as
 # this user, so agent commands are unprivileged by default.

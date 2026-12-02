@@ -169,6 +169,23 @@ test('the image ships the Playwright ffmpeg revision older Playwright versions r
   expect(chromiumInstall).toBeGreaterThan(dockerfile.indexOf('ENV PLAYWRIGHT_BROWSERS_PATH='))
 })
 
+test('the image pins Playwright to an exact stable version', () => {
+  const dockerfile = readFileSync(new URL('../../container/Dockerfile', import.meta.url), 'utf-8')
+
+  expect(dockerfile).toContain('ARG PLAYWRIGHT_VERSION=1.65.2')
+  expect(dockerfile).toContain('pnpm add -g playwright-core@${PLAYWRIGHT_VERSION}')
+  expect(dockerfile).not.toContain('playwright-core@latest')
+})
+
+test('the image ships the Playwright Chromium headless shell', () => {
+  const dockerfile = readFileSync(new URL('../../container/Dockerfile', import.meta.url), 'utf-8')
+
+  expect(dockerfile).toContain('ARG PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION=1.63.0')
+  expect(dockerfile).toContain('playwright-core install chromium-headless-shell')
+  expect(dockerfile).toContain('pnpm dlx "playwright-core@${PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION}" install chromium-headless-shell')
+  expect(dockerfile.indexOf('ARG PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION=')).toBeLessThan(dockerfile.lastIndexOf('USER agent'))
+})
+
 test('globally installed CLIs are built against a store the cache-disk mount cannot shadow', () => {
   const dockerfile = readFileSync(new URL('../../container/Dockerfile', import.meta.url), 'utf-8')
   const globalInstalls = dockerfile.split('\n').filter((line) => line.includes('pnpm add -g'))
