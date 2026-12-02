@@ -456,18 +456,71 @@ export interface ForgeExecutionServiceDeps {
 
 type AttachLoopFailureCode = 'already_attached' | 'conflict' | 'internal_error'
 
-function finishFirstPrompt(deps: ForgeExecutionServiceDeps, loopName: string, logPrefix: string, startWatchdog?: boolean): void {
+const FIRST_PROMPT_RECORD_RETRY_DELAYS_MS = [100, 250, 500, 1000, 2000, 5000]
+
+interface FinishFirstPromptInput {
+  projectId: string
+  loopName: string
+  startedAt: string
+  startInFlightToken?: string
+  logPrefix: string
+  startWatchdog?: boolean
+}
+
+function retryRecordFirstPromptSent(
+  deps: ForgeExecutionServiceDeps,
+  projectId: string,
+  loopName: string,
+  expectedStartedAt: string,
+  token: string,
+  logPrefix: string,
+): void {
+  const schedule = (attempt: number): void => {
+    const timer = setTimeout(() => {
+      try {
+        const state = deps.loop.service.getActiveState(loopName)
+        const expectedMs = Date.parse(expectedStartedAt)
+        const stateMs = state?.startedAt ? Date.parse(state.startedAt) : NaN
+        if (!state || state.firstPromptSentAt != null || (Number.isFinite(expectedMs) && Number.isFinite(stateMs) && stateMs !== expectedMs)) {
+          clearStartInFlight(projectId, loopName, token)
+          return
+        }
+        deps.loop.service.recordFirstPromptSent(loopName)
+        clearStartInFlight(projectId, loopName, token)
+      } catch (err) {
+        deps.logger.error(`${logPrefix}: failed to record the first prompt for ${loopName} on retry ${attempt + 1}`, err)
+        if (attempt < FIRST_PROMPT_RECORD_RETRY_DELAYS_MS.length - 1) {
+          schedule(attempt + 1)
+        } else {
+          deps.logger.error(`${logPrefix}: could not record the first prompt for ${loopName} after ${FIRST_PROMPT_RECORD_RETRY_DELAYS_MS.length} retries; leaving its start-in-flight marker so it is not terminated as start_interrupted`)
+        }
+      }
+    }, FIRST_PROMPT_RECORD_RETRY_DELAYS_MS[attempt]!)
+    timer.unref?.()
+  }
+  schedule(0)
+}
+
+function finishFirstPrompt(deps: ForgeExecutionServiceDeps, input: FinishFirstPromptInput): boolean {
+  const { projectId, loopName, startedAt, startInFlightToken, logPrefix, startWatchdog } = input
+  let recorded = true
   try {
     deps.loop.service.recordFirstPromptSent(loopName)
   } catch (err) {
+    recorded = false
     deps.logger.error(`${logPrefix}: failed to record the first prompt for ${loopName}`, err)
+    if (startInFlightToken) {
+      retryRecordFirstPromptSent(deps, projectId, loopName, startedAt, startInFlightToken, logPrefix)
+    }
   }
-  if (!startWatchdog || !deps.loopHandler) return
-  try {
-    deps.loopHandler.startWatchdog(loopName)
-  } catch (err) {
-    deps.logger.error(`${logPrefix}: failed to start the watchdog for ${loopName}`, err)
+  if (startWatchdog && deps.loopHandler) {
+    try {
+      deps.loopHandler.startWatchdog(loopName)
+    } catch (err) {
+      deps.logger.error(`${logPrefix}: failed to start the watchdog for ${loopName}`, err)
+    }
   }
+  return recorded
 }
 
 function executionCodeForAttachFailure(code: AttachLoopFailureCode): ForgeExecutionError['code'] {
@@ -688,7 +741,16 @@ export async function attachLoopToSession(
         return
       }
 
-      finishFirstPrompt(deps, loopName, 'attachLoopToSession', startWatchdog)
+      if (!finishFirstPrompt(deps, {
+        projectId: ctx.projectId,
+        loopName,
+        startedAt: updatedState.startedAt,
+        startInFlightToken,
+        logPrefix: 'attachLoopToSession',
+        startWatchdog,
+      })) {
+        startInFlightToken = undefined
+      }
 
       if (abortSourceSessionOnSuccess && ctx.sourceSessionId) {
         deps.client.session.abort({ sessionID: ctx.sourceSessionId }).catch((cause: unknown) => {
@@ -1615,7 +1677,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       | { ok: false; error: string }
       | { ok: false; error: string; providerLimitMessage: string }
 
-    const restartStartToken = markStartInFlight(ctx.projectId, stoppedState.loopName)
+    let restartStartToken: string | undefined = markStartInFlight(ctx.projectId, stoppedState.loopName)
     const outcome = await deps.loopHandler.runExclusive<RestartOutcome>(stoppedState.loopName, async () => {
       const latestState = deps.loop.service.getActiveState(stoppedState.loopName)
       if (command.expectedStartedAt !== undefined) {
@@ -2060,7 +2122,16 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         return { ok: false, error: 'Restart failed: could not send prompt to new session.' }
       }
 
-      finishFirstPrompt(deps, stoppedState.loopName, 'loop-restart', true)
+      if (!finishFirstPrompt(deps, {
+        projectId: ctx.projectId,
+        loopName: stoppedState.loopName,
+        startedAt: newState.startedAt,
+        startInFlightToken: restartStartToken,
+        logPrefix: 'loop-restart',
+        startWatchdog: true,
+      })) {
+        restartStartToken = undefined
+      }
 
       return { ok: true, newSessionId: effectiveSessionId, previousSessionId, sandbox: restartSandbox, bindFailed }
     }).then(async (result) => {
@@ -2068,7 +2139,9 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         await deps.loop.terminate(stoppedState.loopName, { kind: 'provider_limit', message: result.providerLimitMessage })
       }
       return result
-    }).finally(() => clearStartInFlight(ctx.projectId, stoppedState.loopName, restartStartToken))
+    }).finally(() => {
+      if (restartStartToken) clearStartInFlight(ctx.projectId, stoppedState.loopName, restartStartToken)
+    })
 
     const restartSucceeded = (
       sessionId: string,

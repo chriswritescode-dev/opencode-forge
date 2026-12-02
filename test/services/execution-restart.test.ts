@@ -2232,7 +2232,7 @@ describe('handleLoopRestart restartability rules', () => {
     }, { lastAuditResult: null })
   }
 
-  async function createMockService(opts?: { sandboxManager?: unknown; terminate?: (name: string, reason: any) => Promise<boolean>; config?: Record<string, any>; runExclusive?: (name: string, fn: () => Promise<any>) => Promise<any> }) {
+  async function createMockService(opts?: { sandboxManager?: unknown; terminate?: (name: string, reason: any) => Promise<boolean>; config?: Record<string, any>; runExclusive?: (name: string, fn: () => Promise<any>) => Promise<any>; recordFirstPromptSent?: (name: string) => void }) {
     const noopFn = () => {}
     const mockLoopService: Partial<LoopService> = {
       buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
@@ -2244,7 +2244,7 @@ describe('handleLoopRestart restartability rules', () => {
       setState: (name, state) => loopService.setState(name, state),
       deleteState: (name) => loopService.deleteState(name),
       setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
+      recordFirstPromptSent: opts?.recordFirstPromptSent ?? noopFn,
       terminate: (name, opts) => loopService.terminate(name, opts),
       buildSectionInitialPrompt: () => 'section prompt',
       buildPostActionPrompt: () => 'post action prompt',
@@ -3473,5 +3473,44 @@ describe('handleLoopRestart restartability rules', () => {
     expect(row!.status).toBe('errored')
     expect(row!.terminationReason).toContain('provider_limit')
     expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false)
+  })
+
+  test('a transient first-prompt write failure keeps the restart start-in-flight until the retry persists it', async () => {
+    const loopName = 'restart-first-prompt-record-retry'
+    insertLoop({
+      loopName,
+      status: 'stalled',
+      terminationReason: 'stall_timeout',
+      phase: 'coding',
+      iteration: 2,
+      totalSections: 0,
+    })
+
+    let resolveFirstFailure: () => void = () => {}
+    const firstFailure = new Promise<void>((resolve) => { resolveFirstFailure = resolve })
+    const attempts: string[] = []
+    const recordFirstPromptSent = (name: string) => {
+      attempts.push(name)
+      if (attempts.length === 1) {
+        resolveFirstFailure()
+        throw new Error('SQLITE_BUSY: database is locked')
+      }
+      loopService.recordFirstPromptSent(name)
+    }
+
+    const { service } = await createMockService({ recordFirstPromptSent })
+    const result = await service.dispatch(
+      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
+      { type: 'loop.restart' as const, selector: { kind: 'exact' as const, name: loopName } },
+    )
+
+    expect(result.ok).toBe(true)
+    await firstFailure
+    expect(isStartInFlight(PROJECT_ID, loopName)).toBe(true)
+    expect(loopsRepo.get(PROJECT_ID, loopName)!.firstPromptSentAt).toBeNull()
+
+    await vi.waitFor(() => expect(loopsRepo.get(PROJECT_ID, loopName)!.firstPromptSentAt).not.toBeNull())
+    await vi.waitFor(() => expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false))
+    expect(attempts).toHaveLength(2)
   })
 })
