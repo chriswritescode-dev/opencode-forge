@@ -1,11 +1,22 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
-import { execSync } from 'child_process'
+import { execSync, spawnSync } from 'child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import { tmpdir } from 'os'
+import { hostname, tmpdir } from 'os'
 import type { LoopState } from '../../src/loop/state'
 import { __resetLoopRuntimeSharedState, type Loop, type LoopRuntimeDeps } from '../../src/loop/runtime'
-import { createLoopService } from '../../src/loop/service'
+import { createLoopService, type LoopChangeNotifier } from '../../src/loop/service'
+import { getRestartability } from '../../src/loop/restartability'
+import {
+  bindStartInFlightGeneration,
+  clearStartInFlight,
+  currentStartOwner,
+  isInterruptedStart,
+  isStartInFlight,
+  markStartInFlight,
+  START_INTERRUPTED_BACKSTOP_MS,
+  type InterruptedStartRow,
+} from '../../src/loop/start-owner'
 import { createLoopAttemptsRepo, type LoopAttemptsRepo } from '../../src/storage/repos/loop-attempts-repo'
 import { recordInboxEnqueued, recordInboxSettled, recordIdleBackgroundWork, hasPendingBackgroundWork, __resetIdleGate } from '../../src/loop/idle-gate'
 import {
@@ -82,6 +93,7 @@ describe('Loop Runtime', () => {
       getParentSessionId?: (sessionId: string) => Promise<string | null>
       sandboxManager?: LoopRuntimeDeps['sandboxManager']
       loopAttemptsRepo?: LoopAttemptsRepo
+      notify?: LoopChangeNotifier
     } = {},
   ) => {
     const runtime = buildLoopRuntime(db, {
@@ -94,6 +106,7 @@ describe('Loop Runtime', () => {
       getParentSessionId: overrides.getParentSessionId,
       sandboxManager: overrides.sandboxManager,
       loopAttemptsRepo: overrides.loopAttemptsRepo,
+      notify: overrides.notify,
     })
 
     loopService = runtime.loopService
@@ -5730,6 +5743,240 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       expect(service.buildSectionInitialPrompt(state)).not.toContain('## Code graph')
       expect(service.buildSectionAuditPrompt(state)).not.toContain('## Code graph')
+    })
+  })
+
+  describe('interrupted start reconciliation', () => {
+    const aliveProbe = () => true
+    const deadProbe = () => false
+
+    function interruptedRow(overrides: Partial<InterruptedStartRow> = {}): InterruptedStartRow {
+      return {
+        projectId: PROJECT_ID,
+        loopName: 'interrupted-unit',
+        status: 'running',
+        firstPromptSentAt: null,
+        startOwner: `${hostname()}:4242:unit-token`,
+        startedAt: Date.now(),
+        ...overrides,
+      }
+    }
+
+    function exitedChildPid(): number {
+      const child = spawnSync(process.execPath, ['-e', ''])
+      if (!child.pid) throw new Error('could not spawn the probe child process')
+      return child.pid
+    }
+
+    test('a running loop with no first prompt and a dead same-host owner is interrupted', () => {
+      expect(isInterruptedStart(interruptedRow(), { isProcessAlive: deadProbe })).toBe(true)
+    })
+
+    test('a same-host owner with this process id but another token is interrupted without the backstop', () => {
+      const now = Date.now()
+      expect(isInterruptedStart(
+        interruptedRow({ startOwner: `${hostname()}:${process.pid}:previous-run-token`, startedAt: now }),
+        { now, isProcessAlive: aliveProbe },
+      )).toBe(true)
+    })
+
+    test('a live same-host owner younger than the backstop is not interrupted', () => {
+      const now = Date.now()
+      expect(isInterruptedStart(
+        interruptedRow({ startedAt: now }),
+        { now, isProcessAlive: aliveProbe },
+      )).toBe(false)
+    })
+
+    test('a different host is only interrupted after the backstop', () => {
+      const now = Date.now()
+      const foreignOwner = 'another-host:4242:unit-token'
+      expect(isInterruptedStart(
+        interruptedRow({ startOwner: foreignOwner, startedAt: now }),
+        { now, isProcessAlive: deadProbe },
+      )).toBe(false)
+      expect(isInterruptedStart(
+        interruptedRow({ startOwner: foreignOwner, startedAt: now - START_INTERRUPTED_BACKSTOP_MS - 1_000 }),
+        { now, isProcessAlive: deadProbe },
+      )).toBe(true)
+      expect(isInterruptedStart(
+        interruptedRow({ startOwner: foreignOwner, startedAt: 'not-a-timestamp' }),
+        { now, isProcessAlive: deadProbe },
+      )).toBe(false)
+    })
+
+    test('this process is not interrupted while its start is in flight', () => {
+      const loopName = 'interrupted-unit-current-owner'
+      const row = interruptedRow({ loopName, startOwner: currentStartOwner() })
+      const token = markStartInFlight(PROJECT_ID, loopName)
+      try {
+        expect(isInterruptedStart(row, { isProcessAlive: deadProbe })).toBe(false)
+      } finally {
+        clearStartInFlight(PROJECT_ID, loopName, token)
+      }
+      expect(isInterruptedStart(row, { isProcessAlive: deadProbe })).toBe(true)
+    })
+
+    test('overlapping in-flight starts on one loop are cleared independently', () => {
+      const loopName = 'interrupted-unit-overlapping-starts'
+      const firstToken = markStartInFlight(PROJECT_ID, loopName)
+      const secondToken = markStartInFlight(PROJECT_ID, loopName)
+      try {
+        clearStartInFlight(PROJECT_ID, loopName, firstToken)
+        expect(isStartInFlight(PROJECT_ID, loopName)).toBe(true)
+        expect(isInterruptedStart(
+          interruptedRow({ loopName, startOwner: currentStartOwner() }),
+          { isProcessAlive: deadProbe },
+        )).toBe(false)
+        clearStartInFlight(PROJECT_ID, loopName, secondToken)
+        expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false)
+      } finally {
+        clearStartInFlight(PROJECT_ID, loopName, firstToken)
+        clearStartInFlight(PROJECT_ID, loopName, secondToken)
+      }
+    })
+
+    test('a generation-bound start-in-flight token protects only its own startedAt', () => {
+      const loopName = 'interrupted-unit-generation-bound'
+      const startedAt = new Date('2026-01-01T00:00:00.000Z').toISOString()
+      const laterStartedAt = new Date('2026-01-01T00:05:00.000Z').toISOString()
+      const row = interruptedRow({ loopName, startOwner: currentStartOwner(), startedAt })
+      const token = markStartInFlight(PROJECT_ID, loopName)
+      bindStartInFlightGeneration(PROJECT_ID, loopName, token, startedAt)
+      try {
+        expect(isInterruptedStart(row, { isProcessAlive: deadProbe })).toBe(false)
+        expect(isStartInFlight(PROJECT_ID, loopName, startedAt)).toBe(true)
+        expect(isInterruptedStart({ ...row, startedAt: laterStartedAt }, { isProcessAlive: deadProbe })).toBe(true)
+        expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false)
+      } finally {
+        clearStartInFlight(PROJECT_ID, loopName, token)
+      }
+    })
+
+    test('terminateLoop clears start-in-flight tokens bound to the terminated generation', async () => {
+      const loopName = 'interrupted-start-generation-terminate'
+      const startedAt = new Date('2026-01-01T00:00:00.000Z').toISOString()
+      const { loop, loopService } = buildRuntime()
+      loopService.setState(loopName, makeLoopState({
+        loopName,
+        sessionId: 'generation-terminate-session',
+        startedAt,
+      }))
+      const boundToken = markStartInFlight(PROJECT_ID, loopName)
+      bindStartInFlightGeneration(PROJECT_ID, loopName, boundToken, startedAt)
+      const unboundToken = markStartInFlight(PROJECT_ID, loopName)
+      try {
+        expect(await loop.terminate(loopName, { kind: 'user_aborted' })).toBe(true)
+        expect(isStartInFlight(PROJECT_ID, loopName, startedAt)).toBe(true)
+        clearStartInFlight(PROJECT_ID, loopName, unboundToken)
+        expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false)
+        expect(isInterruptedStart(
+          interruptedRow({ loopName, startOwner: currentStartOwner(), startedAt }),
+          { isProcessAlive: deadProbe },
+        )).toBe(true)
+      } finally {
+        clearStartInFlight(PROJECT_ID, loopName, boundToken)
+        clearStartInFlight(PROJECT_ID, loopName, unboundToken)
+      }
+    })
+
+    test('rows without an owner, with a first prompt, or outside running are not interrupted', () => {
+      expect(isInterruptedStart(interruptedRow({ startOwner: null }), { isProcessAlive: deadProbe })).toBe(false)
+      expect(isInterruptedStart(
+        interruptedRow({ firstPromptSentAt: new Date().toISOString() }),
+        { isProcessAlive: deadProbe },
+      )).toBe(false)
+      expect(isInterruptedStart(interruptedRow({ status: 'interrupted' }), { isProcessAlive: deadProbe })).toBe(false)
+    })
+
+    test('an unparseable start owner is never interrupted', () => {
+      for (const startOwner of ['no-separators', ':4242:tok', 'host::tok', 'host:0:tok', 'host:abc:tok']) {
+        expect(isInterruptedStart(interruptedRow({ startOwner }), { isProcessAlive: deadProbe })).toBe(false)
+      }
+    })
+
+    test('reconcile terminates a loop whose start owner died and leaves it restartable', async () => {
+      const loopName = 'interrupted-start-dead-owner'
+      const startOwner = `${hostname()}:${exitedChildPid()}:dead-token`
+      buildRuntime()
+      loopService.setState(loopName, makeLoopState({
+        loopName,
+        sessionId: 'interrupted-dead-session',
+        startOwner,
+        firstPromptSentAt: undefined,
+      }))
+
+      const notify = vi.fn()
+      const { loop: newInstance, loopsRepo } = buildRuntime({ notify })
+
+      const terminated = await newInstance.reconcileInterruptedStarts()
+
+      expect(terminated).toEqual([loopName])
+      expect(loopsRepo.get(PROJECT_ID, loopName)?.status).toBe('interrupted')
+      expect(notify.mock.calls.some(([reason, name]) => reason === 'settled' && name === loopName)).toBe(true)
+      const reloaded = loopService.getAnyState(loopName)
+      expect(reloaded).not.toBeNull()
+      const restartability = getRestartability(reloaded!, { worktreeExists: () => true })
+      expect(restartability.restartable).toBe(true)
+      expect(restartability.restartRequiresForce).toBe(false)
+    })
+
+    test('reconcile keeps a loop whose start this process still has in flight', async () => {
+      const loopName = 'interrupted-start-in-flight'
+      buildRuntime()
+      loopService.setState(loopName, makeLoopState({
+        loopName,
+        sessionId: 'interrupted-in-flight-session',
+        startOwner: currentStartOwner(),
+        firstPromptSentAt: undefined,
+      }))
+
+      const { loop: newInstance, loopsRepo } = buildRuntime()
+      const token = markStartInFlight(PROJECT_ID, loopName)
+      try {
+        expect(await newInstance.reconcileInterruptedStarts()).toEqual([])
+        expect(loopsRepo.get(PROJECT_ID, loopName)?.status).toBe('running')
+      } finally {
+        clearStartInFlight(PROJECT_ID, loopName, token)
+      }
+    })
+
+    test('reconcile returns an empty list and logs when listing active loops throws', async () => {
+      const { loop, loopService, logs } = buildRuntime()
+      vi.spyOn(loopService, 'listActive').mockImplementation(() => {
+        throw new Error('database is locked')
+      })
+
+      await expect(loop.reconcileInterruptedStarts()).resolves.toEqual([])
+      expect(logs.some((entry) => entry.level === 'error' && entry.message.includes('failed to list active loops'))).toBe(true)
+    })
+
+    test('reconcile continues past a loop whose termination throws', async () => {
+      const failingLoop = 'interrupted-start-terminate-throws'
+      const healthyLoop = 'interrupted-start-terminate-succeeds'
+      const startOwner = `${hostname()}:${exitedChildPid()}:dead-token`
+      buildRuntime()
+      for (const loopName of [failingLoop, healthyLoop]) {
+        loopService.setState(loopName, makeLoopState({
+          loopName,
+          sessionId: `${loopName}-session`,
+          startOwner,
+          firstPromptSentAt: undefined,
+        }))
+      }
+
+      const { loop: newInstance, loopsRepo } = buildRuntime()
+      const terminate = loopService.terminate.bind(loopService)
+      vi.spyOn(loopService, 'terminate').mockImplementation((name, opts) => {
+        if (name === failingLoop) throw new Error('terminate exploded')
+        return terminate(name, opts)
+      })
+
+      const terminated = await newInstance.reconcileInterruptedStarts()
+
+      expect(terminated).toEqual([healthyLoop])
+      expect(loopsRepo.get(PROJECT_ID, healthyLoop)?.status).toBe('interrupted')
+      expect(loopsRepo.get(PROJECT_ID, failingLoop)?.status).toBe('running')
     })
   })
 })

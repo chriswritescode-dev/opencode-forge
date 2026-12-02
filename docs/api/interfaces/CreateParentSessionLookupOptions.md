@@ -6,7 +6,7 @@
 
 # Interface: CreateParentSessionLookupOptions
 
-Defined in: [host/forge-core.ts:111](https://github.com/chriswritescode-dev/opencode-forge/blob/216baa1ccca469802548ebb39e50f4676ba6f1af/src/host/forge-core.ts#L111)
+Defined in: [host/forge-core.ts:113](https://github.com/chriswritescode-dev/opencode-forge/blob/796d8196fafd0c3ff9312fe7be913fc49a842146/src/host/forge-core.ts#L113)
 
 ## Properties
 
@@ -14,7 +14,7 @@ Defined in: [host/forge-core.ts:111](https://github.com/chriswritescode-dev/open
 
 > **client**: `ForgeClient`
 
-Defined in: [host/forge-core.ts:112](https://github.com/chriswritescode-dev/opencode-forge/blob/216baa1ccca469802548ebb39e50f4676ba6f1af/src/host/forge-core.ts#L112)
+Defined in: [host/forge-core.ts:114](https://github.com/chriswritescode-dev/opencode-forge/blob/796d8196fafd0c3ff9312fe7be913fc49a842146/src/host/forge-core.ts#L114)
 
 ***
 
@@ -22,7 +22,7 @@ Defined in: [host/forge-core.ts:112](https://github.com/chriswritescode-dev/open
 
 > **directory**: `string`
 
-Defined in: [host/forge-core.ts:113](https://github.com/chriswritescode-dev/opencode-forge/blob/216baa1ccca469802548ebb39e50f4676ba6f1af/src/host/forge-core.ts#L113)
+Defined in: [host/forge-core.ts:115](https://github.com/chriswritescode-dev/opencode-forge/blob/796d8196fafd0c3ff9312fe7be913fc49a842146/src/host/forge-core.ts#L115)
 
 ***
 
@@ -30,7 +30,7 @@ Defined in: [host/forge-core.ts:113](https://github.com/chriswritescode-dev/open
 
 > **logger**: `object`
 
-Defined in: [host/forge-core.ts:115](https://github.com/chriswritescode-dev/opencode-forge/blob/216baa1ccca469802548ebb39e50f4676ba6f1af/src/host/forge-core.ts#L115)
+Defined in: [host/forge-core.ts:117](https://github.com/chriswritescode-dev/opencode-forge/blob/796d8196fafd0c3ff9312fe7be913fc49a842146/src/host/forge-core.ts#L117)
 
 #### debug
 
@@ -92,4 +92,4 @@ Defined in: [host/forge-core.ts:115](https://github.com/chriswritescode-dev/open
 
 > **loop**: `Loop`
 
-Defined in: [host/forge-core.ts:114](https://github.com/chriswritescode-dev/opencode-forge/blob/216baa1ccca469802548ebb39e50f4676ba6f1af/src/host/forge-core.ts#L114)
+Defined in: [host/forge-core.ts:116](https://github.com/chriswritescode-dev/opencode-forge/blob/796d8196fafd0c3ff9312fe7be913fc49a842146/src/host/forge-core.ts#L116)
