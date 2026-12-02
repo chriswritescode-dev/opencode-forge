@@ -67,15 +67,15 @@ The sandbox image grants the `agent` user passwordless sudo, so loops can instal
 
 ### Chromium
 
-The image ships Playwright's Chromium build as `chromium` — the architecture-matched build for the host — and `install --with-deps` pulls the runtime libraries it needs. Launch it headless with the usual sandbox flags:
+The image ships both Playwright's Chromium build and the separate Chromium headless shell, the build `playwright test` launches. The Chromium build is available as `chromium` — the architecture-matched build for the host — and `install --with-deps` pulls the runtime libraries both need. The image ships two headless-shell revisions: the one matching its pinned `playwright-core` (1.65.2), and the one Playwright 1.63 pins (the `PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION` build argument, matching the legacy ffmpeg revision below). Shell builds are revision-locked, so a project on another Playwright version installs its own matching shell. Launch Chromium headless with the usual sandbox flags:
 
 ```bash
 chromium --no-sandbox --disable-dev-shm-usage --headless
 ```
 
-The browser lives at `/opt/forge/.local/share/ms-playwright` (`PLAYWRIGHT_BROWSERS_PATH`), deliberately off the cache disk so the image-shipped build is not hidden by the cache-disk mount (see [Tool Caches and Disk Space](#tool-caches-and-disk-space)).
+Both browser builds live at `/opt/forge/.local/share/ms-playwright` (`PLAYWRIGHT_BROWSERS_PATH`), deliberately off the cache disk so the image-shipped builds are not hidden by the cache-disk mount (see [Tool Caches and Disk Space](#tool-caches-and-disk-space)).
 
-Playwright records video (`recordVideo`) with its own ffmpeg build, looked up in that directory by the revision the project's Playwright version pins. The image ships two revisions: the one pinned by the image's `playwright-core@latest`, and revision 1011, used by Playwright 1.55 through 1.63 (installed through `playwright-core@1.63.0`, the `PLAYWRIGHT_LEGACY_FFMPEG_VERSION` build argument). Video recording therefore works without `playwright install ffmpeg` on either range.
+Playwright records video (`recordVideo`) with its own ffmpeg build, looked up in that directory by the revision the project's Playwright version pins. The image ships two revisions: the one matching the image's pinned `playwright-core` (1.65.2), and revision 1011, used by Playwright 1.55 through 1.63 (installed through `playwright-core@1.63.0`, the `PLAYWRIGHT_LEGACY_FFMPEG_VERSION` build argument). Video recording therefore works without `playwright install ffmpeg` on either range.
 
 ### Recording
 

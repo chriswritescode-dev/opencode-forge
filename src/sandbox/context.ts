@@ -36,7 +36,7 @@ export const SANDBOX_CONTEXT_NOTE = [
   'Passwordless sudo is available for installing missing tools system-wide.',
   'Docker is available inside the sandbox: run forge-dockerd-start to ensure the daemon is running (idempotent, safe to run any time).',
   `Package and tool caches live on a dedicated disk mounted at ${SANDBOX_CACHE_DIR}; run forge-cache-prune to reclaim space when the disk fills (it clears caches while preserving installed toolchains).`,
-  'Chromium (Playwright\'s browser build) is installed as chromium for headless browser automation; launch it with chromium --headless --no-sandbox --disable-dev-shm-usage.',
+  'Chromium (Playwright\'s browser build) is installed as chromium for headless browser automation; launch it with chromium --headless --no-sandbox --disable-dev-shm-usage. Playwright\'s Chromium headless shell is preinstalled for Playwright 1.65.2 and 1.63, so playwright test on those versions needs no browser install.',
 ].join('\n')
 
 export const SANDBOX_OFF_NOTE = [
