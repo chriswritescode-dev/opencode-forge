@@ -729,17 +729,23 @@ export async function attachLoopToSession(
         }
       } catch (err) {
         deps.logger.error('attachLoopToSession: unexpected error while sending the first prompt', err)
-        if (attachOwnsLoop()) {
-          try {
+        try {
+          if (attachOwnsLoop()) {
             await deps.loop.terminate(loopName, { kind: 'first_prompt_failed', message: errorMessage(err) })
-          } catch (terminateErr) {
-            deps.logger.error('attachLoopToSession: failed to terminate after a first prompt error', terminateErr)
           }
+        } catch (terminateErr) {
+          deps.logger.error('attachLoopToSession: failed to terminate after a first prompt error', terminateErr)
         }
         return
       }
 
-      if (!attachOwnsLoop()) {
+      let ownsLoop = true
+      try {
+        ownsLoop = attachOwnsLoop()
+      } catch (err) {
+        deps.logger.error(`attachLoopToSession: failed to verify loop ownership after first prompt for ${loopName}`, err)
+      }
+      if (!ownsLoop) {
         deps.logger.log(`attachLoopToSession: loop ${loopName} moved to another session after its first prompt; skipping first-prompt bookkeeping`)
         return
       }
@@ -881,7 +887,9 @@ export async function attachLoopToSession(
 
     const updatedState: import('../loop/state').LoopState = { ...state, phase: 'coding' as const, currentSectionIndex: 0, totalSections }
     handedOff = true
-    void sendAttachFirstPrompt(updatedState, totalSections, executionAgentName)
+    sendAttachFirstPrompt(updatedState, totalSections, executionAgentName).catch((cause: unknown) => {
+      deps.logger.error(`attachLoopToSession: first-prompt continuation failed for ${loopName}`, cause)
+    })
     return { ok: true, loopName }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
