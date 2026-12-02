@@ -8,6 +8,7 @@ import { __resetLoopRuntimeSharedState, type Loop, type LoopRuntimeDeps } from '
 import { createLoopService, type LoopChangeNotifier } from '../../src/loop/service'
 import { getRestartability } from '../../src/loop/restartability'
 import {
+  bindStartInFlightGeneration,
   clearStartInFlight,
   currentStartOwner,
   isInterruptedStart,
@@ -5835,6 +5836,50 @@ describe('stall handling terminates with stall timeout when configured cap is re
       }
     })
 
+    test('a generation-bound start-in-flight token protects only its own startedAt', () => {
+      const loopName = 'interrupted-unit-generation-bound'
+      const startedAt = new Date('2026-01-01T00:00:00.000Z').toISOString()
+      const laterStartedAt = new Date('2026-01-01T00:05:00.000Z').toISOString()
+      const row = interruptedRow({ loopName, startOwner: currentStartOwner(), startedAt })
+      const token = markStartInFlight(PROJECT_ID, loopName)
+      bindStartInFlightGeneration(PROJECT_ID, loopName, token, startedAt)
+      try {
+        expect(isInterruptedStart(row, { isProcessAlive: deadProbe })).toBe(false)
+        expect(isStartInFlight(PROJECT_ID, loopName, startedAt)).toBe(true)
+        expect(isInterruptedStart({ ...row, startedAt: laterStartedAt }, { isProcessAlive: deadProbe })).toBe(true)
+        expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false)
+      } finally {
+        clearStartInFlight(PROJECT_ID, loopName, token)
+      }
+    })
+
+    test('terminateLoop clears start-in-flight tokens bound to the terminated generation', async () => {
+      const loopName = 'interrupted-start-generation-terminate'
+      const startedAt = new Date('2026-01-01T00:00:00.000Z').toISOString()
+      const { loop, loopService } = buildRuntime()
+      loopService.setState(loopName, makeLoopState({
+        loopName,
+        sessionId: 'generation-terminate-session',
+        startedAt,
+      }))
+      const boundToken = markStartInFlight(PROJECT_ID, loopName)
+      bindStartInFlightGeneration(PROJECT_ID, loopName, boundToken, startedAt)
+      const unboundToken = markStartInFlight(PROJECT_ID, loopName)
+      try {
+        expect(await loop.terminate(loopName, { kind: 'user_aborted' })).toBe(true)
+        expect(isStartInFlight(PROJECT_ID, loopName, startedAt)).toBe(true)
+        clearStartInFlight(PROJECT_ID, loopName, unboundToken)
+        expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false)
+        expect(isInterruptedStart(
+          interruptedRow({ loopName, startOwner: currentStartOwner(), startedAt }),
+          { isProcessAlive: deadProbe },
+        )).toBe(true)
+      } finally {
+        clearStartInFlight(PROJECT_ID, loopName, boundToken)
+        clearStartInFlight(PROJECT_ID, loopName, unboundToken)
+      }
+    })
+
     test('rows without an owner, with a first prompt, or outside running are not interrupted', () => {
       expect(isInterruptedStart(interruptedRow({ startOwner: null }), { isProcessAlive: deadProbe })).toBe(false)
       expect(isInterruptedStart(
@@ -5894,6 +5939,16 @@ describe('stall handling terminates with stall timeout when configured cap is re
       } finally {
         clearStartInFlight(PROJECT_ID, loopName, token)
       }
+    })
+
+    test('reconcile returns an empty list and logs when listing active loops throws', async () => {
+      const { loop, loopService, logs } = buildRuntime()
+      vi.spyOn(loopService, 'listActive').mockImplementation(() => {
+        throw new Error('database is locked')
+      })
+
+      await expect(loop.reconcileInterruptedStarts()).resolves.toEqual([])
+      expect(logs.some((entry) => entry.level === 'error' && entry.message.includes('failed to list active loops'))).toBe(true)
     })
 
     test('reconcile continues past a loop whose termination throws', async () => {

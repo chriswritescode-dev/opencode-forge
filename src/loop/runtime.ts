@@ -49,7 +49,7 @@ import {
 } from './code-graph'
 import { listSnapshotChangedRanges } from '../utils/audit-snapshot'
 import { extractSectionFiles } from '../utils/plan-structure'
-import { isInterruptedStart } from './start-owner'
+import { clearStartInFlightForGeneration, isInterruptedStart } from './start-owner'
 
 import { classifyProviderLimit, extractErrorSignal } from './provider-limit'
 import { resolvePostActionConfig } from './post-action-config'
@@ -1272,6 +1272,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     coalescedLimitSessions.delete(loopName)
     clearPromptPending(projectId, loopName, logger)
     clearPromptInFlight(projectId, loopName)
+    clearStartInFlightForGeneration(projectId, loopName, state.startedAt)
 
     await discardStandbySession(loopName, state, 'at loop termination')
 
@@ -2882,7 +2883,14 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
 
   async function reconcileInterruptedStarts(): Promise<string[]> {
     const terminated: string[] = []
-    for (const state of listActive()) {
+    let active: LoopState[]
+    try {
+      active = listActive()
+    } catch (err) {
+      logger.error('Loop: failed to list active loops for interrupted-start reconciliation', err)
+      return terminated
+    }
+    for (const state of active) {
       if (!isInterruptedStart({ ...state, projectId })) continue
       try {
         const didTerminate = await withStateLock(state.loopName, async () => {

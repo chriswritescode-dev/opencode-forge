@@ -6,7 +6,7 @@ import { processShared, projectLoopKey } from '../utils/process-shared'
 import { SNAPSHOT_TIMEOUT_MS } from './code-graph'
 
 const ownerToken = processShared('start-owner.v1', () => randomUUID())
-const startsInFlight = processShared('start-in-flight.v2', () => new Map<string, Set<string>>())
+const startsInFlight = processShared('start-in-flight.v3', () => new Map<string, Map<string, number | undefined>>())
 
 const errnoCodeSchema = z.looseObject({ code: z.string().optional() })
 
@@ -20,8 +20,8 @@ export function markStartInFlight(projectId: string, loopName: string): string {
   const key = projectLoopKey(projectId, loopName)
   const token = randomUUID()
   const tokens = startsInFlight.get(key)
-  if (tokens) tokens.add(token)
-  else startsInFlight.set(key, new Set([token]))
+  if (tokens) tokens.set(token, undefined)
+  else startsInFlight.set(key, new Map<string, number | undefined>([[token, undefined]]))
   return token
 }
 
@@ -33,9 +33,40 @@ export function clearStartInFlight(projectId: string, loopName: string, token: s
   if (tokens.size === 0) startsInFlight.delete(key)
 }
 
-export function isStartInFlight(projectId: string, loopName: string): boolean {
+export function bindStartInFlightGeneration(projectId: string, loopName: string, token: string, startedAt: string | number): void {
   const tokens = startsInFlight.get(projectLoopKey(projectId, loopName))
-  return tokens != null && tokens.size > 0
+  if (!tokens?.has(token)) return
+  const ms = startedAtEpochMs(startedAt)
+  if (ms !== null) tokens.set(token, ms)
+}
+
+export function clearStartInFlightForGeneration(projectId: string, loopName: string, startedAt: string | number): void {
+  const ms = startedAtEpochMs(startedAt)
+  if (ms === null) return
+  const key = projectLoopKey(projectId, loopName)
+  const tokens = startsInFlight.get(key)
+  if (!tokens) return
+  for (const [token, generationMs] of tokens) {
+    if (generationMs === ms) tokens.delete(token)
+  }
+  if (tokens.size === 0) startsInFlight.delete(key)
+}
+
+export function isStartInFlight(projectId: string, loopName: string, startedAt?: string | number): boolean {
+  const key = projectLoopKey(projectId, loopName)
+  const tokens = startsInFlight.get(key)
+  if (!tokens || tokens.size === 0) return false
+  const targetMs = startedAt !== undefined ? startedAtEpochMs(startedAt) : null
+  for (const [token, generationMs] of tokens) {
+    if (generationMs === undefined) return true
+    if (targetMs !== null && generationMs !== targetMs) {
+      if (generationMs < targetMs) tokens.delete(token)
+      continue
+    }
+    return true
+  }
+  if (tokens.size === 0) startsInFlight.delete(key)
+  return false
 }
 
 export interface InterruptedStartRow {
@@ -96,7 +127,7 @@ export function isInterruptedStart(row: InterruptedStartRow, opts: InterruptedSt
   if (!owner) return false
 
   if (row.startOwner === currentStartOwner()) {
-    return !isStartInFlight(row.projectId, row.loopName)
+    return !isStartInFlight(row.projectId, row.loopName, row.startedAt)
   }
 
   const isProcessAlive = opts.isProcessAlive ?? defaultIsProcessAlive

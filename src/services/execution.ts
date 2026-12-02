@@ -39,7 +39,7 @@ import { defaultGitService, type GitService } from '../utils/git-service'
 import { z } from 'zod'
 import type { SessionPromptAsyncParams } from '../client/port'
 import type { JsonObject } from '../utils/json-schema'
-import { currentStartOwner, markStartInFlight, clearStartInFlight } from '../loop/start-owner'
+import { bindStartInFlightGeneration, currentStartOwner, markStartInFlight, clearStartInFlight } from '../loop/start-owner'
 
 function stringifyCause(cause: unknown): string {
   try {
@@ -475,7 +475,10 @@ function retryRecordFirstPromptSent(
   token: string,
   logPrefix: string,
 ): void {
+  bindStartInFlightGeneration(projectId, loopName, token, expectedStartedAt)
   const schedule = (attempt: number): void => {
+    const delay = FIRST_PROMPT_RECORD_RETRY_DELAYS_MS[attempt]
+    if (delay === undefined) return
     const timer = setTimeout(() => {
       try {
         const state = deps.loop.service.getActiveState(loopName)
@@ -495,7 +498,7 @@ function retryRecordFirstPromptSent(
           deps.logger.error(`${logPrefix}: could not record the first prompt for ${loopName} after ${FIRST_PROMPT_RECORD_RETRY_DELAYS_MS.length} retries; leaving its start-in-flight marker so it is not terminated as start_interrupted`)
         }
       }
-    }, FIRST_PROMPT_RECORD_RETRY_DELAYS_MS[attempt]!)
+    }, delay)
     timer.unref?.()
   }
   schedule(0)
@@ -862,9 +865,15 @@ export async function attachLoopToSession(
     }
 
     if (!sendInitialPrompt) {
-      deps.loop.service.recordFirstPromptSent(loopName)
-      if (startWatchdog && deps.loopHandler) {
-        deps.loopHandler.startWatchdog(loopName)
+      if (!finishFirstPrompt(deps, {
+        projectId: ctx.projectId,
+        loopName,
+        startedAt: state.startedAt,
+        startInFlightToken,
+        logPrefix: 'attachLoopToSession',
+        startWatchdog,
+      })) {
+        startInFlightToken = undefined
       }
       deps.logger.log(`attachLoopToSession: attached loop=${loopName} without sending initial prompt`)
       return { ok: true, loopName }

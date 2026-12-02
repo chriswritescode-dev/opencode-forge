@@ -34,6 +34,7 @@ import type { PlanSection } from '../services/deterministic-decomposer'
 import { attemptCodeGraphReportPath, buildCodeGraphPromptBlock, sectionCodeGraphReportPath, summarizeCodeGraphReport } from './code-graph'
 import type { LoopHandoffRecord, LoopHandoffRecordFor, LoopHandoffRole, LoopHandoffWriteInput } from './handoff'
 import { stripLeadingStructuralOrdinal } from '../utils/format'
+import { clearStartInFlightForGeneration } from './start-owner'
 
 export const MAX_RETRIES = 3
 const STALL_TIMEOUT_MS = 60_000
@@ -243,6 +244,7 @@ export function createLoopService(
       beforeId = page[0].id
     }
     loopsRepo.delete(projectId, name)
+    if (state) clearStartInFlightForGeneration(projectId, name, state.startedAt)
     plansRepo.deleteForLoop(projectId, name)
     coderDecisionsByLoop.delete(name)
     findingRecurrenceByLoop.delete(name)

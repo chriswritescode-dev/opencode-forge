@@ -871,6 +871,44 @@ describe('attachLoopToSession', () => {
     expect(recordSpy).toHaveBeenCalledTimes(2)
   })
 
+  test('a transient first-prompt write failure without an initial prompt keeps the marker until the retry persists it', async () => {
+    const { deps, loopsRepo, loopService } = setupAttach()
+    const loopName = 'first-prompt-record-retry-no-prompt'
+
+    let resolveFirstFailure: () => void = () => {}
+    const firstFailure = new Promise<void>((resolve) => { resolveFirstFailure = resolve })
+    const realRecordFirstPromptSent = loopService.recordFirstPromptSent.bind(loopService)
+    let attempts = 0
+    const recordSpy = vi.fn((name: string) => {
+      attempts += 1
+      if (attempts === 1) {
+        resolveFirstFailure()
+        throw new Error('SQLITE_BUSY: database is locked')
+      }
+      realRecordFirstPromptSent(name)
+    })
+    loopService.recordFirstPromptSent = recordSpy
+
+    const { attachLoopToSession } = await import('../../src/services/execution')
+    const result = await attachLoopToSession(
+      deps as any,
+      { surface: 'tui', projectId: PROJECT_ID, directory: '/tmp/test' },
+      { ...sectionedAttachInput(loopName, 'sess_record_retry_no_prompt'), sendInitialPrompt: false },
+    )
+
+    expect(result.ok).toBe(true)
+    await firstFailure
+
+    expect(recordSpy).toHaveBeenCalledTimes(1)
+    expect(isStartInFlight(PROJECT_ID, loopName)).toBe(true)
+    expect(loopsRepo.get(PROJECT_ID, loopName)!.firstPromptSentAt).toBeNull()
+    expect(deps.loopHandler!.startWatchdog).toHaveBeenCalledWith(loopName)
+
+    await vi.waitFor(() => expect(loopsRepo.get(PROJECT_ID, loopName)!.firstPromptSentAt).not.toBeNull())
+    await vi.waitFor(() => expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false))
+    expect(recordSpy).toHaveBeenCalledTimes(2)
+  })
+
   test('a pending first-prompt retry clears the start-in-flight marker once the loop terminated', async () => {
     const { deps, loopsRepo, loopService } = setupAttach()
     const loopName = 'first-prompt-record-retry-terminated'

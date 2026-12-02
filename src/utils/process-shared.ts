@@ -27,7 +27,7 @@ export interface ForgeSharedRegistries {
   'sandbox-secret-providers.v1': Map<string, SandboxSecretProvider>
   'sandbox-template-build.v1': SandboxTemplateBuildTracker
   'start-owner.v1': string
-  'start-in-flight.v2': Map<string, Set<string>>
+  'start-in-flight.v3': Map<string, Map<string, number | undefined>>
   'team-board.v3': TeamBoardStore
 }
 
