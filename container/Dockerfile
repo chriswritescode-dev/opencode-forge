@@ -493,8 +493,7 @@ RUN git lfs install --system \
 # revision-locked, so a project on another Playwright version still installs its
 # own matching shell.
 ARG PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION=1.63.0
-RUN playwright-core install chromium-headless-shell \
-    && pnpm dlx "playwright-core@${PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION}" install chromium-headless-shell \
+RUN pnpm dlx "playwright-core@${PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION}" install chromium-headless-shell \
     && rm -rf /opt/forge/cache/* /opt/forge/cache/.[!.]* /opt/forge/cache/..?* \
     && chmod -R 0777 /opt/forge
 

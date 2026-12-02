@@ -46,7 +46,7 @@ describe('SANDBOX_CONTEXT_NOTE', () => {
   it('advertises the in-image tooling an agent cannot discover on its own', () => {
     expect(SANDBOX_CONTEXT_NOTE).toContain('forge-dockerd-start')
     expect(SANDBOX_CONTEXT_NOTE).toContain('Chromium (Playwright\'s browser build) is installed as chromium for headless browser automation; launch it with chromium --headless --no-sandbox --disable-dev-shm-usage.')
-    expect(SANDBOX_CONTEXT_NOTE).toContain('Playwright\'s Chromium headless shell is preinstalled for the Playwright revisions the image ships, so playwright test needs no browser install for those.')
+    expect(SANDBOX_CONTEXT_NOTE).toContain('Playwright\'s Chromium headless shell is preinstalled for Playwright 1.65.2 and 1.63, so playwright test on those versions needs no browser install.')
     expect(SANDBOX_CONTEXT_NOTE).toContain(`mounted at ${SANDBOX_CACHE_DIR}`)
     expect(SANDBOX_CONTEXT_NOTE).toContain('run forge-cache-prune to reclaim space when the disk fills')
     expect(SANDBOX_CONTEXT_NOTE).toMatch(/preserving installed toolchains/)

@@ -181,7 +181,7 @@ test('the image ships the Playwright Chromium headless shell', () => {
   const dockerfile = readFileSync(new URL('../../container/Dockerfile', import.meta.url), 'utf-8')
 
   expect(dockerfile).toContain('ARG PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION=1.63.0')
-  expect(dockerfile).toContain('playwright-core install chromium-headless-shell')
+  expect(dockerfile).toContain('install --with-deps chromium')
   expect(dockerfile).toContain('pnpm dlx "playwright-core@${PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION}" install chromium-headless-shell')
   expect(dockerfile.indexOf('ARG PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION=')).toBeLessThan(dockerfile.lastIndexOf('USER agent'))
 })
