@@ -13,6 +13,7 @@ import type { SectionPlansRepo } from '../storage/repos/section-plans-repo'
 import type { LoopSessionUsageRepo } from '../storage/repos/loop-session-usage-repo'
 import type { LoopTransitionsRepo } from '../storage/repos/loop-transitions-repo'
 import type { PlanAmendmentsRepo } from '../storage/repos/plan-amendments-repo'
+import { didAmendmentEditSection } from '../storage/repos/plan-amendments-repo'
 import type { LoopAttemptsRepo } from '../storage/repos/loop-attempts-repo'
 import { activeLoopSessions, createLoopWatchdog, type LoopWatchdogStallInfo, type LoopWatchdogRecoveryContext } from '../hooks/watchdog'
 import { resolveLoopModel, resolveLoopAuditorChoice, buildAuditorModelChain, nextAuditorFallbackIndex, isAuditorPhase, usageRoleForPhase, standbyPhaseFor, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../utils/loop-helpers'
@@ -487,6 +488,12 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
           if (blocking.length > 0 && payload.summary) {
             const noun = blocking.length === 1 ? 'finding remains' : 'findings remain'
             return { ok: false, error: `${blocking.length} blocking bug ${noun} open; omit summary or resolve them first.` }
+          }
+          if (blocking.length === 0 && payload.summary) {
+            const currentSectionAmended = loopService.getPlanAmendments(state).some(a => a.appliedAtSection === state.currentSectionIndex && didAmendmentEditSection(a, state.currentSectionIndex))
+            if (currentSectionAmended && payload.summary.deviations.length === 0) {
+              return { ok: false, error: 'This section was amended during audit; record the deviation and why it is satisfied in summary.deviations (or write severity: bug findings if code changes are needed).' }
+            }
           }
         } else if (payload.summary) {
           return { ok: false, error: 'summary applies only to section audits; omit it.' }

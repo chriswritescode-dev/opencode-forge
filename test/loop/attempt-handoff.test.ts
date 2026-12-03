@@ -3,11 +3,12 @@ import { createLoopsRepo } from '../../src/storage/repos/loops-repo'
 import { createPlansRepo } from '../../src/storage/repos/plans-repo'
 import { createReviewFindingsRepo } from '../../src/storage/repos/review-findings-repo'
 import { createSectionPlansRepo } from '../../src/storage/repos/section-plans-repo'
+import { createPlanAmendmentsRepo } from '../../src/storage/repos/plan-amendments-repo'
 import { createLoopTransitionsRepo } from '../../src/storage/repos/loop-transitions-repo'
 import { createLoopAttemptsRepo } from '../../src/storage/repos/loop-attempts-repo'
 import { createLoopService, type LoopService } from '../../src/loop/service'
 import { createLoop, type Loop } from '../../src/loop/runtime'
-import { LOOP_COMPLETE_TOOL_NAME } from '../../src/constants/loop'
+import { LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME } from '../../src/constants/loop'
 import { __resetIdleGate } from '../../src/loop/idle-gate'
 import { __resetInFlightGuard } from '../../src/loop/in-flight-guard'
 import type { PluginConfig } from '../../src/types'
@@ -96,6 +97,7 @@ describe('durable attempt handoff', () => {
   let plansRepo: ReturnType<typeof createPlansRepo>
   let reviewFindingsRepo: ReturnType<typeof createReviewFindingsRepo>
   let sectionPlansRepo: ReturnType<typeof createSectionPlansRepo>
+  let planAmendmentsRepo: ReturnType<typeof createPlanAmendmentsRepo>
   let loopTransitionsRepo: ReturnType<typeof createLoopTransitionsRepo>
   let attemptsRepo: ReturnType<typeof createLoopAttemptsRepo>
   let currentLoop: Loop | null = null
@@ -131,6 +133,7 @@ describe('durable attempt handoff', () => {
       plansRepo,
       reviewFindingsRepo,
       sectionPlansRepo,
+      planAmendmentsRepo,
       loopTransitionsRepo,
       ...(deps.withAttemptsRepo === false ? {} : { loopAttemptsRepo: attemptsRepo }),
       projectId: PROJECT_ID,
@@ -200,6 +203,7 @@ describe('durable attempt handoff', () => {
     plansRepo = createPlansRepo(db)
     reviewFindingsRepo = createReviewFindingsRepo(db)
     sectionPlansRepo = createSectionPlansRepo(db)
+    planAmendmentsRepo = createPlanAmendmentsRepo(db)
     loopTransitionsRepo = createLoopTransitionsRepo(db)
     attemptsRepo = createLoopAttemptsRepo(db, silentLogger)
     __resetIdleGate()
@@ -801,6 +805,57 @@ describe('durable attempt handoff', () => {
 
       const section = harness.service.getSectionPlan(harness.service.getAnyState(loopName)!, 0)!
       expect(section.status).toBe('completed')
+    })
+
+    test('rejects a clean section handoff with empty deviations after the current section was amended, then accepts recorded deviations', async () => {
+      const loopName = 'handoff-amended-section'
+      const harness = createRuntimeHarness({})
+      const sessionId = 'audit-amended'
+
+      harness.service.setState(loopName, makeLoopState({
+        ...STATE_DEFAULTS,
+        loopName,
+        sessionId,
+        phase: 'auditing',
+        auditCount: 1,
+        totalSections: 2,
+        currentSectionIndex: 0,
+      }))
+      sectionPlansRepo.bulkInsert({
+        projectId: PROJECT_ID,
+        loopName,
+        sections: [
+          { index: 0, title: 'Section one', content: 'Content one' },
+          { index: 1, title: 'Section two', content: 'Content two' },
+        ],
+      })
+      harness.service.startSection(loopName, 0)
+      harness.messagesBySession.set(sessionId, [assistantMessage('msg-am1', 'Section reviewed.')])
+
+      const amendment = await harness.service.adjustRemainingSections(loopName, {
+        currentSection: { title: 'Section one', content: 'Revised content one' },
+        rationale: 'tightened the current section acceptance criteria',
+        auditorSessionId: sessionId,
+      })
+      expect(amendment.ok).toBe(true)
+
+      const rejected = await harness.loop.recordHandoff({
+        sessionId,
+        tool: LOOP_HANDOFF_TOOL_NAME,
+        args: { summary: { done: ['Implemented the section'], deviations: [], followUps: [] } },
+      })
+      expect(rejected.ok).toBe(false)
+      if (!rejected.ok) {
+        expect(rejected.error).toContain('This section was amended during audit')
+        expect(rejected.error).toContain('summary.deviations')
+      }
+
+      const accepted = await harness.loop.recordHandoff({
+        sessionId,
+        tool: LOOP_HANDOFF_TOOL_NAME,
+        args: { summary: { done: ['Implemented the section'], deviations: ['Amended acceptance criterion satisfied by the revised implementation'], followUps: [] } },
+      })
+      expect(accepted.ok).toBe(true)
     })
   })
 

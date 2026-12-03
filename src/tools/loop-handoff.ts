@@ -19,7 +19,7 @@ export function createLoopHandoffTools(ctx: ToolContext) {
         deviations: coderHandoffFields.deviations.unwrap().optional().describe('Coder only: where the implementation deviated from the plan section and why.'),
         verification: coderHandoffFields.verification.optional().describe('Coder only: every check you ran, its working directory, its outcome, and whether code changed afterwards. At least one entry.'),
         summary: auditorHandoffFields.summary.optional().describe('Auditor only: the section summary (done, deviations, followUps). Required for a clean sectioned audit; forbidden while blocking bug findings remain open or for a non-sectioned loop.'),
-        notes: coderHandoffFields.notes.optional().describe('Optional notes for the next role.'),
+        notes: coderHandoffFields.notes.optional().describe('Optional notes (coder notes are forwarded to the auditor; auditor notes are recorded for the dashboard/log only, not forwarded to the coder).'),
       },
       execute: (args, toolCtx) => record(LOOP_HANDOFF_TOOL_NAME, args, toolCtx),
     }),

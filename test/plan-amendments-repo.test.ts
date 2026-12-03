@@ -1,6 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest'
 import type { Database } from 'bun:sqlite'
-import { createPlanAmendmentsRepo } from '../src/storage/repos/plan-amendments-repo'
+import { createPlanAmendmentsRepo, parseAmendmentSections, didAmendmentEditSection, summarizeAmendmentChanges } from '../src/storage/repos/plan-amendments-repo'
 import type { PlanAmendmentRow } from '../src/storage/repos/plan-amendments-repo'
 import { createTestDb, type TestDb } from './helpers/test-db'
 
@@ -141,6 +141,78 @@ describe('PlanAmendmentsRepo', () => {
       db.run(`DELETE FROM loops WHERE project_id = ? AND loop_name = ?`, [projectId, loopName])
 
       expect(repo.listForLoop(projectId, loopName)).toHaveLength(0)
+    })
+  })
+
+  describe('amendment helpers', () => {
+    test('parseAmendmentSections returns [] for invalid JSON and non-array values', () => {
+      expect(parseAmendmentSections('not json')).toEqual([])
+      expect(parseAmendmentSections('{"index":1}')).toEqual([])
+      expect(parseAmendmentSections('[]')).toEqual([])
+      expect(parseAmendmentSections(JSON.stringify([{ index: 4, title: 'A', content: 'a' }]))).toEqual([
+        { index: 4, title: 'A', content: 'a' },
+      ])
+    })
+
+    test('didAmendmentEditSection detects changed, removed, unchanged, and absent sections', () => {
+      const amendment = baseRow()
+      expect(didAmendmentEditSection(amendment, 4)).toBe(true)
+      expect(didAmendmentEditSection(amendment, 5)).toBe(true)
+      expect(didAmendmentEditSection(amendment, 18)).toBe(false)
+
+      const unchanged = baseRow({
+        sectionsBefore: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]),
+        sectionsAfter: JSON.stringify([{ index: 4, title: 'A', content: 'a' }, { index: 5, title: 'B', content: 'b' }]),
+      })
+      expect(didAmendmentEditSection(unchanged, 4)).toBe(false)
+    })
+
+    test('summarizeAmendmentChanges reports updated, removed, and added sections in order', () => {
+      const amendment = baseRow()
+      expect(summarizeAmendmentChanges(amendment)).toBe('updated section 5; removed section 6; section numbers may have shifted')
+
+      const added = baseRow({ sectionsBefore: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]), sectionsAfter: JSON.stringify([{ index: 4, title: 'A', content: 'a' }, { index: 5, title: 'B', content: 'b' }]) })
+      expect(summarizeAmendmentChanges(added)).toBe('added section 6; section numbers may have shifted')
+
+      const unchanged = baseRow({
+        sectionsBefore: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]),
+        sectionsAfter: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]),
+      })
+      expect(summarizeAmendmentChanges(unchanged)).toBe('')
+    })
+
+    test('summarizeAmendmentChanges names milestones by id when a middle milestone is dropped', () => {
+      const amendment = baseRow({
+        sectionsBefore: JSON.stringify([
+          { index: 0, id: 'a', title: 'A', content: 'a' },
+          { index: 1, id: 'b', title: 'B', content: 'b' },
+          { index: 2, id: 'x', title: 'X', content: 'x' },
+          { index: 3, id: 'c', title: 'C', content: 'c' },
+          { index: 4, id: 'd', title: 'D', content: 'd' },
+        ]),
+        sectionsAfter: JSON.stringify([
+          { index: 0, id: 'a', title: 'A', content: 'a' },
+          { index: 1, id: 'b', title: 'B', content: 'b' },
+          { index: 2, id: 'c', title: 'C', content: 'c' },
+          { index: 3, id: 'd', title: 'D', content: 'd' },
+        ]),
+      })
+      expect(summarizeAmendmentChanges(amendment)).toBe('removed section 3 (x)')
+    })
+
+    test('summarizeAmendmentChanges names updated and added milestones by id', () => {
+      const amendment = baseRow({
+        sectionsBefore: JSON.stringify([
+          { index: 0, id: 'a', title: 'A', content: 'a' },
+          { index: 1, id: 'b', title: 'B', content: 'b' },
+        ]),
+        sectionsAfter: JSON.stringify([
+          { index: 0, id: 'a', title: 'A revised', content: 'a' },
+          { index: 1, id: 'b', title: 'B', content: 'b' },
+          { index: 2, id: 'n', title: 'N', content: 'n' },
+        ]),
+      })
+      expect(summarizeAmendmentChanges(amendment)).toBe('updated section 1 (a); added section 3 (n)')
     })
   })
 })

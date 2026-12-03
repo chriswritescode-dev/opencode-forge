@@ -109,6 +109,44 @@ function scanSectionMarkers(planText: string): SectionMarkerScan {
   return { lines, inFence, markerIndices, markers, markerErrors }
 }
 
+function findSectionEndLine(lines: string[], inFence: boolean[], startLine: number, nextMarker: number): number {
+  for (let j = startLine; j < nextMarker; j++) {
+    const trimmed = lines[j].trim()
+    if (!inFence[j] && STOP_HEADINGS.some(h => trimmed.startsWith(h))) {
+      return j
+    }
+  }
+  return nextMarker
+}
+
+export function extractPlanFraming(planText: string): string | null {
+  const { lines, inFence, markerIndices } = scanSectionMarkers(planText)
+
+  if (markerIndices.length === 0) return null
+
+  const chunks: string[] = []
+
+  const preambleLines: string[] = []
+  for (let i = 0; i < markerIndices[0]; i++) {
+    if (!inFence[i] && /^Loop Name:\s*/i.test(lines[i].trim())) continue
+    preambleLines.push(lines[i])
+  }
+  const preamble = preambleLines.join('\n').trim()
+  if (preamble.length > 0) chunks.push(preamble)
+
+  for (let i = 0; i < markerIndices.length; i++) {
+    const startLine = markerIndices[i] + 1
+    const nextMarker = i + 1 < markerIndices.length ? markerIndices[i + 1] : lines.length
+    const endLine = findSectionEndLine(lines, inFence, startLine, nextMarker)
+    if (endLine < nextMarker) {
+      const chunk = lines.slice(endLine, nextMarker).join('\n').trim()
+      if (chunk.length > 0) chunks.push(chunk)
+    }
+  }
+
+  return chunks.length > 0 ? chunks.join('\n\n') : null
+}
+
 export interface PlanSection extends ParsedSection {
   id: string
   after: string[]
@@ -133,14 +171,7 @@ export function decomposePlanSections(planText: string, opts?: { maxSections?: n
     const startLine = markerIndices[i] + 1
     const nextMarker = i + 1 < markerIndices.length ? markerIndices[i + 1] : lines.length
 
-    let endLine = nextMarker
-    for (let j = startLine; j < nextMarker; j++) {
-      const trimmed = lines[j].trim()
-      if (!inFence[j] && STOP_HEADINGS.some(h => trimmed.startsWith(h))) {
-        endLine = j
-        break
-      }
-    }
+    const endLine = findSectionEndLine(lines, inFence, startLine, nextMarker)
 
     const bodyLines = lines.slice(startLine, endLine)
     const content = bodyLines.join('\n').trim()

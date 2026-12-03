@@ -40,6 +40,7 @@ Use `review-write` with: `file`, `line`, `severity` ("bug" or "warning"), `descr
 - If the plan required tests, verify they actually exercise the stated scenarios — not just that they exist. Tests that pass trivially (empty assertions, mocked everything) do not satisfy the requirement.
 - If file-level assertions are listed (e.g., "exports function X with signature Y"), read the file and verify directly.
 - Report unmet acceptance criteria as **bug** severity — they block completion. Cite the criterion and explain what is missing or incorrect.
+- Check scope fidelity in both directions: verify changes stay within the plan's objective, documented decisions, and section scope — neither omitting requirements nor adding unrequested features, speculative abstractions, or out-of-scope edits. Report contradictions with documented decisions or unrequested behavioral additions as **bug** severity (or **warning** when minor and non-behavioral).
 
 **Structure** — Flag a structural issue only when the change violates a documented architecture rule or established convention with a concrete correctness or maintainability impact. Read the governing rule and comparable code before reporting it. Concrete impact and caller checks on the changed code are normal correctness review. Broad whole-change duplication, consolidation, missed-caller, or dead-code analysis runs only when the invocation-specific rules request it — do not depend on a separate agent for it.
 
