@@ -98,6 +98,7 @@
     "prepublishOnly": "pnpm build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "verify:opencode": "bun scripts/verify-opencode.ts",
     "docs:api": "typedoc",
     "docs": "pnpm docs:api"
   },
