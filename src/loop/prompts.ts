@@ -2,11 +2,14 @@ import type { LoopState } from './state'
 import type { ReviewFindingRow } from '../storage/repos/review-findings-repo'
 import type { LoopAttemptRow } from '../storage/repos/loop-attempts-repo'
 import type { SectionPlanRow } from '../storage/repos/section-plans-repo'
+import { didAmendmentEditSection, summarizeAmendmentChanges, type PlanAmendmentRow } from '../storage/repos/plan-amendments-repo'
 import type { LoopHandoffRole } from './handoff'
 import { findingRecurrenceKey, isRecurrenceEscalated } from './finding-recurrence'
 import { formatFindingDetails } from '../utils/review-format'
 import { blockingBugFindings, type SectionScope } from './section-scope'
 import { LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME } from '../constants/loop'
+import { extractPlanFraming } from '../services/deterministic-decomposer'
+import { isLastOpenSectionIndex } from './section-graph'
 import type { BackgroundJob } from './idle-gate'
 
 export interface SectionDigestEntry {
@@ -22,6 +25,7 @@ export interface PromptContext {
   getOutstandingFindings(loopName?: string, severity?: 'bug' | 'warning'): ReviewFindingRow[]
   getSectionPlan(state: LoopState, index: number): SectionPlanRow | null
   getSectionPlans(state: LoopState): SectionPlanRow[]
+  getPlanAmendments?(state: LoopState): PlanAmendmentRow[]
   getCompletedSectionDigest(state: LoopState): SectionDigestEntry[]
   getCoderDecisions(loopName?: string): string | null
   getFindingRecurrence(loopName?: string): Map<string, number>
@@ -42,7 +46,7 @@ function auditorHandoffInstruction(includeSummary: boolean): string {
     : ''
   return `\n\n---
 ## Required: auditor handoff
-When the audit is done, call \`${LOOP_HANDOFF_TOOL_NAME}\`.${summaryRule} Use \`notes\` only for context the findings do not carry. Then end your turn.`
+When the audit is done, call \`${LOOP_HANDOFF_TOOL_NAME}\`.${summaryRule} Use \`notes\` only for brief operator/dashboard log context (not forwarded to the coder). Then end your turn.`
 }
 
 export const AUDITOR_HANDOFF_INSTRUCTION: string = auditorHandoffInstruction(true)
@@ -72,6 +76,22 @@ function formatSectionsSummary(digest: SectionDigestEntry[]): string {
     if (s.summaryFollowUps) parts += `\n### Follow-ups\n${s.summaryFollowUps}`
     return parts
   }).join('\n\n')
+}
+
+function formatMasterGoalBlock(planText: string | null): string {
+  if (!planText) return ''
+  const framing = extractPlanFraming(planText)
+  if (!framing) return ''
+  return `\n\n## Master Goal & Context (read-only)\n${framing}`
+}
+
+function formatPlanAmendmentsBlock(amendments: PlanAmendmentRow[]): string {
+  if (amendments.length === 0) return ''
+  const bullets = amendments.map((a) => {
+    const summary = summarizeAmendmentChanges(a)
+    return `- Amendment #${a.id} (at section ${a.appliedAtSection + 1}): ${a.rationale}${summary ? ` (${summary})` : ''}`
+  })
+  return `\n\n## Plan Amendments\n${bullets.join('\n')}`
 }
 
 function getEscalatedFindings(ctx: PromptContext, state: LoopState, outstandingBugs?: ReviewFindingRow[]): { file: string; line: number; count: number }[] {
@@ -289,6 +309,7 @@ export function buildAuditPrompt(ctx: PromptContext, state: LoopState): string {
     '',
     'Plan completeness check:',
     '- For every plan phase, verify it is fully implemented and its acceptance criteria are met.',
+    '- Verify scope fidelity against the plan\'s objective and decisions: flag unrequested features, speculative abstractions, or silent reversals of documented decisions.',
     '- If any phase is unimplemented, partially implemented, or its acceptance criteria are not met, you MUST write a `severity: "bug"` finding describing exactly which phase and what is missing. Use `file` = the phase\'s target file when possible, otherwise use a stable pseudo-path such as `PLAN:phase-<N>`. Use `line` = 1 when no specific line applies.',
     '- When a previously reported "phase incomplete" finding is now resolved, delete it with review-delete.',
     '- Outstanding `bug` findings block loop termination. The loop cannot complete while any `bug` finding remains.',
@@ -324,6 +345,7 @@ export function buildSectionInitialPrompt(ctx: PromptContext, state: LoopState):
     completedSectionDigest: ctx.getCompletedSectionDigest(state),
     codeGraphBlock: ctx.getSectionCodeGraphBlock?.(state) ?? '',
     attemptHistoryBlock: buildAttemptHistoryBlock(ctx, state, 'coder'),
+    masterGoalBlock: formatMasterGoalBlock(ctx.getPlanTextForState(state)),
   })
 }
 
@@ -336,10 +358,15 @@ export function buildSectionInitialPromptText(input: {
   completedSectionDigest?: SectionDigestEntry[]
   codeGraphBlock?: string
   attemptHistoryBlock?: string
+  masterGoalBlock?: string
 }): string {
   const idx = input.currentSectionIndex
   const digest = input.completedSectionDigest ?? []
   let header = `[Loop section ${idx + 1}/${input.totalSections} -- iteration ${input.iteration}/${input.maxIterations}]`
+
+  if (input.masterGoalBlock) {
+    header += input.masterGoalBlock
+  }
 
   if (digest.length > 0) {
     header += `\n\n### Prior Sections' Summaries\n${formatSectionsSummary(digest)}`
@@ -367,9 +394,13 @@ export function buildSectionAuditPrompt(ctx: PromptContext, state: LoopState): s
   const digest = ctx.getCompletedSectionDigest(state)
   let header = `[Loop section audit ${idx + 1}/${total}]`
 
+  header += formatMasterGoalBlock(ctx.getPlanTextForState(state))
+
   if (digest.length > 0) {
     header += `\n\n### Prior Sections' Summaries\n${formatSectionsSummary(digest)}`
   }
+
+  header += formatPlanAmendmentsBlock(ctx.getPlanAmendments?.(state) ?? [])
 
   header += `\n\n## Section under audit\n${section.content}`
 
@@ -377,12 +408,20 @@ export function buildSectionAuditPrompt(ctx: PromptContext, state: LoopState): s
   header += buildAttemptHistoryBlock(ctx, state, 'auditor')
   header += ctx.getAttemptCodeGraphBlock?.(state) ?? ''
 
-  const hasNextSection = idx + 1 < total
+  const sectionPlans = ctx.getSectionPlans(state)
+  const isLastOpen = sectionPlans.length > 0
+    ? isLastOpenSectionIndex(sectionPlans, idx)
+    : idx + 1 >= total
+  const hasNextSection = !isLastOpen && idx + 1 < total
   const proactiveCheck = hasNextSection
     ? `call \`section-read\` with \`section_index: ${idx + 1}\` and verify its plan against the current worktree`
     : 'this is the last section, so skip the proactive next-section check'
 
-  header += `\n\n---\nAudit instructions:\n- Review scope: this section's work is ${sectionAuditScope(ctx, state)}. Earlier sections are already committed and audited — read them as context only.\n- This full scope is the acceptance scope on every section audit. On repeat audits, use the delta-first ordering from the attempt history to prioritize what to verify first within that scope; the delta orders the review, it does not replace the full scope.\n- Use review-read to see findings for this section. Use review-read {attempts: true, beforeId: <id>, limit: <n>} to page older attempt history.\n- Delete resolved findings.\n- Write severity: bug findings for unmet acceptance criteria or failed verification (defaults to current section_index).\n- This section is clean only when this section, every section it depends on (directly or through other sections), and the cross-section findings are free of outstanding bugs; when this is the last open section, every outstanding bug finding blocks. \`review-read\` returns exactly that scope: verify each finding, delete the resolved ones, and keep the unresolved ones open. Findings attributed to other sections this section does not depend on do not block this audit unless it is the last open section.\n- When the section is clear: run the proactive next-section check from your Adaptive plan adjustment rules — ${proactiveCheck}.\n- \`plan-adjust\` (section audits only) amends the executable section instructions: revise the section under audit with \`currentSection\` and/or replace the pending suffix with \`sections\`. The stored master plan row is unchanged, so its objective and top-level Verification stay authoritative — confirm both with \`plan-read\` before adjusting. Section instructions and acceptance criteria may be revised, but auditor policy forbids weakening them merely to obtain a clean audit; the tool does not enforce this semantically. If a \`currentSection\` revision requires code, write severity: bug findings in this same audit. Before passing \`sections\`, call \`section-read\` with \`pending_suffix: true\` — \`sections\` replaces the entire pending suffix and omissions delete milestones, so include every later milestone you intend to retain, copying its \`id\` and \`after\` so its identity and dependencies survive renumbering unless the dependency itself changes. \`after\` may name only completed sections, the current section, or earlier entries in the replacement list, and the current section's dependencies cannot change. A rationale is required. Prefer the existing plan when it remains viable.`
+  header += `\n\n---\nAudit instructions:\n- Review scope: this section's work is ${sectionAuditScope(ctx, state)}. Earlier sections are already committed and audited — read them as context only.\n- This full scope is the acceptance scope on every section audit. On repeat audits, use the delta-first ordering from the attempt history to prioritize what to verify first within that scope; the delta orders the review, it does not replace the full scope.\n- Use review-read to see findings for this section. Use review-read {attempts: true, beforeId: <id>, limit: <n>} to page older attempt history.\n- Delete resolved findings.\n- Write severity: bug findings for unmet acceptance criteria or failed verification (defaults to current section_index).\n- Check scope fidelity in both directions: flag missing acceptance criteria and flag unrequested scope additions or unauthorized reversals of \`## Decisions\`.\n- This section is clean only when this section, every section it depends on (directly or through other sections), and the cross-section findings are free of outstanding bugs; when this is the last open section, every outstanding bug finding blocks. \`review-read\` returns exactly that scope: verify each finding, delete the resolved ones, and keep the unresolved ones open. Findings attributed to other sections this section does not depend on do not block this audit unless it is the last open section.\n- When the section is clear: run the proactive next-section check from your Adaptive plan adjustment rules — ${proactiveCheck}.\n- \`plan-adjust\` (section audits only) amends the executable section instructions: revise the section under audit with \`currentSection\` and/or replace the pending suffix with \`sections\`. The stored master plan row is unchanged, so its objective and top-level Verification stay authoritative — confirm both with \`plan-read\` before adjusting. Section instructions and acceptance criteria may be revised, but auditor policy forbids weakening them merely to obtain a clean audit; the tool does not enforce this semantically. If a \`currentSection\` revision requires code, write severity: bug findings in this same audit. Before passing \`sections\`, call \`section-read\` with \`pending_suffix: true\` — \`sections\` replaces the entire pending suffix and omissions delete milestones, so include every later milestone you intend to retain, copying its \`id\` and \`after\` so its identity and dependencies survive renumbering unless the dependency itself changes. \`after\` may name only completed sections, the current section, or earlier entries in the replacement list, and the current section's dependencies cannot change. A rationale is required. Prefer \`patchSections\` with pending section ids for in-place updates that cannot remove other pending sections; with \`sections\`, pass \`confirmRemoveIds\` naming every pending section id you intentionally omit. Prefer the existing plan when it remains viable.`
+
+  if (isLastOpen) {
+    header += `\n\n### Final-section goal reconciliation\nBecause this is the last open section, before calling \`${LOOP_HANDOFF_TOOL_NAME}\` with a clean \`summary\`, reconcile the cumulative branch (${auditChangeScope(state)}) against the master goal:\n- Confirm every requirement in \`# Objective\` and every decision in \`## Decisions\` (from \`## Master Goal & Context\` or \`plan-read\`) is satisfied in the cumulative code — nothing was quietly dropped across sections or amendments.\n- Confirm no unrequested scope additions, speculative abstractions, or unauthorized reversals of \`## Decisions\` remain outside the plan's goal.\n- Review every \`Follow-ups\` item from \`### Prior Sections' Summaries\` and every recorded \`## Plan Amendments\` entry: verify each required deferred item was completed in a later section or explicitly remains out of scope per the objective; write a \`severity: "bug"\` finding (\`crossSection: true\`) for any unresolved required item or goal gap.\n- Confirm the master plan's top-level verification checks pass on the final cumulative tree.`
+  }
 
   const recurringBlock = buildRecurringFindingsAuditorBlock(ctx, state)
   if (recurringBlock) {
@@ -402,6 +441,8 @@ export function buildSectionContinuationPrompt(ctx: PromptContext, state: LoopSt
 
   const digest = ctx.getCompletedSectionDigest(state)
   let header = `[Loop section ${idx + 1}/${total} -- iteration ${iter}/${maxIter} (continuation)]`
+
+  header += formatMasterGoalBlock(ctx.getPlanTextForState(state))
 
   if (digest.length > 0) {
     header += `\n\n### Prior Sections' Summaries\n${formatSectionsSummary(digest)}`
@@ -439,6 +480,15 @@ export function buildCoderFollowUpPrompt(ctx: PromptContext, state: LoopState, o
     : 'The audit of your previous changes left no open findings. Your earlier context still applies; re-read any file you change.'
 
   let prompt = `${header}${buildLoopNoticeBlock(notice)}\n\n${intro}`
+  if (state.totalSections > 0) {
+    const sectionAmendments = (ctx.getPlanAmendments?.(state) ?? []).filter(a => a.appliedAtSection === state.currentSectionIndex && didAmendmentEditSection(a, state.currentSectionIndex))
+    if (sectionAmendments.length > 0) {
+      const section = ctx.getSectionPlan(state, state.currentSectionIndex)
+      if (section) {
+        prompt += `\n\n---\n## Updated Section Plan (amended during audit)\nAmendment rationale: ${sectionAmendments[sectionAmendments.length - 1].rationale}\n\n${section.content}`
+      }
+    }
+  }
   prompt += buildOutstandingFindingsCoderBlock(findings)
   prompt += buildRecurringFindingsCoderBlock(ctx, state, state.totalSections > 0 ? findings : outstandingBugs)
   prompt += ctx.getAttemptCodeGraphBlock?.(state) ?? ''
@@ -470,16 +520,29 @@ export interface PostActionPromptOptions {
 export function buildPostActionPrompt(ctx: PromptContext, state: LoopState, opts: PostActionPromptOptions): string {
   const planText = ctx.getPlanTextForState(state) ?? 'Plan not found in plan store.'
   const branch = state.worktreeBranch ?? '(unknown)'
+  const digest = ctx.getCompletedSectionDigest(state)
+  const warnings = ctx.getOutstandingFindings(state.loopName, 'warning')
 
   const parts: string[] = [
     '[Post-implementation action]',
     '',
     '## Master Plan',
-    planText,
+    planText + formatPlanAmendmentsBlock(ctx.getPlanAmendments?.(state) ?? []),
+  ]
+
+  if (digest.length > 0) {
+    parts.push('', `### Completed Sections' Summaries\n${formatSectionsSummary(digest)}`)
+  }
+
+  if (warnings.length > 0) {
+    parts.push('', `## Open Audit Warnings (${String(warnings.length)})\n${formatFindingDetails(warnings, { includeScope: true })}`)
+  }
+
+  parts.push(
     '',
     'This is an isolated worktree. The plan\'s implementation is complete (changes may be uncommitted in the working tree)',
     `on branch \`${branch}\`. Review the full worktree state including uncommitted changes (` + '`git status` + `git diff`' + ').',
-  ]
+  )
 
   if (opts.skill) {
     parts.push(

@@ -33,6 +33,66 @@ export interface PlanAmendmentsRepo {
   get(projectId: string, loopName: string, id: number): PlanAmendmentRow | null
 }
 
+const amendmentSectionSchema = z.object({
+  index: z.number(),
+  title: z.string(),
+  content: z.string(),
+})
+
+export type AmendmentSection = z.infer<typeof amendmentSectionSchema>
+
+export function parseAmendmentSections(json: string): AmendmentSection[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(json)
+  } catch {
+    return []
+  }
+  const items = z.array(z.unknown()).safeParse(parsed)
+  if (!items.success) return []
+  const sections: AmendmentSection[] = []
+  for (const entry of items.data) {
+    const validated = amendmentSectionSchema.safeParse(entry)
+    if (validated.success) sections.push(validated.data)
+  }
+  return sections
+}
+
+export function didAmendmentEditSection(
+  amendment: Pick<PlanAmendmentRow, 'sectionsBefore' | 'sectionsAfter'>,
+  sectionIndex: number,
+): boolean {
+  const before = parseAmendmentSections(amendment.sectionsBefore)
+  const beforeSection = before.find((section) => section.index === sectionIndex)
+  if (!beforeSection) return false
+  const after = parseAmendmentSections(amendment.sectionsAfter)
+  const afterSection = after.find((section) => section.index === sectionIndex)
+  if (!afterSection) return true
+  return afterSection.title !== beforeSection.title || afterSection.content !== beforeSection.content
+}
+
+export function summarizeAmendmentChanges(
+  amendment: Pick<PlanAmendmentRow, 'sectionsBefore' | 'sectionsAfter'>,
+): string {
+  const before = parseAmendmentSections(amendment.sectionsBefore)
+  const after = parseAmendmentSections(amendment.sectionsAfter)
+  const afterByIndex = new Map(after.map((section) => [section.index, section]))
+  const beforeIndexes = new Set(before.map((section) => section.index))
+  const changes: string[] = []
+  for (const section of before) {
+    const updated = afterByIndex.get(section.index)
+    if (!updated) {
+      changes.push(`removed section ${section.index + 1}`)
+    } else if (updated.title !== section.title || updated.content !== section.content) {
+      changes.push(`updated section ${section.index + 1}`)
+    }
+  }
+  for (const section of after) {
+    if (!beforeIndexes.has(section.index)) changes.push(`added section ${section.index + 1}`)
+  }
+  return changes.join('; ')
+}
+
 export function createPlanAmendmentsRepo(db: Database, _logger?: Logger): PlanAmendmentsRepo {
   const stmtInsert = db.prepare(`
     INSERT INTO plan_amendments (

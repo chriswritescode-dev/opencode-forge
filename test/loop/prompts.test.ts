@@ -15,6 +15,7 @@ import {
   AUDITOR_HANDOFF_INSTRUCTION,
 } from '../../src/loop/prompts'
 import type { PromptContext, SectionDigestEntry } from '../../src/loop/prompts'
+import type { PlanAmendmentRow } from '../../src/storage/repos/plan-amendments-repo'
 import type { ReviewFindingRow } from '../../src/storage/repos/review-findings-repo'
 import type { LoopAttemptRow } from '../../src/storage/repos/loop-attempts-repo'
 import { blockingBugFindings, resolveSectionScope } from '../../src/loop/section-scope'
@@ -68,7 +69,28 @@ function makeSectionPlanRow(index: number, title: string, content: string) {
   }
 }
 
+function makeAmendment(overrides: Partial<PlanAmendmentRow> = {}): PlanAmendmentRow {
+  return {
+    id: 1,
+    projectId: 'p',
+    loopName: 'test-loop',
+    source: 'auditor',
+    rationale: 'tightened acceptance criteria',
+    appliedAtSection: 0,
+    sectionsBefore: JSON.stringify([{ index: 0, title: 'Section 1', content: 'Section plan for 1' }]),
+    sectionsAfter: JSON.stringify([{ index: 0, title: 'Section 1', content: 'Revised section plan for 1' }]),
+    createdAt: Date.now(),
+    ...overrides,
+  }
+}
+
 describe('prompt builders (src/loop/prompts)', () => {
+
+  describe('auditor handoff instruction', () => {
+    test('describes notes as dashboard/log context that is not forwarded to the coder', () => {
+      expect(AUDITOR_HANDOFF_INSTRUCTION).toContain('Use `notes` only for brief operator/dashboard log context (not forwarded to the coder).')
+    })
+  })
 
   describe('buildPlanInitialPrompt', () => {
     const planText = '# Plan\n\nDo the work.'
@@ -188,6 +210,11 @@ describe('prompt builders (src/loop/prompts)', () => {
       expect(result).not.toContain('Coder decisions & verification notes')
       expect(result).not.toContain('never an automatic waiver')
     })
+
+    test('flags scope fidelity against the plan objective and decisions', () => {
+      const result = buildAuditPrompt(makeCtx(), { ...defaultState, iteration: 2 })
+      expect(result).toContain("- Verify scope fidelity against the plan's objective and decisions: flag unrequested features, speculative abstractions, or silent reversals of documented decisions.")
+    })
   })
 
   describe('buildSectionInitialPrompt', () => {
@@ -257,6 +284,11 @@ describe('prompt builders (src/loop/prompts)', () => {
       expect(result).not.toContain('Coder decisions & verification notes')
     })
 
+    test('section audit flags scope fidelity in both directions', () => {
+      const result = buildSectionAuditPrompt(makeCtx(), { ...sectionState })
+      expect(result).toContain('- Check scope fidelity in both directions: flag missing acceptance criteria and flag unrequested scope additions or unauthorized reversals of `## Decisions`.')
+    })
+
     test('section audit instructs exact 0-based next-section read when a next section exists', () => {
       const ctx = makeCtx()
       const result = buildSectionAuditPrompt(ctx, { ...sectionState, totalSections: 3, currentSectionIndex: 1 })
@@ -291,6 +323,65 @@ describe('prompt builders (src/loop/prompts)', () => {
       expect(result).toContain('omissions delete milestones')
       expect(result).not.toContain('can no longer achieve its objective')
       expect(result).not.toContain('the objective is immutable')
+    })
+
+    test('section audit lists plan amendments after prior summaries and before the section under audit', () => {
+      const ctx = makeCtx({
+        getPlanAmendments: () => [makeAmendment()],
+        getCompletedSectionDigest: () => [{ index: 0, title: 'Previous', summaryDone: 'Completed', summaryDeviations: null, summaryFollowUps: null }],
+      })
+      const result = buildSectionAuditPrompt(ctx, { ...sectionState, currentSectionIndex: 1 })
+      const summariesIndex = result.indexOf("### Prior Sections' Summaries")
+      const amendmentsIndex = result.indexOf('## Plan Amendments')
+      const sectionIndex = result.indexOf('## Section under audit')
+      expect(amendmentsIndex).toBeGreaterThan(summariesIndex)
+      expect(amendmentsIndex).toBeLessThan(sectionIndex)
+      expect(result).toContain('Amendment #1 (at section 1): tightened acceptance criteria')
+      expect(result).toContain('(updated section 1)')
+    })
+
+    test('section audit omits the plan amendments block when no amendments exist', () => {
+      const result = buildSectionAuditPrompt(makeCtx({ getPlanAmendments: () => [] }), { ...sectionState })
+      expect(result).not.toContain('## Plan Amendments')
+    })
+
+    test('last open section adds the final-section goal reconciliation with cumulative scope', () => {
+      const base = 'b'.repeat(40)
+      const result = buildSectionAuditPrompt(makeCtx(), { ...sectionState, totalSections: 2, currentSectionIndex: 1, baseCommit: base })
+      expect(result).toContain('### Final-section goal reconciliation')
+      expect(result).toContain(`reconcile the cumulative branch (every commit since base commit \`${base}\``)
+      expect(result).toContain('`# Objective`')
+      expect(result).toContain('`## Decisions`')
+      expect(result).toContain('`Follow-ups`')
+      expect(result).toContain('`## Plan Amendments`')
+      expect(result).toContain('`crossSection: true`')
+      expect(result).toContain('this is the last section, so skip the proactive next-section check')
+    })
+
+    test('last open section is detected from the section graph when later sections are already completed', () => {
+      const ctx = makeCtx({
+        getSectionPlans: () => [
+          { ...makeSectionPlanRow(0, 'Section 1', 'Section plan for 1'), status: 'pending' },
+          { ...makeSectionPlanRow(1, 'Section 2', 'Section plan for 2'), status: 'completed' },
+        ],
+      })
+      const result = buildSectionAuditPrompt(ctx, { ...sectionState, totalSections: 2, currentSectionIndex: 0 })
+      expect(result).toContain('### Final-section goal reconciliation')
+      expect(result).toContain('this is the last section, so skip the proactive next-section check')
+    })
+
+    test('non-final open section omits the final-section goal reconciliation', () => {
+      const lastByIndex = buildSectionAuditPrompt(makeCtx(), { ...sectionState, totalSections: 2, currentSectionIndex: 0 })
+      expect(lastByIndex).not.toContain('### Final-section goal reconciliation')
+
+      const pendingCtx = makeCtx({
+        getSectionPlans: () => [
+          { ...makeSectionPlanRow(0, 'Section 1', 'Section plan for 1'), status: 'pending' },
+          { ...makeSectionPlanRow(1, 'Section 2', 'Section plan for 2'), status: 'pending' },
+        ],
+      })
+      const pendingResult = buildSectionAuditPrompt(pendingCtx, { ...sectionState, totalSections: 2, currentSectionIndex: 0 })
+      expect(pendingResult).not.toContain('### Final-section goal reconciliation')
     })
   })
 
@@ -364,6 +455,62 @@ describe('prompt builders (src/loop/prompts)', () => {
     })
   })
 
+  describe('master goal and context block', () => {
+    const sectionedPlan = [
+      '# Objective',
+      'Ship section coding without losing the master goal.',
+      '',
+      '<!-- forge-section -->',
+      '## Phase 1',
+      'body',
+      '## Decisions',
+      '- chose the block',
+    ].join('\n')
+
+    test('section initial, continuation, and audit prompts include the objective and decisions', () => {
+      const ctx = makeCtx({ getPlanTextForState: () => sectionedPlan })
+      for (const result of [
+        buildSectionInitialPrompt(ctx, { ...sectionState }),
+        buildSectionContinuationPrompt(ctx, { ...sectionState }),
+        buildSectionAuditPrompt(ctx, { ...sectionState }),
+      ]) {
+        expect(result).toContain('## Master Goal & Context (read-only)')
+        expect(result).toContain('Ship section coding without losing the master goal.')
+        expect(result).toContain('## Decisions')
+        expect(result).toContain('- chose the block')
+      }
+    })
+
+    test('the block sits right after the header and before the section plan', () => {
+      const ctx = makeCtx({ getPlanTextForState: () => sectionedPlan })
+      const result = buildSectionInitialPrompt(ctx, { ...sectionState })
+      const headerIndex = result.indexOf('[Loop section 1/2')
+      const blockIndex = result.indexOf('## Master Goal & Context (read-only)')
+      const planIndex = result.indexOf('## Section plan')
+      expect(headerIndex).toBeGreaterThanOrEqual(0)
+      expect(blockIndex).toBeGreaterThan(headerIndex)
+      expect(planIndex).toBeGreaterThan(blockIndex)
+    })
+
+    test('omits the block when the plan has no section markers', () => {
+      const ctx = makeCtx({ getPlanTextForState: () => '# Objective\nNo markers here.' })
+      for (const result of [
+        buildSectionInitialPrompt(ctx, { ...sectionState }),
+        buildSectionContinuationPrompt(ctx, { ...sectionState }),
+        buildSectionAuditPrompt(ctx, { ...sectionState }),
+      ]) {
+        expect(result).not.toContain('## Master Goal & Context (read-only)')
+      }
+    })
+
+    test('omits the block when the plan text is null', () => {
+      const ctx = makeCtx({ getPlanTextForState: () => null })
+      expect(buildSectionInitialPrompt(ctx, { ...sectionState })).not.toContain('## Master Goal & Context (read-only)')
+      expect(buildSectionContinuationPrompt(ctx, { ...sectionState })).not.toContain('## Master Goal & Context (read-only)')
+      expect(buildSectionAuditPrompt(ctx, { ...sectionState })).not.toContain('## Master Goal & Context (read-only)')
+    })
+  })
+
   describe('buildPostActionPrompt', () => {
     test('includes skill name, plan, branch, prompt text, and unattended skill instruction when skill provided', () => {
       const ctx = makeCtx()
@@ -392,6 +539,101 @@ describe('prompt builders (src/loop/prompts)', () => {
       expect(result).toContain('do NOT use the question tool')
       expect(result).not.toContain('Load the')
       expect(result).not.toContain('Skill tool')
+    })
+
+    test('includes plan amendments after the master plan and before the worktree description', () => {
+      const ctx = makeCtx({ getPlanAmendments: () => [makeAmendment({ appliedAtSection: 1, rationale: 'added a regression check', sectionsAfter: JSON.stringify([{ index: 0, title: 'Section 1', content: 'Section plan for 1' }, { index: 1, title: 'Section 2', content: 'Section plan for 2' }]) })] })
+      const state = { ...defaultState, totalSections: 2, worktreeBranch: 'feat/my-branch', phase: 'post_action' as const }
+      const result = buildPostActionPrompt(ctx, state, { prompt: 'just review' })
+      const planIndex = result.indexOf('## Master Plan')
+      const amendmentsIndex = result.indexOf('## Plan Amendments')
+      const worktreeIndex = result.indexOf('This is an isolated worktree')
+      expect(amendmentsIndex).toBeGreaterThan(planIndex)
+      expect(amendmentsIndex).toBeLessThan(worktreeIndex)
+      expect(result).toContain('Amendment #1 (at section 2): added a regression check')
+      expect(result).toContain('(added section 2)')
+    })
+
+    test('omits the plan amendments block when no amendments exist', () => {
+      const ctx = makeCtx({ getPlanAmendments: () => [] })
+      const state = { ...defaultState, worktreeBranch: 'feat/my-branch', phase: 'post_action' as const }
+      const result = buildPostActionPrompt(ctx, state, { prompt: 'just review' })
+      expect(result).not.toContain('## Plan Amendments')
+    })
+
+    test('includes completed sections summaries when sections are complete', () => {
+      const ctx = makeCtx({
+        getCompletedSectionDigest: () => [
+          { index: 0, title: 'Foundation', summaryDone: 'Built base', summaryDeviations: null, summaryFollowUps: 'Add telemetry later' },
+        ],
+      })
+      const state = { ...defaultState, worktreeBranch: 'feat/my-branch', phase: 'post_action' as const }
+      const result = buildPostActionPrompt(ctx, state, { prompt: 'just review' })
+      const summariesIndex = result.indexOf("### Completed Sections' Summaries")
+      const worktreeIndex = result.indexOf('This is an isolated worktree')
+      expect(summariesIndex).toBeGreaterThan(result.indexOf('## Master Plan'))
+      expect(summariesIndex).toBeLessThan(worktreeIndex)
+      expect(result).toContain('## Section 1: Foundation')
+      expect(result).toContain('### Done\nBuilt base')
+      expect(result).toContain('### Follow-ups\nAdd telemetry later')
+    })
+
+    test('omits completed sections summaries when no sections are complete', () => {
+      const ctx = makeCtx()
+      const state = { ...defaultState, worktreeBranch: 'feat/my-branch', phase: 'post_action' as const }
+      const result = buildPostActionPrompt(ctx, state, { prompt: 'just review' })
+      expect(result).not.toContain("### Completed Sections' Summaries")
+    })
+
+    test('includes open audit warnings with formatted details', () => {
+      const warnings: ReviewFindingRow[] = [
+        { file: 'src/a.ts', line: 7, severity: 'warning', description: 'Unused helper remains', scenario: 'dead path', loopName: 'test-loop', sectionIndex: 1, projectId: 'p', createdAt: 0 },
+      ]
+      const bugs: ReviewFindingRow[] = [
+        { file: 'src/b.ts', line: 9, severity: 'bug', description: 'Broken behavior', scenario: null, loopName: 'test-loop', sectionIndex: 0, projectId: 'p', createdAt: 0 },
+      ]
+      const ctx = makeCtx({
+        getOutstandingFindings: (_loopName, severity) => severity === 'warning' ? warnings : bugs,
+      })
+      const state = { ...defaultState, totalSections: 2, worktreeBranch: 'feat/my-branch', phase: 'post_action' as const }
+      const result = buildPostActionPrompt(ctx, state, { prompt: 'just review' })
+      expect(result).toContain('## Open Audit Warnings (1)')
+      expect(result).toContain('`src/a.ts:7` (warning)')
+      expect(result).toContain('Description: Unused helper remains')
+      expect(result).toContain('Loop: test-loop')
+      expect(result).toContain('Section: 1')
+      expect(result).not.toContain('Broken behavior')
+    })
+
+    test('omits open audit warnings when none exist', () => {
+      const ctx = makeCtx()
+      const state = { ...defaultState, worktreeBranch: 'feat/my-branch', phase: 'post_action' as const }
+      const result = buildPostActionPrompt(ctx, state, { prompt: 'just review' })
+      expect(result).not.toContain('## Open Audit Warnings')
+    })
+  })
+
+  describe('buildCoderFollowUpPrompt amended section plan', () => {
+    test('injects the updated current section plan and rationale when the current section was amended', () => {
+      const ctx = makeCtx({
+        getSectionPlan: (_state, index) => makeSectionPlanRow(index, `Section ${index + 1}`, index === 0 ? 'Revised section plan for 1' : `Section plan for ${index + 1}`),
+        getPlanAmendments: () => [makeAmendment()],
+      })
+      const result = buildCoderFollowUpPrompt(ctx, { ...sectionState })
+      expect(result).toContain('## Updated Section Plan (amended during audit)')
+      expect(result).toContain('Amendment rationale: tightened acceptance criteria')
+      expect(result).toContain('Revised section plan for 1')
+      const introIndex = result.indexOf('The audit of your previous changes')
+      const updatedIndex = result.indexOf('## Updated Section Plan')
+      expect(updatedIndex).toBeGreaterThan(introIndex)
+    })
+
+    test('omits the updated section plan when no amendment edited the current section', () => {
+      const ctx = makeCtx({
+        getPlanAmendments: () => [makeAmendment({ appliedAtSection: 1 })],
+      })
+      const result = buildCoderFollowUpPrompt(ctx, { ...sectionState })
+      expect(result).not.toContain('## Updated Section Plan (amended during audit)')
     })
   })
 
@@ -784,7 +1026,7 @@ describe('prompt builders (src/loop/prompts)', () => {
       })
       const result = buildSectionAuditPrompt(ctx, { ...sectionState, currentSectionIndex: 1, baseCommit: 'b'.repeat(40) })
       expect(result).toContain(`this section's work is every commit since \`${firstCheckpoint}\` and all uncommitted changes (\`git diff ${firstCheckpoint}\` covers committed, staged and unstaged tracked changes; read untracked files in full).`)
-      expect(result).not.toContain('b'.repeat(40))
+      expect(result).not.toContain(`this section's work is every commit since base commit \`${'b'.repeat(40)}\``)
       expect(result).not.toContain("may include earlier sections' work")
     })
 

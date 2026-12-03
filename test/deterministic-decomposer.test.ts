@@ -2,6 +2,7 @@ import { describe, test, expect } from 'vitest'
 import {
   decomposeDeterministically,
   decomposePlanSections,
+  extractPlanFraming,
   isSectionMarkerLine,
   parseSectionMarker,
 } from '../src/services/deterministic-decomposer'
@@ -189,6 +190,103 @@ describe('decomposeDeterministically', () => {
     const r = decomposeDeterministically(plan)
     expect(r).toHaveLength(1)
     expect(r[0].title).toBe('Real')
+  })
+})
+
+describe('extractPlanFraming', () => {
+  test('returns null for non-sectioned plans', () => {
+    expect(extractPlanFraming('# Objective\nDo it.')).toBeNull()
+    expect(extractPlanFraming('Just prose')).toBeNull()
+    expect(extractPlanFraming('')).toBeNull()
+  })
+
+  test('extracts the objective preamble and strips standalone Loop Name lines', () => {
+    const plan = [
+      '# Objective',
+      'Ship the feature.',
+      '',
+      'Loop Name: my-loop',
+      '',
+      '<!-- forge-section -->',
+      '## Phase 1',
+      'body',
+    ].join('\n')
+    expect(extractPlanFraming(plan)).toBe('# Objective\nShip the feature.')
+  })
+
+  test('extracts trailing framing blocks after the last section', () => {
+    const plan = [
+      '# Objective',
+      'Goal here.',
+      '',
+      '<!-- forge-section -->',
+      '## Phase 1',
+      'body',
+      '## Verification',
+      '- `pnpm test`',
+      '## Decisions',
+      '- chose X',
+      '## Conventions',
+      '- no comments',
+      '## Key Context',
+      '- dir layout',
+    ].join('\n')
+    expect(extractPlanFraming(plan)).toBe([
+      '# Objective',
+      'Goal here.',
+      '',
+      '## Verification',
+      '- `pnpm test`',
+      '## Decisions',
+      '- chose X',
+      '## Conventions',
+      '- no comments',
+      '## Key Context',
+      '- dir layout',
+    ].join('\n'))
+  })
+
+  test('collects framing blocks that sit between sections', () => {
+    const plan = [
+      '<!-- forge-section -->',
+      '## Phase 1',
+      'a',
+      '## Decisions',
+      '- d',
+      '<!-- forge-section -->',
+      '## Phase 2',
+      'b',
+    ].join('\n')
+    expect(extractPlanFraming(plan)).toBe('## Decisions\n- d')
+  })
+
+  test('ignores fencing and Loop Name lines inside fenced code blocks', () => {
+    const plan = [
+      '# Objective',
+      'Goal.',
+      '```md',
+      'Loop Name: fenced-value',
+      '```',
+      '<!-- forge-section -->',
+      '## Phase 1',
+      'body',
+      '```md',
+      '## Decisions',
+      'fenced text',
+      '```',
+      '## Verification',
+      '- check',
+    ].join('\n')
+    expect(extractPlanFraming(plan)).toBe([
+      '# Objective',
+      'Goal.',
+      '```md',
+      'Loop Name: fenced-value',
+      '```',
+      '',
+      '## Verification',
+      '- check',
+    ].join('\n'))
   })
 })
 

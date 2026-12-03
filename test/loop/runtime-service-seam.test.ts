@@ -64,6 +64,7 @@ function makeFakeLoopService(): LoopService {
     replaceSession: vi.fn(),
     getSectionPlan: vi.fn(() => null),
     getSectionPlans: vi.fn(() => []),
+    getPlanAmendments: vi.fn(() => []),
     getNextReadySectionPlan: vi.fn(() => null),
     isLastOpenSection: vi.fn(() => false),
     getCompletedSectionDigest: vi.fn(() => []),

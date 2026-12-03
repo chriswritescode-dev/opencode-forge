@@ -92,6 +92,8 @@ describe('plan-adjust tool', () => {
   async function executePlanAdjust(
     args: {
       sections?: Array<{ title: string; content: string; id?: string; after?: string[] }>
+      patchSections?: Array<{ id: string; title?: string; content: string }>
+      confirmRemoveIds?: string[]
       currentSection?: { title: string; content: string }
       rationale: string
     },
@@ -459,7 +461,7 @@ describe('plan-adjust tool', () => {
       loopService.startSection('test-loop', 1)
 
       const result = parseJson(await executePlanAdjust(
-        { currentSection: { title: 'S1-new', content: 'c1-new' }, sections: [], rationale: 'drop remaining, rescope current' },
+        { currentSection: { title: 'S1-new', content: 'c1-new' }, sections: [], confirmRemoveIds: ['section-3'], rationale: 'drop remaining, rescope current' },
         'test-loop-session',
       ))
       expect(result.ok).toBe(true)
@@ -480,6 +482,7 @@ describe('plan-adjust tool', () => {
             { id: 'c', after: ['b'], title: 'C', content: 'C content' },
             { id: 'd', after: ['b', 'c'], title: 'D', content: 'D content' },
           ],
+          confirmRemoveIds: ['x'],
           rationale: 'drop x and keep c/d identities',
         },
         'test-loop-session',
@@ -510,6 +513,7 @@ describe('plan-adjust tool', () => {
             { title: 'New C', content: 'c' },
             { title: 'New D', content: 'd' },
           ],
+          confirmRemoveIds: ['x'],
           rationale: 'regenerate the suffix',
         },
         'test-loop-session',
@@ -536,6 +540,7 @@ describe('plan-adjust tool', () => {
       const result = parseJson(await executePlanAdjust(
         {
           sections: [{ title: 'New C', content: 'c' }],
+          confirmRemoveIds: ['x'],
           rationale: 'replace the suffix without colliding with an earlier explicit id',
         },
         'test-loop-session',
@@ -559,6 +564,7 @@ describe('plan-adjust tool', () => {
             { id: 'section-4', title: 'New C', content: 'c' },
             { title: 'New D', content: 'd' },
           ],
+          confirmRemoveIds: ['x', 'c', 'd'],
           rationale: 'keep an explicit id that collides with the next generated id',
         },
         'test-loop-session',
@@ -637,6 +643,138 @@ describe('plan-adjust tool', () => {
         expect(loopsRepo.get(projectId, loopName)!.totalSections).toBe(beforeTotal)
         expect(planAmendmentsRepo.listForLoop(projectId, loopName)).toHaveLength(beforeAmendments)
       }
+    })
+  })
+
+  describe('pending section removal confirmation', () => {
+    test('rejects an unconfirmed pending section deletion and leaves the database untouched', async () => {
+      insertLoop('test-loop', { currentSessionId: 'test-loop-session', totalSections: 5, currentSectionIndex: 1 })
+      seedDiamondSuffix('test-loop')
+
+      const beforeRows = graphRows('test-loop')
+      const beforeTotal = loopsRepo.get(projectId, 'test-loop')!.totalSections
+
+      const result = parseJson(await executePlanAdjust(
+        {
+          sections: [
+            { id: 'c', after: ['b'], title: 'C', content: 'C content' },
+            { id: 'd', after: ['b', 'c'], title: 'D', content: 'D content' },
+          ],
+          rationale: 'drop x without confirming',
+        },
+        'test-loop-session',
+      ))
+
+      expect(result.error).toContain('pending section removal requires confirmRemoveIds')
+      expect(result.error).toContain('x')
+      expect(graphRows('test-loop')).toEqual(beforeRows)
+      expect(loopsRepo.get(projectId, 'test-loop')!.totalSections).toBe(beforeTotal)
+      expect(planAmendmentsRepo.listForLoop(projectId, 'test-loop')).toHaveLength(0)
+    })
+
+    test('confirmed pending section deletion succeeds and records one amendment', async () => {
+      insertLoop('test-loop', { currentSessionId: 'test-loop-session', totalSections: 5, currentSectionIndex: 1 })
+      seedDiamondSuffix('test-loop')
+
+      const result = parseJson(await executePlanAdjust(
+        {
+          sections: [
+            { id: 'c', after: ['b'], title: 'C', content: 'C content' },
+            { id: 'd', after: ['b', 'c'], title: 'D', content: 'D content' },
+          ],
+          confirmRemoveIds: ['x'],
+          rationale: 'drop x deliberately',
+        },
+        'test-loop-session',
+      ))
+
+      expect(result.ok).toBe(true)
+      expect(result.total_sections).toBe(4)
+      expect(graphRows('test-loop')).toEqual([
+        { index: 0, id: 'a', after: [] },
+        { index: 1, id: 'b', after: ['a'] },
+        { index: 2, id: 'c', after: ['b'] },
+        { index: 3, id: 'd', after: ['b', 'c'] },
+      ])
+      expect(planAmendmentsRepo.listForLoop(projectId, 'test-loop')).toHaveLength(1)
+    })
+  })
+
+  describe('patchSections', () => {
+    test('updates target pending sections in place without touching siblings or graph edges', async () => {
+      insertLoop('test-loop', { currentSessionId: 'test-loop-session', totalSections: 5, currentSectionIndex: 1 })
+      seedDiamondSuffix('test-loop')
+      const beforeRows = graphRows('test-loop')
+
+      const result = parseJson(await executePlanAdjust(
+        {
+          patchSections: [
+            { id: 'x', content: 'X revised content' },
+            { id: 'c', title: 'C revised', content: 'C revised content' },
+          ],
+          rationale: 'tighten two pending sections in place',
+        },
+        'test-loop-session',
+      ))
+
+      expect(result.ok).toBe(true)
+      expect(result.total_sections).toBe(5)
+      expect(graphRows('test-loop')).toEqual(beforeRows)
+      expect(sectionPlansRepo.get(projectId, 'test-loop', 2)).toMatchObject({ sectionId: 'x', title: 'X', content: 'X revised content', status: 'pending' })
+      expect(sectionPlansRepo.get(projectId, 'test-loop', 3)).toMatchObject({ sectionId: 'c', title: 'C revised', content: 'C revised content', status: 'pending' })
+      expect(sectionPlansRepo.get(projectId, 'test-loop', 4)).toMatchObject({ sectionId: 'd', title: 'D', content: 'D content', status: 'pending' })
+      expect(planAmendmentsRepo.listForLoop(projectId, 'test-loop')).toHaveLength(1)
+      const amendment = planAmendmentsRepo.listForLoop(projectId, 'test-loop')[0]
+      expect(JSON.parse(amendment.sectionsBefore)).toEqual([
+        { index: 2, title: 'X', content: 'X content' },
+        { index: 3, title: 'C', content: 'C content' },
+        { index: 4, title: 'D', content: 'D content' },
+      ])
+      expect(JSON.parse(amendment.sectionsAfter)).toEqual([
+        { index: 2, title: 'X', content: 'X revised content' },
+        { index: 3, title: 'C revised', content: 'C revised content' },
+        { index: 4, title: 'D', content: 'D content' },
+      ])
+    })
+
+    test('rejects unknown, current, non-pending, and duplicate ids plus combining with sections', async () => {
+      insertLoop('test-loop', { currentSessionId: 'test-loop-session', totalSections: 5, currentSectionIndex: 1 })
+      seedDiamondSuffix('test-loop')
+
+      const cases: Array<{ args: Parameters<typeof executePlanAdjust>[0]; expected: string }> = [
+        { args: { patchSections: [{ id: 'ghost', content: 'nope' }], rationale: 'unknown id' }, expected: 'must be a pending section after the current section' },
+        { args: { patchSections: [{ id: 'b', content: 'nope' }], rationale: 'current id' }, expected: 'must be a pending section after the current section' },
+        { args: { patchSections: [{ id: 'a', content: 'nope' }], rationale: 'earlier completed id' }, expected: 'must be a pending section after the current section' },
+        { args: { patchSections: [{ id: 'x', content: 'ok' }, { id: 'x', content: 'dup' }], rationale: 'duplicate id' }, expected: 'duplicate patchSections id: x' },
+        { args: { sections: [{ title: 'S', content: 's' }], patchSections: [{ id: 'x', content: 'ok' }], rationale: 'combined modes' }, expected: 'cannot combine sections and patchSections in the same call' },
+      ]
+
+      for (const testCase of cases) {
+        const result = parseJson(await executePlanAdjust(testCase.args, 'test-loop-session'))
+        expect(result.error).toContain(testCase.expected)
+      }
+
+      expect(sectionPlansRepo.get(projectId, 'test-loop', 2)).toMatchObject({ sectionId: 'x', title: 'X', content: 'X content' })
+      expect(planAmendmentsRepo.listForLoop(projectId, 'test-loop')).toHaveLength(0)
+    })
+
+    test('rejects a non-pending section after the current section', async () => {
+      insertLoop('test-loop', { currentSessionId: 'test-loop-session', totalSections: 3, currentSectionIndex: 0 })
+      seedGraph('test-loop', [
+        { index: 0, id: 'a', after: [], title: 'A' },
+        { index: 1, id: 'b', after: ['a'], title: 'B' },
+        { index: 2, id: 'c', after: ['b'], title: 'C' },
+      ])
+      loopService.startSection('test-loop', 0)
+      loopService.startSection('test-loop', 1)
+      loopService.completeSection('test-loop', 1, { done: 'done', deviations: null, followUps: null })
+
+      const result = parseJson(await executePlanAdjust(
+        { patchSections: [{ id: 'b', content: 'nope' }], rationale: 'completed later section' },
+        'test-loop-session',
+      ))
+      expect(result.error).toContain('must be a pending section after the current section')
+      expect(sectionPlansRepo.get(projectId, 'test-loop', 1)!.content).toBe('B content')
     })
   })
 })

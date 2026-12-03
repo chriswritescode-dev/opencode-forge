@@ -822,6 +822,7 @@ describe('Loop', () => {
       const result = await service.adjustRemainingSections('adj-loop', {
         currentSection: { title: 'Phase 1 v2', content: 'c1 v2' },
         sections: [{ title: 'New Phase 3', content: 'new c3' }],
+        confirmRemoveIds: ['section-4'],
         rationale: 'mixed rejection should leave no partial writes',
         auditorSessionId: 'sess-adj',
       })
@@ -988,6 +989,7 @@ describe('Loop', () => {
       // total_sections becomes 3 (fromIndex=2, 1 new section).
       const r2 = await service.adjustRemainingSections('adj-loop', {
         sections: [{ title: 'R2 Only', content: 'r2 c2' }],
+        confirmRemoveIds: ['section-4'],
         rationale: 'second amendment',
         auditorSessionId: 'sess-adj',
       })
@@ -1021,6 +1023,7 @@ describe('Loop', () => {
 
       const result = await service.adjustRemainingSections('adj-loop', {
         sections: [],
+        confirmRemoveIds: ['section-3', 'section-4'],
         rationale: 'auditor cancelled remaining work',
         auditorSessionId: 'sess-adj',
       })
@@ -1121,6 +1124,77 @@ describe('Loop', () => {
       expect(JSON.parse(amend.sectionsAfter)).toEqual([
         { index: 2, title: 'New Phase 2', content: 'new c2' },
         { index: 3, title: 'New Phase 3', content: 'new c3' },
+      ])
+    })
+
+    test('rejects pending suffix deletion unless every removed id is confirmed', async () => {
+      insertLoop()
+      insertSectionPlan(0, 'Phase 0', 'c0', 'completed')
+      insertSectionPlan(1, 'Phase 1', 'c1', 'in_progress')
+      insertSectionPlan(2, 'Phase 2', 'c2', 'pending')
+      insertSectionPlan(3, 'Phase 3', 'c3', 'pending')
+
+      const { service, sectionPlansRepo, planAmendmentsRepo, loopsRepo } = buildService()
+      const beforeRows = sectionPlansRepo.list('test-project', 'adj-loop')
+
+      const rejected = await service.adjustRemainingSections('adj-loop', {
+        sections: [{ title: 'Only', content: 'only' }],
+        rationale: 'drop without confirmation',
+        auditorSessionId: 'sess-adj',
+      })
+
+      expect(rejected.ok).toBe(false)
+      if (!rejected.ok) {
+        expect(rejected.error).toContain('pending section removal requires confirmRemoveIds')
+        expect(rejected.error).toContain('section-4')
+      }
+      expect(sectionPlansRepo.list('test-project', 'adj-loop')).toEqual(beforeRows)
+      expect(loopsRepo.get('test-project', 'adj-loop')?.totalSections).toBe(4)
+      expect(planAmendmentsRepo.listForLoop('test-project', 'adj-loop')).toHaveLength(0)
+
+      const confirmed = await service.adjustRemainingSections('adj-loop', {
+        sections: [{ title: 'Only', content: 'only' }],
+        confirmRemoveIds: ['section-4'],
+        rationale: 'drop with confirmation',
+        auditorSessionId: 'sess-adj',
+      })
+      expect(confirmed).toEqual({ ok: true, totalSections: 3 })
+      expect(planAmendmentsRepo.listForLoop('test-project', 'adj-loop')).toHaveLength(1)
+    })
+
+    test('patchSections updates pending rows in place and preserves sibling rows and dependency edges', async () => {
+      insertLoop()
+      insertSectionPlan(0, 'Phase 0', 'c0', 'completed')
+      insertSectionPlan(1, 'Phase 1', 'c1', 'in_progress')
+      insertSectionPlan(2, 'Phase 2', 'c2', 'pending')
+      insertSectionPlan(3, 'Phase 3', 'c3', 'pending')
+      db.run(
+        `INSERT INTO section_dependencies (project_id, loop_name, section_id, depends_on_section_id) VALUES (?, ?, ?, ?)`,
+        ['test-project', 'adj-loop', 'section-4', 'section-3'],
+      )
+
+      const { service, sectionPlansRepo, planAmendmentsRepo, loopsRepo } = buildService()
+
+      const result = await service.adjustRemainingSections('adj-loop', {
+        patchSections: [{ id: 'section-3', title: 'Phase 2 revised', content: 'c2 revised' }],
+        rationale: 'tighten the pending section in place',
+        auditorSessionId: 'sess-adj',
+      })
+
+      expect(result).toEqual({ ok: true, totalSections: 4 })
+      const patched = sectionPlansRepo.get('test-project', 'adj-loop', 2)!
+      expect(patched).toMatchObject({ sectionId: 'section-3', title: 'Phase 2 revised', content: 'c2 revised', status: 'pending', dependsOn: [] })
+      expect(sectionPlansRepo.get('test-project', 'adj-loop', 3)).toMatchObject({ sectionId: 'section-4', title: 'Phase 3', content: 'c3', status: 'pending', dependsOn: ['section-3'] })
+      expect(loopsRepo.get('test-project', 'adj-loop')?.totalSections).toBe(4)
+
+      const amendment = planAmendmentsRepo.listForLoop('test-project', 'adj-loop')[0]
+      expect(JSON.parse(amendment.sectionsBefore)).toEqual([
+        { index: 2, title: 'Phase 2', content: 'c2' },
+        { index: 3, title: 'Phase 3', content: 'c3' },
+      ])
+      expect(JSON.parse(amendment.sectionsAfter)).toEqual([
+        { index: 2, title: 'Phase 2 revised', content: 'c2 revised' },
+        { index: 3, title: 'Phase 3', content: 'c3' },
       ])
     })
 
@@ -1295,6 +1369,7 @@ describe('Loop', () => {
 
       let result = await service.adjustRemainingSections('adj2', {
         sections: [{ title: 'N1', content: 'n1' }],
+        confirmRemoveIds: ['section-3'],
         rationale: 'replace',
         auditorSessionId: 's1',
       })

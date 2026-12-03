@@ -1,6 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest'
 import type { Database } from 'bun:sqlite'
-import { createPlanAmendmentsRepo } from '../src/storage/repos/plan-amendments-repo'
+import { createPlanAmendmentsRepo, parseAmendmentSections, didAmendmentEditSection, summarizeAmendmentChanges } from '../src/storage/repos/plan-amendments-repo'
 import type { PlanAmendmentRow } from '../src/storage/repos/plan-amendments-repo'
 import { createTestDb, type TestDb } from './helpers/test-db'
 
@@ -141,6 +141,44 @@ describe('PlanAmendmentsRepo', () => {
       db.run(`DELETE FROM loops WHERE project_id = ? AND loop_name = ?`, [projectId, loopName])
 
       expect(repo.listForLoop(projectId, loopName)).toHaveLength(0)
+    })
+  })
+
+  describe('amendment helpers', () => {
+    test('parseAmendmentSections returns [] for invalid JSON and non-array values', () => {
+      expect(parseAmendmentSections('not json')).toEqual([])
+      expect(parseAmendmentSections('{"index":1}')).toEqual([])
+      expect(parseAmendmentSections('[]')).toEqual([])
+      expect(parseAmendmentSections(JSON.stringify([{ index: 4, title: 'A', content: 'a' }]))).toEqual([
+        { index: 4, title: 'A', content: 'a' },
+      ])
+    })
+
+    test('didAmendmentEditSection detects changed, removed, unchanged, and absent sections', () => {
+      const amendment = baseRow()
+      expect(didAmendmentEditSection(amendment, 4)).toBe(true)
+      expect(didAmendmentEditSection(amendment, 5)).toBe(true)
+      expect(didAmendmentEditSection(amendment, 18)).toBe(false)
+
+      const unchanged = baseRow({
+        sectionsBefore: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]),
+        sectionsAfter: JSON.stringify([{ index: 4, title: 'A', content: 'a' }, { index: 5, title: 'B', content: 'b' }]),
+      })
+      expect(didAmendmentEditSection(unchanged, 4)).toBe(false)
+    })
+
+    test('summarizeAmendmentChanges reports updated, removed, and added sections in order', () => {
+      const amendment = baseRow()
+      expect(summarizeAmendmentChanges(amendment)).toBe('updated section 5; removed section 6')
+
+      const added = baseRow({ sectionsBefore: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]), sectionsAfter: JSON.stringify([{ index: 4, title: 'A', content: 'a' }, { index: 5, title: 'B', content: 'b' }]) })
+      expect(summarizeAmendmentChanges(added)).toBe('added section 6')
+
+      const unchanged = baseRow({
+        sectionsBefore: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]),
+        sectionsAfter: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]),
+      })
+      expect(summarizeAmendmentChanges(unchanged)).toBe('')
     })
   })
 })

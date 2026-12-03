@@ -4,7 +4,7 @@ import type { PlansRepo } from '../storage/repos/plans-repo'
 import type { ReviewFindingsRepo, ReviewFindingRow } from '../storage/repos/review-findings-repo'
 import type { SectionPlansRepo, SectionPlanRow } from '../storage/repos/section-plans-repo'
 import type { LoopTransitionsRepo } from '../storage/repos/loop-transitions-repo'
-import type { PlanAmendmentsRepo } from '../storage/repos/plan-amendments-repo'
+import type { PlanAmendmentRow, PlanAmendmentsRepo } from '../storage/repos/plan-amendments-repo'
 import type { LoopState } from './state'
 import { auditScope, loopRowToState, loopStateToRow } from './state'
 import { createHash, randomUUID } from 'node:crypto'
@@ -112,6 +112,7 @@ export interface LoopService {
   replaceSession(name: string, opts: { newSessionId: string; phase: LoopState['phase']; iteration?: number; resetError?: boolean; auditCount?: number; lastAuditResult?: string | null }): void
   getSectionPlan(state: LoopState, index: number): SectionPlanRow | null
   getSectionPlans(state: LoopState): SectionPlanRow[]
+  getPlanAmendments(state: LoopState): PlanAmendmentRow[]
   recordSectionCodeGraph(state: LoopState, index: number, text: string): void
   setSectionCheckpointCommit(loopName: string, index: number, sha: string): void
   recordAttemptCodeGraph(state: LoopState, attempt: LoopAttemptRow, text: string): void
@@ -156,6 +157,8 @@ export interface LoopService {
   listHandoffs(loopName: string, limit?: number): LoopHandoffRecord[]
   adjustRemainingSections(name: string, args: {
     sections?: { title: string; content: string; id?: string; after?: string[] }[]
+    patchSections?: { id: string; title?: string; content: string }[]
+    confirmRemoveIds?: string[]
     currentSection?: { title: string; content: string }
     rationale: string
     auditorSessionId: string
@@ -339,7 +342,7 @@ export function createLoopService(
     return findingRecurrenceByLoop.get(loopName) ?? new Map()
   }
 
-  const _promptCtx: PromptContext = { getPlanTextForState, getOutstandingFindings, getSectionPlan, getSectionPlans, getCompletedSectionDigest, getCoderDecisions, getFindingRecurrence, getAttemptHistory: getPromptAttemptHistory, getBlockingBugFindings, getSectionScope, getSectionCodeGraphBlock, getAttemptCodeGraphBlock }
+  const _promptCtx: PromptContext = { getPlanTextForState, getOutstandingFindings, getSectionPlan, getSectionPlans, getPlanAmendments, getCompletedSectionDigest, getCoderDecisions, getFindingRecurrence, getAttemptHistory: getPromptAttemptHistory, getBlockingBugFindings, getSectionScope, getSectionCodeGraphBlock, getAttemptCodeGraphBlock }
 
   function buildContinuationPrompt(state: LoopState, notice?: string, outstandingBugs?: ReviewFindingRow[]): string {
     return _buildContinuationPrompt(_promptCtx, state, notice, outstandingBugs)
@@ -698,6 +701,10 @@ export function createLoopService(
     return sectionPlansRepo.list(projectId, state.loopName)
   }
 
+  function getPlanAmendments(state: LoopState): PlanAmendmentRow[] {
+    return planAmendmentsRepo?.listForLoop(projectId, state.loopName) ?? []
+  }
+
   function recordSectionCodeGraph(state: LoopState, index: number, text: string): void {
     if (!sectionPlansRepo) return
     sectionPlansRepo.setCodeGraph(projectId, state.loopName, index, text)
@@ -896,6 +903,8 @@ export function createLoopService(
 
     async function adjustRemainingSections(name: string, args: {
     sections?: { title: string; content: string; id?: string; after?: string[] }[]
+    patchSections?: { id: string; title?: string; content: string }[]
+    confirmRemoveIds?: string[]
     currentSection?: { title: string; content: string }
     rationale: string
     auditorSessionId: string
@@ -920,6 +929,12 @@ export function createLoopService(
         return { ok: false, error: 'currentSection content must not be empty' }
       }
     }
+    if (args.sections !== undefined && args.patchSections !== undefined) {
+      return { ok: false, error: 'cannot combine sections and patchSections in the same call' }
+    }
+    if (args.sections === undefined && args.patchSections === undefined && args.currentSection === undefined) {
+      return { ok: false, error: 'no changes specified: provide sections, patchSections, and/or currentSection' }
+    }
     if (args.sections) {
       for (const [i, section] of args.sections.entries()) {
         if (isBlank(section.title)) {
@@ -930,8 +945,26 @@ export function createLoopService(
         }
       }
     }
-    if (args.sections === undefined && args.currentSection === undefined) {
-      return { ok: false, error: 'no changes specified: provide sections and/or currentSection' }
+    if (args.patchSections !== undefined) {
+      if (args.patchSections.length === 0) {
+        return { ok: false, error: 'patchSections must not be empty' }
+      }
+      const seenIds = new Set<string>()
+      for (const [i, entry] of args.patchSections.entries()) {
+        if (isBlank(entry.id)) {
+          return { ok: false, error: `patchSections[${i}] id must not be empty` }
+        }
+        if (isBlank(entry.content)) {
+          return { ok: false, error: `patchSections[${i}] content must not be empty` }
+        }
+        if (entry.title !== undefined && isBlank(entry.title)) {
+          return { ok: false, error: `patchSections[${i}] title must not be empty` }
+        }
+        if (seenIds.has(entry.id)) {
+          return { ok: false, error: `duplicate patchSections id: ${entry.id}` }
+        }
+        seenIds.add(entry.id)
+      }
     }
 
     type AdjustResult =
@@ -1027,6 +1060,19 @@ export function createLoopService(
             if (graphErrors.length > 0) {
               return { ok: false as const, error: 'invalid section graph: ' + graphErrors.join('; ') }
             }
+            const allRows = sectionPlansRepo!.list(projectId, name)
+            const existingPendingIds = allRows
+              .filter((r) => r.sectionIndex >= fromIndex)
+              .map((r) => r.sectionId)
+            const retainedIds = new Set(replacementNodes.map((node) => node.id))
+            const removedIds = existingPendingIds.filter((id) => !retainedIds.has(id))
+            if (removedIds.length > 0) {
+              const confirmSet = new Set(args.confirmRemoveIds ?? [])
+              const unconfirmed = removedIds.filter((id) => !confirmSet.has(id))
+              if (unconfirmed.length > 0) {
+                return { ok: false as const, error: `pending section removal requires confirmRemoveIds naming every removed section id: missing ${unconfirmed.join(', ')}` }
+              }
+            }
             const chainedSections = replacementSections.map((section, i) => ({
               ...section,
               id: replacementNodes[i].id,
@@ -1042,6 +1088,24 @@ export function createLoopService(
               return replaceResult
             }
             loopsRepo.setTotalSections(projectId, name, newTotal)
+          }
+
+          if (args.patchSections !== undefined) {
+            const pendingRows = sectionPlansRepo!.list(projectId, name)
+              .filter((r) => r.sectionIndex > currentIndex && r.status === 'pending')
+            const updates: { index: number; title: string; content: string }[] = []
+            for (const entry of args.patchSections) {
+              const rowToPatch = pendingRows.find((r) => r.sectionId === entry.id)
+              if (!rowToPatch) {
+                return { ok: false as const, error: `cannot patch section "${entry.id}": must be a pending section after the current section` }
+              }
+              updates.push({
+                index: rowToPatch.sectionIndex,
+                title: entry.title === undefined ? rowToPatch.title : stripLeadingStructuralOrdinal(entry.title) || entry.title,
+                content: entry.content,
+              })
+            }
+            sectionPlansRepo!.updateContent(projectId, name, updates)
           }
 
           if (args.currentSection) {
@@ -1157,6 +1221,7 @@ export function createLoopService(
     replaceSession,
     getSectionPlan,
     getSectionPlans,
+    getPlanAmendments,
     recordSectionCodeGraph,
     setSectionCheckpointCommit,
     recordAttemptCodeGraph,

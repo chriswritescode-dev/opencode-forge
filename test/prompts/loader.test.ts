@@ -71,6 +71,42 @@ describe('loadPrompt', () => {
     expect(prompt).not.toContain('AUDIT_SCOPE:1')
   })
 
+  test('auditor-loop-addendum reconciles the master goal on the last open section', () => {
+    const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
+    expect(prompt).toContain('there is no separate post-loop phase')
+    expect(prompt).toContain('goal-reconciliation checklist')
+    expect(prompt).toContain('`# Objective`')
+    expect(prompt).toContain('`## Decisions`')
+    expect(prompt).toContain('`Follow-ups`')
+    expect(prompt).toContain('`Plan Amendments`')
+    expect(prompt).toContain("plan's top-level verification checks")
+  })
+
+  test('auditor-loop-addendum records auditor notes for the dashboard and log only', () => {
+    const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
+    expect(prompt).toContain('recorded only for the TUI dashboard and audit log — never forwarded to the coder')
+    expect(prompt).toContain('blocking bug finding')
+    expect(prompt).toContain('forwarded to post-action')
+  })
+
+  test('auditor-loop-addendum documents patchSections, confirmRemoveIds, and deviations after a currentSection edit', () => {
+    const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
+    expect(prompt).toContain('patchSections')
+    expect(prompt).toContain('preferred way to amend individual milestones')
+    expect(prompt).toContain('confirmRemoveIds')
+    expect(prompt).toContain('intentionally removing')
+    expect(prompt).toContain('summary.deviations')
+    expect(prompt).toContain("the coder's follow-up prompt then automatically receives the updated section plan")
+  })
+
+  test('auditor prompt checks scope fidelity in both directions', () => {
+    const prompt = loadPrompt(['agents', 'auditor.md'])
+    expect(prompt).toContain('Check scope fidelity in both directions')
+    expect(prompt).toContain('neither omitting requirements nor adding unrequested features')
+    expect(prompt).toContain('out-of-scope edits')
+    expect(prompt).toContain('contradictions with documented decisions or unrequested behavioral additions as **bug** severity')
+  })
+
   test('auditor-loop-addendum documents session continuation for same-section retries', () => {
     const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
     expect(prompt).toContain('**Follow-up turns.**')
