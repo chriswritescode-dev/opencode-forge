@@ -440,6 +440,7 @@ describe('plan-adjust tool', () => {
         {
           currentSection: { title: 'S1-new', content: 'c1-new' },
           sections: [{ title: 'S2-new', content: 'c2-new' }],
+          confirmRemoveIds: ['section-3'],
           rationale: 'rescope current and remaining',
         },
         'test-loop-session',
@@ -698,6 +699,69 @@ describe('plan-adjust tool', () => {
       ])
       expect(planAmendmentsRepo.listForLoop(projectId, 'test-loop')).toHaveLength(1)
     })
+
+    test('attribute-free replacements cannot retain generated ids without confirming their removal', async () => {
+      insertLoop('test-loop', { currentSessionId: 'test-loop-session', totalSections: 3, currentSectionIndex: 0 })
+      seedSections('test-loop', [
+        { title: 'S0', content: 'c0' },
+        { title: 'S1', content: 'c1' },
+        { title: 'S2', content: 'c2' },
+      ])
+      loopService.startSection('test-loop', 0)
+
+      const beforeRows = graphRows('test-loop')
+
+      const rejected = parseJson(await executePlanAdjust(
+        {
+          sections: [
+            { title: 'New B', content: 'nb' },
+            { title: 'New C', content: 'nc' },
+          ],
+          rationale: 'replace generated pending sections without ids',
+        },
+        'test-loop-session',
+      ))
+      expect(rejected.error).toContain('pending section removal requires confirmRemoveIds')
+      expect(rejected.error).toContain('section-2')
+      expect(rejected.error).toContain('section-3')
+      expect(graphRows('test-loop')).toEqual(beforeRows)
+      expect(planAmendmentsRepo.listForLoop(projectId, 'test-loop')).toHaveLength(0)
+
+      const confirmed = parseJson(await executePlanAdjust(
+        {
+          sections: [
+            { title: 'New B', content: 'nb' },
+            { title: 'New C', content: 'nc' },
+          ],
+          confirmRemoveIds: ['section-2', 'section-3'],
+          rationale: 'replace generated pending sections after confirming removal',
+        },
+        'test-loop-session',
+      ))
+      expect(confirmed.ok).toBe(true)
+      expect(confirmed.total_sections).toBe(3)
+
+      insertLoop('retained-loop', { currentSessionId: 'retained-loop-session', totalSections: 3, currentSectionIndex: 0 })
+      seedSections('retained-loop', [
+        { title: 'S0', content: 'c0' },
+        { title: 'S1', content: 'c1' },
+        { title: 'S2', content: 'c2' },
+      ])
+      loopService.startSection('retained-loop', 0)
+
+      const retained = parseJson(await executePlanAdjust(
+        {
+          sections: [
+            { id: 'section-2', title: 'New B', content: 'nb' },
+            { id: 'section-3', title: 'New C', content: 'nc' },
+          ],
+          rationale: 'retain the generated pending section ids',
+        },
+        'retained-loop-session',
+      ))
+      expect(retained.ok).toBe(true)
+      expect(retained.total_sections).toBe(3)
+    })
   })
 
   describe('patchSections', () => {
@@ -726,14 +790,14 @@ describe('plan-adjust tool', () => {
       expect(planAmendmentsRepo.listForLoop(projectId, 'test-loop')).toHaveLength(1)
       const amendment = planAmendmentsRepo.listForLoop(projectId, 'test-loop')[0]
       expect(JSON.parse(amendment.sectionsBefore)).toEqual([
-        { index: 2, title: 'X', content: 'X content' },
-        { index: 3, title: 'C', content: 'C content' },
-        { index: 4, title: 'D', content: 'D content' },
+        { index: 2, id: 'x', title: 'X', content: 'X content' },
+        { index: 3, id: 'c', title: 'C', content: 'C content' },
+        { index: 4, id: 'd', title: 'D', content: 'D content' },
       ])
       expect(JSON.parse(amendment.sectionsAfter)).toEqual([
-        { index: 2, title: 'X', content: 'X revised content' },
-        { index: 3, title: 'C revised', content: 'C revised content' },
-        { index: 4, title: 'D', content: 'D content' },
+        { index: 2, id: 'x', title: 'X', content: 'X revised content' },
+        { index: 3, id: 'c', title: 'C revised', content: 'C revised content' },
+        { index: 4, id: 'd', title: 'D', content: 'D content' },
       ])
     })
 

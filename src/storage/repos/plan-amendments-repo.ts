@@ -35,6 +35,7 @@ export interface PlanAmendmentsRepo {
 
 const amendmentSectionSchema = z.object({
   index: z.number(),
+  id: z.string().optional(),
   title: z.string(),
   content: z.string(),
 })
@@ -76,9 +77,34 @@ export function summarizeAmendmentChanges(
 ): string {
   const before = parseAmendmentSections(amendment.sectionsBefore)
   const after = parseAmendmentSections(amendment.sectionsAfter)
+  const changes: string[] = []
+  const allHaveIds = before.every((section) => section.id !== undefined) && after.every((section) => section.id !== undefined)
+  if (allHaveIds) {
+    const beforeById = new Map<string, AmendmentSection>()
+    for (const section of before) {
+      if (section.id !== undefined) beforeById.set(section.id, section)
+    }
+    const afterById = new Map<string, AmendmentSection>()
+    for (const section of after) {
+      if (section.id !== undefined) afterById.set(section.id, section)
+    }
+    for (const section of before) {
+      if (section.id === undefined) continue
+      const updated = afterById.get(section.id)
+      if (!updated) {
+        changes.push(`removed section ${section.index + 1} (${section.id})`)
+      } else if (updated.title !== section.title || updated.content !== section.content) {
+        changes.push(`updated section ${updated.index + 1} (${section.id})`)
+      }
+    }
+    for (const section of after) {
+      if (section.id === undefined) continue
+      if (!beforeById.has(section.id)) changes.push(`added section ${section.index + 1} (${section.id})`)
+    }
+    return changes.join('; ')
+  }
   const afterByIndex = new Map(after.map((section) => [section.index, section]))
   const beforeIndexes = new Set(before.map((section) => section.index))
-  const changes: string[] = []
   for (const section of before) {
     const updated = afterByIndex.get(section.index)
     if (!updated) {
@@ -89,6 +115,9 @@ export function summarizeAmendmentChanges(
   }
   for (const section of after) {
     if (!beforeIndexes.has(section.index)) changes.push(`added section ${section.index + 1}`)
+  }
+  if (before.length !== after.length && changes.length > 0) {
+    changes.push('section numbers may have shifted')
   }
   return changes.join('; ')
 }

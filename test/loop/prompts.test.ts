@@ -542,7 +542,7 @@ describe('prompt builders (src/loop/prompts)', () => {
     })
 
     test('includes plan amendments after the master plan and before the worktree description', () => {
-      const ctx = makeCtx({ getPlanAmendments: () => [makeAmendment({ appliedAtSection: 1, rationale: 'added a regression check', sectionsAfter: JSON.stringify([{ index: 0, title: 'Section 1', content: 'Section plan for 1' }, { index: 1, title: 'Section 2', content: 'Section plan for 2' }]) })] })
+      const ctx = makeCtx({ getPlanAmendments: () => [makeAmendment({ appliedAtSection: 1, rationale: 'added a regression check', sectionsBefore: JSON.stringify([{ index: 0, id: 'section-1', title: 'Section 1', content: 'Section plan for 1' }]), sectionsAfter: JSON.stringify([{ index: 0, id: 'section-1', title: 'Section 1', content: 'Section plan for 1' }, { index: 1, id: 'section-2', title: 'Section 2', content: 'Section plan for 2' }]) })] })
       const state = { ...defaultState, totalSections: 2, worktreeBranch: 'feat/my-branch', phase: 'post_action' as const }
       const result = buildPostActionPrompt(ctx, state, { prompt: 'just review' })
       const planIndex = result.indexOf('## Master Plan')
@@ -551,7 +551,7 @@ describe('prompt builders (src/loop/prompts)', () => {
       expect(amendmentsIndex).toBeGreaterThan(planIndex)
       expect(amendmentsIndex).toBeLessThan(worktreeIndex)
       expect(result).toContain('Amendment #1 (at section 2): added a regression check')
-      expect(result).toContain('(added section 2)')
+      expect(result).toContain('(added section 2 (section-2))')
     })
 
     test('omits the plan amendments block when no amendments exist', () => {

@@ -169,16 +169,50 @@ describe('PlanAmendmentsRepo', () => {
 
     test('summarizeAmendmentChanges reports updated, removed, and added sections in order', () => {
       const amendment = baseRow()
-      expect(summarizeAmendmentChanges(amendment)).toBe('updated section 5; removed section 6')
+      expect(summarizeAmendmentChanges(amendment)).toBe('updated section 5; removed section 6; section numbers may have shifted')
 
       const added = baseRow({ sectionsBefore: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]), sectionsAfter: JSON.stringify([{ index: 4, title: 'A', content: 'a' }, { index: 5, title: 'B', content: 'b' }]) })
-      expect(summarizeAmendmentChanges(added)).toBe('added section 6')
+      expect(summarizeAmendmentChanges(added)).toBe('added section 6; section numbers may have shifted')
 
       const unchanged = baseRow({
         sectionsBefore: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]),
         sectionsAfter: JSON.stringify([{ index: 4, title: 'A', content: 'a' }]),
       })
       expect(summarizeAmendmentChanges(unchanged)).toBe('')
+    })
+
+    test('summarizeAmendmentChanges names milestones by id when a middle milestone is dropped', () => {
+      const amendment = baseRow({
+        sectionsBefore: JSON.stringify([
+          { index: 0, id: 'a', title: 'A', content: 'a' },
+          { index: 1, id: 'b', title: 'B', content: 'b' },
+          { index: 2, id: 'x', title: 'X', content: 'x' },
+          { index: 3, id: 'c', title: 'C', content: 'c' },
+          { index: 4, id: 'd', title: 'D', content: 'd' },
+        ]),
+        sectionsAfter: JSON.stringify([
+          { index: 0, id: 'a', title: 'A', content: 'a' },
+          { index: 1, id: 'b', title: 'B', content: 'b' },
+          { index: 2, id: 'c', title: 'C', content: 'c' },
+          { index: 3, id: 'd', title: 'D', content: 'd' },
+        ]),
+      })
+      expect(summarizeAmendmentChanges(amendment)).toBe('removed section 3 (x)')
+    })
+
+    test('summarizeAmendmentChanges names updated and added milestones by id', () => {
+      const amendment = baseRow({
+        sectionsBefore: JSON.stringify([
+          { index: 0, id: 'a', title: 'A', content: 'a' },
+          { index: 1, id: 'b', title: 'B', content: 'b' },
+        ]),
+        sectionsAfter: JSON.stringify([
+          { index: 0, id: 'a', title: 'A revised', content: 'a' },
+          { index: 1, id: 'b', title: 'B', content: 'b' },
+          { index: 2, id: 'n', title: 'N', content: 'n' },
+        ]),
+      })
+      expect(summarizeAmendmentChanges(amendment)).toBe('updated section 1 (a); added section 3 (n)')
     })
   })
 })
