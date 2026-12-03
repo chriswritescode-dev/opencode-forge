@@ -915,6 +915,8 @@ export function createLoopService(
     if (!planAmendmentsRepo) {
       return { ok: false, error: 'plan amendments repository is not configured' }
     }
+    const sectionsRepo = sectionPlansRepo
+    const amendmentsRepo = planAmendmentsRepo
     if (!args.rationale || isBlank(args.rationale)) {
       return { ok: false, error: 'rationale must not be empty' }
     }
@@ -978,7 +980,7 @@ export function createLoopService(
     function inner(): AdjustResult {
       let txnResult: AdjustResult
       try {
-        txnResult = sectionPlansRepo!.immediateTransaction(() => {
+        txnResult = sectionsRepo.immediateTransaction(() => {
           const row = loopsRepo.get(projectId, name)
           if (!row) {
             return { ok: false as const, error: `loop ${name} does not exist` }
@@ -1000,7 +1002,7 @@ export function createLoopService(
           const fromIndex = currentIndex + 1
 
           if (args.currentSection) {
-            const currentRow = sectionPlansRepo!.get(projectId, name, currentIndex)
+            const currentRow = sectionsRepo.get(projectId, name, currentIndex)
             if (!currentRow) {
               return { ok: false as const, error: `current section ${currentIndex} does not exist` }
             }
@@ -1024,20 +1026,31 @@ export function createLoopService(
           }
 
           const snapshotFrom = args.currentSection ? currentIndex : fromIndex
-          const beforeRows = sectionPlansRepo!.list(projectId, name)
+          const beforeRows = sectionsRepo.list(projectId, name)
             .filter((r) => r.sectionIndex >= snapshotFrom)
             .map((r) => ({ index: r.sectionIndex, id: r.sectionId, title: r.title, content: r.content }))
           const sectionsBefore = JSON.stringify(beforeRows)
 
           if (replacementSections !== undefined) {
-            const existingNodes: SectionGraphNode[] = sectionPlansRepo!.list(projectId, name)
+            const allRows = sectionsRepo.list(projectId, name)
+            const nonPendingSuffix = allRows.find((r) => r.sectionIndex >= fromIndex && r.status !== 'pending')
+            if (nonPendingSuffix) {
+              return { ok: false as const, error: `section ${nonPendingSuffix.sectionIndex} is not pending (status=${nonPendingSuffix.status})` }
+            }
+            const existingPendingIds = allRows
+              .filter((r) => r.sectionIndex >= fromIndex && r.status === 'pending')
+              .map((r) => r.sectionId)
+            const retainedIds = new Set(replacementSections.flatMap((section) => (section.id !== undefined ? [section.id] : [])))
+            const removedIds = existingPendingIds.filter((id) => !retainedIds.has(id))
+            const existingNodes: SectionGraphNode[] = allRows
               .filter((r) => r.sectionIndex < fromIndex)
               .map((r) => ({ index: r.sectionIndex, id: r.sectionId, after: r.dependsOn }))
-            const currentRow = sectionPlansRepo!.get(projectId, name, currentIndex)
+            const currentRow = sectionsRepo.get(projectId, name, currentIndex)
             const lastExisting = existingNodes.at(-1)
             let previousId = currentRow?.sectionId ?? lastExisting?.id ?? generatedSectionId(currentIndex)
             let previousExists = currentRow != null || lastExisting !== undefined
             const usedIds = new Set(existingNodes.map((node) => node.id))
+            for (const id of removedIds) usedIds.add(id)
             for (const section of replacementSections) {
               if (section.id !== undefined) usedIds.add(section.id)
             }
@@ -1060,12 +1073,6 @@ export function createLoopService(
             if (graphErrors.length > 0) {
               return { ok: false as const, error: 'invalid section graph: ' + graphErrors.join('; ') }
             }
-            const allRows = sectionPlansRepo!.list(projectId, name)
-            const existingPendingIds = allRows
-              .filter((r) => r.sectionIndex >= fromIndex)
-              .map((r) => r.sectionId)
-            const retainedIds = new Set(replacementSections.flatMap((section) => (section.id !== undefined ? [section.id] : [])))
-            const removedIds = existingPendingIds.filter((id) => !retainedIds.has(id))
             if (removedIds.length > 0) {
               const confirmSet = new Set(args.confirmRemoveIds ?? [])
               const unconfirmed = removedIds.filter((id) => !confirmSet.has(id))
@@ -1078,7 +1085,7 @@ export function createLoopService(
               id: replacementNodes[i].id,
               after: replacementNodes[i].after,
             }))
-            const replaceResult = sectionPlansRepo!.replacePendingSections({
+            const replaceResult = sectionsRepo.replacePendingSections({
               projectId,
               loopName: name,
               fromIndex,
@@ -1091,7 +1098,7 @@ export function createLoopService(
           }
 
           if (args.patchSections !== undefined) {
-            const pendingRows = sectionPlansRepo!.list(projectId, name)
+            const pendingRows = sectionsRepo.list(projectId, name)
               .filter((r) => r.sectionIndex > currentIndex && r.status === 'pending')
             const updates: { index: number; title: string; content: string }[] = []
             for (const entry of args.patchSections) {
@@ -1105,23 +1112,23 @@ export function createLoopService(
                 content: entry.content,
               })
             }
-            sectionPlansRepo!.updateContent(projectId, name, updates)
+            sectionsRepo.updateContent(projectId, name, updates)
           }
 
           if (args.currentSection) {
-            sectionPlansRepo!.updateContent(projectId, name, [{
+            sectionsRepo.updateContent(projectId, name, [{
               index: currentIndex,
               title: stripLeadingStructuralOrdinal(args.currentSection.title) || args.currentSection.title,
               content: args.currentSection.content,
             }])
           }
 
-          const afterRows = sectionPlansRepo!.list(projectId, name)
+          const afterRows = sectionsRepo.list(projectId, name)
             .filter((r) => r.sectionIndex >= snapshotFrom)
             .map((r) => ({ index: r.sectionIndex, id: r.sectionId, title: r.title, content: r.content }))
           const sectionsAfter = JSON.stringify(afterRows)
 
-          planAmendmentsRepo!.insert({
+          amendmentsRepo.insert({
             projectId,
             loopName: name,
             source: 'auditor',

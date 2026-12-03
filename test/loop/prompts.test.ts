@@ -635,6 +635,28 @@ describe('prompt builders (src/loop/prompts)', () => {
       const result = buildCoderFollowUpPrompt(ctx, { ...sectionState })
       expect(result).not.toContain('## Updated Section Plan (amended during audit)')
     })
+
+    test('injects the updated section plan when the latest amendment is at least as new as the latest attempt', () => {
+      const createdAt = 2000
+      const ctx = makeCtx({
+        getSectionPlan: (_state, index) => makeSectionPlanRow(index, `Section ${index + 1}`, index === 0 ? 'Revised section plan for 1' : `Section plan for ${index + 1}`),
+        getPlanAmendments: () => [makeAmendment({ createdAt })],
+        getAttemptHistory: () => [{ id: 1, createdAt } as unknown as LoopAttemptRow],
+      })
+      const result = buildCoderFollowUpPrompt(ctx, { ...sectionState })
+      expect(result).toContain('## Updated Section Plan (amended during audit)')
+    })
+
+    test('omits the updated section plan when a later attempt superseded the amendment', () => {
+      const createdAt = 2000
+      const ctx = makeCtx({
+        getSectionPlan: (_state, index) => makeSectionPlanRow(index, `Section ${index + 1}`, index === 0 ? 'Revised section plan for 1' : `Section plan for ${index + 1}`),
+        getPlanAmendments: () => [makeAmendment({ createdAt })],
+        getAttemptHistory: () => [{ id: 1, createdAt: createdAt + 1 } as unknown as LoopAttemptRow],
+      })
+      const result = buildCoderFollowUpPrompt(ctx, { ...sectionState })
+      expect(result).not.toContain('## Updated Section Plan (amended during audit)')
+    })
   })
 
   describe('reproduction-first remediation policy (shared outstanding-findings block)', () => {

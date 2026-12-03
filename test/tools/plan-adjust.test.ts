@@ -7,7 +7,7 @@ import { createLoopsRepo } from '../../src/storage/repos/loops-repo'
 import { createPlansRepo } from '../../src/storage/repos/plans-repo'
 import { createReviewFindingsRepo } from '../../src/storage/repos/review-findings-repo'
 import { createSectionPlansRepo } from '../../src/storage/repos/section-plans-repo'
-import { createPlanAmendmentsRepo } from '../../src/storage/repos/plan-amendments-repo'
+import { createPlanAmendmentsRepo, summarizeAmendmentChanges } from '../../src/storage/repos/plan-amendments-repo'
 import { createLoopService } from '../../src/loop/service'
 import { createPlanAdjustTool } from '../../src/tools/plan-adjust'
 import { createMockLogger } from '../helpers/logger'
@@ -761,6 +761,65 @@ describe('plan-adjust tool', () => {
       ))
       expect(retained.ok).toBe(true)
       expect(retained.total_sections).toBe(3)
+    })
+  })
+
+  describe('replacement id allocation', () => {
+    test('does not reuse a removed pending id for a new section', async () => {
+      insertLoop('test-loop', { currentSessionId: 'test-loop-session', totalSections: 3, currentSectionIndex: 1 })
+      seedSections('test-loop', [
+        { title: 'S0', content: 'c0' },
+        { title: 'S1', content: 'c1' },
+        { title: 'S2', content: 'c2' },
+      ])
+      loopService.startSection('test-loop', 1)
+
+      const result = parseJson(await executePlanAdjust(
+        {
+          sections: [{ title: 'New S2', content: 'new c2' }],
+          confirmRemoveIds: ['section-3'],
+          rationale: 'replace the remaining section with a new one',
+        },
+        'test-loop-session',
+      ))
+
+      expect(result.ok).toBe(true)
+      expect(graphRows('test-loop')).toEqual([
+        { index: 0, id: 'section-1', after: [] },
+        { index: 1, id: 'section-2', after: [] },
+        { index: 2, id: 'section-4', after: ['section-2'] },
+      ])
+      const amendment = planAmendmentsRepo.listForLoop(projectId, 'test-loop')[0]
+      expect(summarizeAmendmentChanges(amendment)).toBe('removed section 3 (section-3); added section 3 (section-4)')
+    })
+
+    test('rejects a suffix containing a completed section without asking for removal confirmation', async () => {
+      insertLoop('test-loop', { currentSessionId: 'test-loop-session', totalSections: 4, currentSectionIndex: 1 })
+      seedSections('test-loop', [
+        { title: 'S0', content: 'c0' },
+        { title: 'S1', content: 'c1' },
+        { title: 'S2', content: 'c2' },
+        { title: 'S3', content: 'c3' },
+      ])
+      db.run(
+        `UPDATE section_plans SET status = 'completed' WHERE project_id = ? AND loop_name = ? AND section_index = ?`,
+        [projectId, 'test-loop', 3],
+      )
+
+      const beforeRows = graphRows('test-loop')
+
+      const result = parseJson(await executePlanAdjust(
+        {
+          sections: [{ title: 'New S2', content: 'new c2' }],
+          rationale: 'attempt to replace a suffix with completed work',
+        },
+        'test-loop-session',
+      ))
+
+      expect(result.error).toContain('section 3 is not pending (status=completed)')
+      expect(result.error).not.toContain('confirmRemoveIds')
+      expect(graphRows('test-loop')).toEqual(beforeRows)
+      expect(planAmendmentsRepo.listForLoop(projectId, 'test-loop')).toHaveLength(0)
     })
   })
 

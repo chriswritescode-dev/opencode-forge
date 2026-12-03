@@ -626,8 +626,8 @@ describe('Loop', () => {
         { index: 3, id: 'section-4', title: 'Phase 3', content: 'c3' },
       ])
       expect(after).toEqual([
-        { index: 2, id: 'section-3', title: 'New Phase 2', content: 'new c2' },
-        { index: 3, id: 'section-4', title: 'New Phase 3', content: 'new c3' },
+        { index: 2, id: 'section-5', title: 'New Phase 2', content: 'new c2' },
+        { index: 3, id: 'section-6', title: 'New Phase 3', content: 'new c3' },
       ])
     })
 
@@ -994,7 +994,7 @@ describe('Loop', () => {
       // total_sections becomes 3 (fromIndex=2, 1 new section).
       const r2 = await service.adjustRemainingSections('adj-loop', {
         sections: [{ title: 'R2 Only', content: 'r2 c2' }],
-        confirmRemoveIds: ['section-3', 'section-4'],
+        confirmRemoveIds: ['section-5', 'section-6'],
         rationale: 'second amendment',
         auditorSessionId: 'sess-adj',
       })
@@ -1005,8 +1005,8 @@ describe('Loop', () => {
       // Verify the second replacement's before/after JSON reflects the actual state.
       const a2 = planAmendmentsRepo.listForLoop('test-project', 'adj-loop')[1]
       expect(JSON.parse(a2.sectionsBefore)).toEqual([
-        { index: 2, id: 'section-3', title: 'R1 P2', content: 'r1 c2' },
-        { index: 3, id: 'section-4', title: 'R1 P3', content: 'r1 c3' },
+        { index: 2, id: 'section-5', title: 'R1 P2', content: 'r1 c2' },
+        { index: 3, id: 'section-6', title: 'R1 P3', content: 'r1 c3' },
       ])
       expect(JSON.parse(a2.sectionsAfter)).toEqual([
         { index: 2, id: 'section-3', title: 'R2 Only', content: 'r2 c2' },
@@ -1128,8 +1128,8 @@ describe('Loop', () => {
         { index: 3, id: 'section-4', title: 'Phase 3', content: 'c3' },
       ])
       expect(JSON.parse(amend.sectionsAfter)).toEqual([
-        { index: 2, id: 'section-3', title: 'New Phase 2', content: 'new c2' },
-        { index: 3, id: 'section-4', title: 'New Phase 3', content: 'new c3' },
+        { index: 2, id: 'section-5', title: 'New Phase 2', content: 'new c2' },
+        { index: 3, id: 'section-6', title: 'New Phase 3', content: 'new c3' },
       ])
     })
 
@@ -1316,7 +1316,7 @@ describe('Loop', () => {
       })
       const p2 = service.adjustRemainingSections('adj', {
         sections: [{ title: 'B', content: 'b' }],
-        confirmRemoveIds: ['section-2'],
+        confirmRemoveIds: ['section-3'],
         rationale: 'caller B',
         auditorSessionId: 's1',
       })

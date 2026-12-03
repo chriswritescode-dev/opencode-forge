@@ -482,10 +482,12 @@ export function buildCoderFollowUpPrompt(ctx: PromptContext, state: LoopState, o
   let prompt = `${header}${buildLoopNoticeBlock(notice)}\n\n${intro}`
   if (state.totalSections > 0) {
     const sectionAmendments = (ctx.getPlanAmendments?.(state) ?? []).filter(a => a.appliedAtSection === state.currentSectionIndex && didAmendmentEditSection(a, state.currentSectionIndex))
-    if (sectionAmendments.length > 0) {
+    const latestAmendment = sectionAmendments.at(-1)
+    const latestAttempt = [...(ctx.getAttemptHistory?.(state, 1) ?? [])].sort((a, b) => b.id - a.id)[0]
+    if (latestAmendment && (!latestAttempt || latestAmendment.createdAt >= latestAttempt.createdAt)) {
       const section = ctx.getSectionPlan(state, state.currentSectionIndex)
       if (section) {
-        prompt += `\n\n---\n## Updated Section Plan (amended during audit)\nAmendment rationale: ${sectionAmendments[sectionAmendments.length - 1].rationale}\n\n${section.content}`
+        prompt += `\n\n---\n## Updated Section Plan (amended during audit)\nAmendment rationale: ${latestAmendment.rationale}\n\n${section.content}`
       }
     }
   }
