@@ -162,7 +162,12 @@ function parseEventLogEntry(line: string): EventLogEntry | undefined {
   }
 }
 
-export function analyzeEventLog(lines: string[], hostDir: string, worktreeDir: string): EventLogSummary {
+export function analyzeEventLog(
+  lines: string[],
+  hostDir: string,
+  worktreeDir: string,
+  minRuns = 1,
+): EventLogSummary {
   let total = 0
   let statusCount = 0
   let idleCount = 0
@@ -206,7 +211,7 @@ export function analyzeEventLog(lines: string[], hostDir: string, worktreeDir: s
     executionStarted,
     executionSucceeded,
     hostSawWorktreeEvents,
-    ok: statusCount === 0 && idleCount === 0 && executionStarted >= 1 && executionSucceeded >= 1,
+    ok: statusCount === 0 && idleCount === 0 && executionStarted >= minRuns && executionSucceeded >= minRuns,
   }
 }
 
@@ -494,14 +499,17 @@ const opencodeConfigSchema = z.looseObject({
 
 type OpencodeConfig = z.infer<typeof opencodeConfigSchema>
 
-function readOpencodeConfig(path: string): OpencodeConfig {
+export function readOpencodeConfig(path: string): OpencodeConfig {
   if (!existsSync(path)) return {}
+  let raw: unknown
   try {
-    const parsed = opencodeConfigSchema.safeParse(JSON.parse(readFileSync(path, 'utf-8')))
-    return parsed.success ? parsed.data : {}
-  } catch {
-    return {}
+    raw = JSON.parse(readFileSync(path, 'utf-8'))
+  } catch (err) {
+    throw new Error(`Failed to parse ${path}: ${err instanceof Error ? err.message : String(err)}`)
   }
+  const parsed = opencodeConfigSchema.safeParse(raw)
+  if (!parsed.success) throw new Error(`Invalid opencode config in ${path}`)
+  return parsed.data
 }
 
 function writeStubConfig(configDir: string, baseURL: string): void {
@@ -852,14 +860,14 @@ async function checkEvents(bin: string, temp: string, state: CleanupState): Prom
 
     const port = await freePort()
     await execChecked(bin, ['service', 'set', 'port', String(port)], { cwd: project, env })
-    await execChecked(bin, ['service', 'start'], { cwd: project, env, timeout: 120_000 })
     state.service = { bin, cwd: project, env }
+    await execChecked(bin, ['service', 'start'], { cwd: project, env, timeout: 120_000 })
     await execChecked('git', ['worktree', 'add', '../wt', '-q'], { cwd: project, env })
     await Bun.sleep(1000)
     truncateSync(logPath, 0)
     await execChecked(bin, ['run', '--model', 'stub/m', 'ping host'], { cwd: project, env, timeout: 300_000 })
     await execChecked(bin, ['run', '--model', 'stub/m', 'ping wt'], { cwd: worktree, env, timeout: 300_000 })
-    const two = analyzeEventLog(readEventLines(logPath), project, worktree)
+    const two = analyzeEventLog(readEventLines(logPath), project, worktree, 2)
     if (!two.ok) throw new Error(`two-location event stream failed: ${describeEvents(two)}`)
     return `single ok, two ok, cross-location=${two.hostSawWorktreeEvents ? 'yes' : 'no'}`
   } finally {

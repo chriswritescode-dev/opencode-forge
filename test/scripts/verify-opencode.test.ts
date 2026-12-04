@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
 import {
   analyzeEventLog,
@@ -5,6 +8,7 @@ import {
   checkServerLog,
   parseOpencodeVersion,
   parseVerifyArgs,
+  readOpencodeConfig,
   resolveCliPackage,
 } from '../../scripts/verify-opencode'
 
@@ -195,5 +199,68 @@ describe('analyzeEventLog', () => {
   test('ignores blank and malformed lines', () => {
     const summary = analyzeEventLog(['', '{not json}', eventLine(host, 'session.execution.started', 's1')], host, worktree)
     expect(summary.total).toBe(1)
+  })
+
+  test('requires the configured minimum number of execution brackets', () => {
+    const single = [
+      eventLine(host, 'session.execution.started', 's1'),
+      eventLine(host, 'session.execution.succeeded', 's1'),
+    ]
+    expect(analyzeEventLog(single, host, worktree, 2).ok).toBe(false)
+    const double = [
+      ...single,
+      eventLine(worktree, 'session.execution.started', 's2'),
+      eventLine(worktree, 'session.execution.succeeded', 's2'),
+    ]
+    const summary = analyzeEventLog(double, host, worktree, 2)
+    expect(summary.executionStarted).toBe(2)
+    expect(summary.executionSucceeded).toBe(2)
+    expect(summary.ok).toBe(true)
+  })
+})
+
+describe('readOpencodeConfig', () => {
+  function withConfigFile(content: string | undefined, run: (path: string) => void): void {
+    const dir = mkdtempSync(join(tmpdir(), 'forge-verify-config-'))
+    try {
+      const path = join(dir, 'opencode.json')
+      if (content !== undefined) writeFileSync(path, content)
+      run(path)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  test('returns an empty object when the file is missing', () => {
+    withConfigFile(undefined, path => {
+      expect(readOpencodeConfig(path)).toEqual({})
+    })
+  })
+
+  test('preserves existing fields in valid JSON', () => {
+    withConfigFile(JSON.stringify({ plugin: ['./forge.js'], model: 'stub/m' }), path => {
+      expect(readOpencodeConfig(path)).toEqual({ plugin: ['./forge.js'], model: 'stub/m' })
+    })
+  })
+
+  test('throws on invalid JSON', () => {
+    withConfigFile('{ "model": ', path => {
+      expect(() => readOpencodeConfig(path)).toThrow(/Failed to parse/)
+    })
+  })
+
+  test('throws on JSONC with comments', () => {
+    withConfigFile('{\n  // comment\n  "model": "a/b"\n}\n', path => {
+      expect(() => readOpencodeConfig(path)).toThrow(/Failed to parse/)
+    })
+  })
+
+  test('throws on non-object JSON', () => {
+    withConfigFile('"text"', path => {
+      expect(() => readOpencodeConfig(path)).toThrow(/Invalid opencode config/)
+    })
+    withConfigFile(JSON.stringify(['a']), path => {
+      expect(() => readOpencodeConfig(path)).toThrow(/Invalid opencode config/)
+    })
   })
 })
