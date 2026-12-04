@@ -62,6 +62,7 @@ export function createTeamReadTool(ctx: ToolContext): ToolDefinition {
       return readTeamBoard({
         teamID: teamIdFor(member),
         isLive,
+        readerSessionID: context.sessionID,
         id: args.id,
         ids: args.ids,
         kind: args.kind,

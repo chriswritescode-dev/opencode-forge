@@ -459,6 +459,7 @@ describe('team coordination', () => {
   })
 
   test('a child idle with no text and no edits posts nothing', async () => {
+    postNote(ROOT, ROOT, 'seed the team')
     const { deps } = createDeps({ messages: { [A]: [] } })
     const eventHook = createTeamEventHook(deps)
 
@@ -467,6 +468,16 @@ describe('team coordination', () => {
     expect(readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })).toContain(
       'No matching team board entries',
     )
+  })
+
+  test('a child idle with no team does not fetch messages or create a team', async () => {
+    const { deps, messages } = createDeps()
+    const eventHook = createTeamEventHook(deps)
+
+    await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } } })
+
+    expect(messages).not.toHaveBeenCalled()
+    expect(hasTeam(ROOT)).toBe(false)
   })
 
   test('session.deleted forgets the session team state', async () => {

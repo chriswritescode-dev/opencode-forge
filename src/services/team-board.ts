@@ -145,6 +145,7 @@ export async function resolveTeamMember(
   let rootID = sessionID
   let parentID = session.parentID ?? null
   let depth = 0
+  let failedParentLookup = false
   while (parentID !== null && depth < MAX_SESSION_ANCESTOR_DEPTH && !seen.has(parentID)) {
     seen.add(parentID)
     const cachedParent = store.members.get(parentID)
@@ -155,12 +156,22 @@ export async function resolveTeamMember(
     const parent = await fetchSession(client, parentID)
     if (!parent) {
       rootID = parentID
+      failedParentLookup = true
       break
     }
     walked.push(parent)
     rootID = parent.id
     parentID = parent.parentID ?? null
     depth += 1
+  }
+  if (failedParentLookup) {
+    return {
+      sessionID,
+      parentID: session.parentID ?? null,
+      rootID,
+      title: session.title,
+      createdAt: session.time.created,
+    }
   }
   for (const item of walked) {
     store.members.set(item.id, {
@@ -465,16 +476,20 @@ export function postNote(
   let entry: TeamEntry | undefined
   const existingId = key !== undefined ? team.entriesByKey.get(key) : undefined
   if (existingId !== undefined) {
-    entry = team.entries.find((candidate) => candidate.id === existingId)
-    if (entry !== undefined) {
-      entry.at = at
-      entry.sessionID = sessionID
-      entry.kind = kind
-      entry.text = cleanText
-      if (details !== undefined) entry.details = details
-      else delete entry.details
-      if (files !== undefined) entry.files = files
-      else delete entry.files
+    const existingIndex = team.entries.findIndex((candidate) => candidate.id === existingId)
+    const existing = existingIndex === -1 ? undefined : team.entries[existingIndex]
+    if (existing !== undefined) {
+      existing.at = at
+      existing.sessionID = sessionID
+      existing.kind = kind
+      existing.text = cleanText
+      if (details !== undefined) existing.details = details
+      else delete existing.details
+      if (files !== undefined) existing.files = files
+      else delete existing.files
+      entry = existing
+      team.entries.splice(existingIndex, 1)
+      team.entries.push(existing)
     }
   }
   if (entry === undefined) {
@@ -530,6 +545,9 @@ function isEventVisible(
   if (event.sessionID === input.sessionID) return false
   if (event.to !== undefined) return event.to === input.sessionID && input.isLive(event.sessionID)
   if (input.sessionID === input.teamID) return event.kind === 'note' && event.entryKind !== 'completed'
+  if (event.entryKind === 'completed' && store.members.get(event.sessionID)?.parentID === input.sessionID) {
+    return false
+  }
   return event.kind === 'note' || input.isLive(event.sessionID)
 }
 
@@ -553,8 +571,25 @@ export function takeTeamEvents(input: {
   )
 }
 
-export function teamMemberLabel(teamID: string, sessionID: string): string {
+function ancestorSessionIDs(sessionID: string): Set<string> {
+  const ancestors = new Set<string>()
+  let current = store.members.get(sessionID)?.parentID ?? null
+  while (current !== null && current !== sessionID && !ancestors.has(current)) {
+    ancestors.add(current)
+    current = store.members.get(current)?.parentID ?? null
+  }
+  return ancestors
+}
+
+export function teamMemberLabel(
+  teamID: string,
+  sessionID: string,
+  readerSessionID?: string,
+): string {
   if (sessionID === teamID) return 'orchestrator'
+  if (readerSessionID !== undefined && ancestorSessionIDs(readerSessionID).has(sessionID)) {
+    return 'orchestrator'
+  }
   const title = store.members.get(sessionID)?.title.trim().slice(0, TEAM_LABEL_MAX_LENGTH) ?? ''
   return title === '' ? sessionID : title
 }
@@ -571,12 +606,13 @@ export function formatTeamEvents(
   events: ReadonlyArray<TeamEvent>,
   freedFiles: ReadonlyArray<TeamFile> = [],
   staleReads: ReadonlyArray<StaleFileRead> = [],
+  readerSessionID?: string,
 ): string {
   const freedKeys = new Set(freedFiles.map((file) => file.key))
   const filteredStale = staleReads.filter((item) => !freedKeys.has(item.file.key))
   if (events.length === 0 && freedFiles.length === 0 && filteredStale.length === 0) return ''
   const lines = events.map((event) => {
-    const label = teamMemberLabel(teamID, event.sessionID)
+    const label = teamMemberLabel(teamID, event.sessionID, readerSessionID)
     if (event.kind === 'edit') return `- ${label}: editing ${event.text}`
     if (event.kind === 'wait') return `- ${label}: waiting for ${event.text}, which you are editing`
     const idPrefix = event.entryId !== undefined ? `#${event.entryId} ` : ''
@@ -592,7 +628,7 @@ export function formatTeamEvents(
   )
   const stale = filteredStale.map(
     (item) =>
-      `- ${item.file.display} was edited by ${teamMemberLabel(teamID, item.editorSessionID)} since you read it: read it again before relying on or editing it`,
+      `- ${item.file.display} was edited by ${teamMemberLabel(teamID, item.editorSessionID, readerSessionID)} since you read it: read it again before relying on or editing it`,
   )
   return [
     '<team-activity>',
@@ -607,6 +643,7 @@ export function formatTeamEvents(
 export interface ReadTeamBoardInput {
   teamID: string
   isLive: (sessionID: string) => boolean
+  readerSessionID?: string
   id?: number
   ids?: ReadonlyArray<number>
   kind?: TeamEntryKind
@@ -628,8 +665,12 @@ function formatEntryDetails(entry: TeamEntry, showDetails: boolean): string {
   return ` (details available — call team-read with id=${entry.id})`
 }
 
-function formatEntryHeader(teamID: string, entry: TeamEntry): string {
-  const label = teamMemberLabel(teamID, entry.sessionID)
+function formatEntryHeader(
+  teamID: string,
+  entry: TeamEntry,
+  readerSessionID?: string,
+): string {
+  const label = teamMemberLabel(teamID, entry.sessionID, readerSessionID)
   const filesTag = entry.files?.length ? ` (files: ${entry.files.join(', ')})` : ''
   return `#${entry.id} [${entry.kind}] ${label}: ${entry.text}${filesTag}`
 }
@@ -655,7 +696,8 @@ export function readTeamBoard(input: ReadTeamBoardInput): string {
       return `No team board entries found for IDs: ${unique.map((id) => `#${id}`).join(', ')}`
     }
     const lines = found.map(
-      (entry) => `${formatEntryHeader(input.teamID, entry)}${formatEntryDetails(entry, showDetails)}`,
+      (entry) =>
+        `${formatEntryHeader(input.teamID, entry, input.readerSessionID)}${formatEntryDetails(entry, showDetails)}`,
     )
     if (missing.length > 0) {
       lines.push(`Missing entry IDs: ${missing.map((id) => `#${id}`).join(', ')}`)
@@ -682,7 +724,7 @@ export function readTeamBoard(input: ReadTeamBoardInput): string {
         entry.details ?? '',
         entry.key ?? '',
         (entry.files ?? []).join(' '),
-        teamMemberLabel(input.teamID, entry.sessionID),
+        teamMemberLabel(input.teamID, entry.sessionID, input.readerSessionID),
       ]
       if (!haystack.some((value) => value.toLowerCase().includes(needle))) return false
     }
@@ -698,7 +740,7 @@ export function readTeamBoard(input: ReadTeamBoardInput): string {
     lines.push('Active file claims:')
     for (const claim of claims) {
       lines.push(
-        `- ${claim.file.display} (${teamMemberLabel(input.teamID, claim.ownerSessionID)})`,
+        `- ${claim.file.display} (${teamMemberLabel(input.teamID, claim.ownerSessionID, input.readerSessionID)})`,
       )
     }
   }
@@ -715,7 +757,7 @@ export function readTeamBoard(input: ReadTeamBoardInput): string {
           : showDetails
             ? `\n${entry.details}`
             : ` (team-read id=${entry.id})`
-      lines.push(`- ${formatEntryHeader(input.teamID, entry)}${details}`)
+      lines.push(`- ${formatEntryHeader(input.teamID, entry, input.readerSessionID)}${details}`)
     }
   }
   return truncateReadOutput(lines.join('\n'))
@@ -755,7 +797,7 @@ export function formatTeamStartupContext(input: {
       lines.push('Active sibling file claims:')
       for (const claim of claims) {
         lines.push(
-          `- ${teamMemberLabel(input.teamID, claim.ownerSessionID)}: editing ${claim.file.display}`,
+          `- ${teamMemberLabel(input.teamID, claim.ownerSessionID, input.sessionID)}: editing ${claim.file.display}`,
         )
       }
     }
@@ -769,7 +811,7 @@ export function formatTeamStartupContext(input: {
         const detailHint = entry.details !== undefined ? ` (team-read id=${entry.id})` : ''
         const filesTag = formatFilesTag(entry.files)
         lines.push(
-          `- #${entry.id} ${kindTag}${teamMemberLabel(input.teamID, entry.sessionID)}: ${entry.text}${filesTag}${detailHint}`,
+          `- #${entry.id} ${kindTag}${teamMemberLabel(input.teamID, entry.sessionID, input.sessionID)}: ${entry.text}${filesTag}${detailHint}`,
         )
       }
     }

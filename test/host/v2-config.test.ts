@@ -141,20 +141,50 @@ describe('registerForgeAgentsV2', () => {
         mode: 'subagent',
         hidden: false,
         request: { settings: {}, headers: {}, body: {} },
-        permissions: [],
+        permissions: [{ action: '*', resource: '*', effect: 'deny' }],
       },
     })
 
     await registerForgeAgentsV2(ctx, {})
 
     const explore = agents.find((agent) => agent.id === 'explore')
-    expect(permissionsOf(explore!)).toEqual(
-      expect.arrayContaining([
-        { action: 'team-note', resource: '*', effect: 'allow' },
-        { action: 'team-read', resource: '*', effect: 'allow' },
-        { action: 'execute', resource: '*', effect: 'allow' },
-      ]),
+    const rules = permissionsOf(explore!)
+    const denyAllIndex = rules.findIndex(
+      (rule) => rule.action === '*' && rule.resource === '*' && rule.effect === 'deny',
     )
+    expect(denyAllIndex).toBeGreaterThanOrEqual(0)
+    for (const action of ['team-note', 'team-read', 'execute']) {
+      const index = rules.findIndex(
+        (rule) => rule.action === action && rule.resource === '*' && rule.effect === 'allow',
+      )
+      expect(index).toBeGreaterThan(denyAllIndex)
+    }
+  })
+
+  test('preserves a user deny rule for explore execute while allowing the team tools', async () => {
+    const { ctx, agents } = createFakeV2Context()
+    agents.push({
+      id: 'explore',
+      info: {
+        id: 'explore',
+        name: 'explore',
+        mode: 'subagent',
+        hidden: false,
+        request: { settings: {}, headers: {}, body: {} },
+        permissions: [
+          { action: '*', resource: '*', effect: 'deny' },
+          { action: 'execute', resource: '*', effect: 'deny' },
+        ],
+      },
+    })
+
+    await registerForgeAgentsV2(ctx, {})
+
+    const rules = permissionsOf(agents.find((agent) => agent.id === 'explore')!)
+    const executeRules = rules.filter((rule) => rule.action === 'execute')
+    expect(executeRules.at(-1)).toEqual({ action: 'execute', resource: '*', effect: 'deny' })
+    expect(rules).toContainEqual({ action: 'team-note', resource: '*', effect: 'allow' })
+    expect(rules).toContainEqual({ action: 'team-read', resource: '*', effect: 'allow' })
   })
 
   test('does not create an explore agent when none exists', async () => {

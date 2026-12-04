@@ -151,6 +151,7 @@ export function createTeamNoticeProvider(
         takeTeamEvents({ teamID, sessionID, isLive, since: member.createdAt }),
         takeFreedFiles({ teamID, sessionID, isLive }),
         takeStaleReads(teamID, sessionID),
+        sessionID,
       )
       return notice === '' ? null : notice
     } catch (err) {
@@ -177,6 +178,7 @@ export function createTeamEventHook(
       const member = await resolveTeamMember(deps.client, sessionID)
       if (!member || member.parentID === null) return
       const teamID = teamIdFor(member)
+      if (!hasTeam(teamID)) return
 
       const messages = await deps.client.session.messages({ sessionID, limit: 6 }).catch(() => [])
 

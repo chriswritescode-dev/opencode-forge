@@ -674,11 +674,21 @@ describe('team-board root scoping', () => {
     const get = sessionLookup({
       ses_child: sessionInfo({ id: 'ses_child', parentID: 'ses_missing' }),
     })
-    const { client } = createFakeForgeClient({ session: { get } })
+    const { client, calls } = createFakeForgeClient({ session: { get } })
 
     const member = await resolveTeamMember(client, 'ses_child')
 
     expect(member).toMatchObject({ sessionID: 'ses_child', parentID: 'ses_missing', rootID: 'ses_missing' })
+
+    const callsBefore = calls.filter((call) => call.method === 'session.get').length
+    const again = await resolveTeamMember(client, 'ses_child')
+
+    expect(again).toMatchObject({
+      sessionID: 'ses_child',
+      parentID: 'ses_missing',
+      rootID: 'ses_missing',
+    })
+    expect(calls.filter((call) => call.method === 'session.get')).toHaveLength(callsBefore + 2)
   })
 
   test('resolveTeamMember stops at a parent cycle', async () => {
@@ -725,6 +735,79 @@ describe('team-board root scoping', () => {
     expect(isLive('ses_retry')).toBe(true)
     expect(isLive('ses_idle')).toBe(false)
     expect(isLive('ses_missing')).toBe(false)
+  })
+})
+
+describe('team-board nested orchestrators', () => {
+  beforeEach(() => {
+    resetTeamBoard()
+  })
+
+  async function resolveNestedChain() {
+    const get = sessionLookup({
+      ses_root: sessionInfo({ id: 'ses_root', title: 'Root' }),
+      ses_orch: sessionInfo({ id: 'ses_orch', parentID: 'ses_root', title: 'Nested Orchestrator' }),
+      ses_child: sessionInfo({ id: 'ses_child', parentID: 'ses_orch', title: 'Child' }),
+      ses_grand: sessionInfo({ id: 'ses_grand', parentID: 'ses_child', title: 'Grand' }),
+      ses_peer: sessionInfo({ id: 'ses_peer', parentID: 'ses_orch', title: 'Peer' }),
+      ses_sibling: sessionInfo({ id: 'ses_sibling', parentID: 'ses_root', title: 'Sibling' }),
+    })
+    const { client } = createFakeForgeClient({ session: { get } })
+    await resolveTeamMember(client, 'ses_grand')
+    await resolveTeamMember(client, 'ses_sibling')
+    return { client }
+  }
+
+  test('a nested orchestrator renders as orchestrator for its descendant only', async () => {
+    await resolveNestedChain()
+
+    expect(
+      formatTeamEvents(
+        'ses_root',
+        [{ seq: 1, at: 0, sessionID: 'ses_orch', kind: 'note', text: 'brief update' }],
+        [],
+        [],
+        'ses_grand',
+      ),
+    ).toContain('- orchestrator: brief update')
+    expect(
+      formatTeamEvents(
+        'ses_root',
+        [{ seq: 1, at: 0, sessionID: 'ses_orch', kind: 'note', text: 'brief update' }],
+        [],
+        [],
+        'ses_sibling',
+      ),
+    ).toContain('- Nested Orchestrator: brief update')
+  })
+
+  test('a nested orchestrator label flows through startup context and team-read', async () => {
+    await resolveNestedChain()
+    postNote('ses_root', 'ses_orch', 'brief update')
+
+    expect(
+      formatTeamStartupContext({ teamID: 'ses_root', sessionID: 'ses_grand', isLive: liveAlways }),
+    ).toContain('- #1 orchestrator: brief update')
+    expect(
+      readTeamBoard({ teamID: 'ses_root', isLive: liveAlways, readerSessionID: 'ses_grand' }),
+    ).toContain('#1 [note] orchestrator: brief update')
+    expect(
+      readTeamBoard({ teamID: 'ses_root', isLive: liveAlways, readerSessionID: 'ses_sibling' }),
+    ).toContain('#1 [note] Nested Orchestrator: brief update')
+  })
+
+  test('a nested orchestrator does not receive completed events from its direct child', async () => {
+    await resolveNestedChain()
+    postNote('ses_root', 'ses_child', 'child done', { kind: 'completed' })
+
+    expect(
+      takeTeamEvents({ teamID: 'ses_root', sessionID: 'ses_orch', isLive: liveAlways, since: 0 }),
+    ).toEqual([])
+    expect(
+      takeTeamEvents({ teamID: 'ses_root', sessionID: 'ses_peer', isLive: liveAlways, since: 0 }).map(
+        (event) => event.entryKind,
+      ),
+    ).toEqual(['completed'])
   })
 })
 
@@ -843,6 +926,21 @@ describe('team-board entries', () => {
     const refreshed = postNote('root', 'b', 'again', { key: 'k1' })
 
     expect(refreshed.id).toBe(106)
+  })
+
+  test('postNote keeps an updated keyed entry out of the eviction window', () => {
+    const contract = postNote('root', 'a', 'contract', { kind: 'interface', key: 'contract' })
+    for (let index = 0; index < 99; index += 1) postNote('root', 'a', `n${index}`)
+
+    postNote('root', 'a', 'contract updated', { kind: 'interface', key: 'contract' })
+    for (let index = 0; index < 5; index += 1) postNote('root', 'a', `m${index}`)
+
+    const board = readTeamBoard({ teamID: 'root', isLive: liveAlways })
+
+    expect(board).toContain(`#${contract.id} [interface] a: contract updated`)
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, id: contract.id })).toContain(
+      'contract updated',
+    )
   })
 
   test('a completed entry is hidden from the leader but visible to siblings and readable', () => {
