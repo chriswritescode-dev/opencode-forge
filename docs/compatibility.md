@@ -35,7 +35,18 @@ Forge requires OpenCode `>=2.4.0` (`engines.opencode`) and is verified against `
 
 ## Reproducing the probes
 
-All probes run outside the repository. Command-line `--standalone` keeps every server private to the probe, and an isolated `HOME`/XDG tree keeps the real profile untouched.
+The full suite runs automatically in an isolated profile, without touching the real OpenCode profile or repository pins:
+
+```bash
+pnpm verify:opencode            # latest OpenCode
+pnpm verify:opencode 2.4.4      # a specific version
+pnpm verify:opencode --bin /path/to/opencode
+pnpm verify:opencode 2.4.4 --skip-types --skip-tui
+```
+
+It resolves the CLI binary, builds Forge, typechecks against the target `@opencode/*` types, loads the server and TUI plugins, exercises the `loop-status` Code Mode tool, and checks the event stream. `--skip-build` reuses the current `dist`, and `--keep-temp` leaves the probe directory for inspection.
+
+The manual equivalents below run outside the repository. Command-line `--standalone` keeps every server private to the probe, and an isolated `HOME`/XDG tree keeps the real profile untouched.
 
 ```bash
 export PROBE=$(mktemp -d -p "${TMPDIR:-/tmp}" forge-probe-XXXX)
