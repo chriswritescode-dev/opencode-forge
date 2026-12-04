@@ -11,6 +11,7 @@ export type TeamEntryKind = (typeof TEAM_ENTRY_KINDS)[number]
 export const TEAM_ENTRY_TEXT_MAX_LENGTH = 500
 export const TEAM_ENTRY_DETAILS_MAX_LENGTH = 4000
 export const TEAM_ENTRY_MAX_FILES = 20
+export const TEAM_TOOL_NAMES = ['team-note', 'team-read'] as const
 
 export interface TeamMember {
   sessionID: string
@@ -31,6 +32,7 @@ export interface TeamEvent {
   entryId?: number
   entryKind?: TeamEntryKind
   hasDetails?: boolean
+  files?: string[]
 }
 
 export interface TeamEntry {
@@ -506,6 +508,7 @@ export function postNote(
     entryKind: entry.kind,
   }
   if (entry.details !== undefined) noteEvent.hasDetails = true
+  if (entry.files !== undefined) noteEvent.files = entry.files
   appendEvent(team, noteEvent)
   return entry
 }
@@ -556,6 +559,13 @@ export function teamMemberLabel(teamID: string, sessionID: string): string {
   return title === '' ? sessionID : title
 }
 
+function formatFilesTag(files: ReadonlyArray<string> | undefined): string {
+  if (!files || files.length === 0) return ''
+  const shown = files.slice(0, 3).join(', ')
+  const more = files.length > 3 ? `, +${files.length - 3} more` : ''
+  return ` (files: ${shown}${more})`
+}
+
 export function formatTeamEvents(
   teamID: string,
   events: ReadonlyArray<TeamEvent>,
@@ -574,7 +584,8 @@ export function formatTeamEvents(
       event.entryKind !== undefined && event.entryKind !== 'note' ? `[${event.entryKind}] ` : ''
     const detailHint =
       event.hasDetails && event.entryId !== undefined ? ` (team-read id=${event.entryId})` : ''
-    return `- ${idPrefix}${kindTag}${label}: ${event.text}${detailHint}`
+    const filesTag = formatFilesTag(event.files)
+    return `- ${idPrefix}${kindTag}${label}: ${event.text}${filesTag}${detailHint}`
   })
   const freed = freedFiles.map(
     (file) => `- ${file.display} is free now: read it again, then retry your edit`,
@@ -756,8 +767,9 @@ export function formatTeamStartupContext(input: {
       for (const entry of recent) {
         const kindTag = entry.kind === 'note' ? '' : `[${entry.kind}] `
         const detailHint = entry.details !== undefined ? ` (team-read id=${entry.id})` : ''
+        const filesTag = formatFilesTag(entry.files)
         lines.push(
-          `- #${entry.id} ${kindTag}${teamMemberLabel(input.teamID, entry.sessionID)}: ${entry.text}${detailHint}`,
+          `- #${entry.id} ${kindTag}${teamMemberLabel(input.teamID, entry.sessionID)}: ${entry.text}${filesTag}${detailHint}`,
         )
       }
     }

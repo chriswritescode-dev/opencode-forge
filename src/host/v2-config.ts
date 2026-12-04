@@ -3,6 +3,7 @@ import { z } from 'zod'
 import type { AgentConfig } from '../agents'
 import { DEFAULT_AGENT, USER_REPLACEABLE_AGENTS, type PluginCommand } from '../config'
 import { toV2PermissionMap } from '../client/v2-adapter'
+import { TEAM_TOOL_NAMES } from '../services/team-board'
 import { parseModelString } from '../utils/model-fallback'
 import type { ForgeCore } from './forge-core'
 
@@ -100,6 +101,14 @@ export function registerForgeAgentsV2(
         continue
       }
       editor.update(id, (agent) => applyV2AgentConfig(agent, cfg))
+    }
+    if (editor.get('explore') !== undefined) {
+      editor.update('explore', (agent) => {
+        agent.permissions.push(
+          ...TEAM_TOOL_NAMES.map((action) => ({ action, resource: '*', effect: 'allow' as const })),
+          { action: 'execute', resource: '*', effect: 'allow' as const },
+        )
+      })
     }
     editor.default(DEFAULT_AGENT)
   })

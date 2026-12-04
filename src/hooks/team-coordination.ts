@@ -216,8 +216,6 @@ export function createTeamEventHook(
       }
       if (headline === '') {
         headline = editedFiles.length > 0 ? `Edited ${editedFiles.slice(0, 5).join(', ')}` : 'Completed'
-      } else if (editedFiles.length > 0) {
-        headline += ` (edited: ${editedFiles.slice(0, 3).join(', ')}${editedFiles.length > 3 ? `, +${editedFiles.length - 3} more` : ''})`
       }
 
       const noteOptions: PostNoteOptions = {

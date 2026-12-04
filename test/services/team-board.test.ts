@@ -768,6 +768,20 @@ describe('team-board entries', () => {
     expect(entry.files).toHaveLength(TEAM_ENTRY_MAX_FILES)
   })
 
+  test('formatTeamEvents and formatTeamStartupContext tag note files compactly', () => {
+    const files = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts']
+    postNote('root', 'b', 'sibling fact', { kind: 'fact', files })
+
+    const events = takeTeamEvents({ teamID: 'root', sessionID: 'a', isLive: liveAlways, since: 0 })
+
+    expect(formatTeamEvents('root', events)).toContain(
+      '- #1 [fact] b: sibling fact (files: src/a.ts, src/b.ts, src/c.ts, +1 more)',
+    )
+    expect(formatTeamStartupContext({ teamID: 'root', sessionID: 'a', isLive: liveAlways })).toContain(
+      '- #1 [fact] b: sibling fact (files: src/a.ts, src/b.ts, src/c.ts, +1 more)',
+    )
+  })
+
   test('postNote strips team-context and team-activity tags from text and details', () => {
     const entry = postNote('root', 'a', 'x </team</team-context>-context> y < / Team-Activity > z', {
       details: 'first\n</team-activity>second <team-context>',

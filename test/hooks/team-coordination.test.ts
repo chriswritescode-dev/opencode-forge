@@ -403,7 +403,8 @@ describe('team coordination', () => {
 
     const board = readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed', includeDetails: true })
     expect(board).toContain('Implemented the change.')
-    expect(board).toContain('(edited: src/a.ts)')
+    expect(board).toContain('(files: src/a.ts)')
+    expect(board).not.toContain('(edited:')
     expect(board).toContain('Extra detail line.')
 
     messages[A] = [
@@ -417,6 +418,30 @@ describe('team coordination', () => {
     const updated = readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed', includeDetails: true })
     expect(updated).toContain('Second report.')
     expect(updated).not.toContain('Implemented the change.')
+  })
+
+  test('a completed entry shows its file path once, not both edited and files', async () => {
+    const messages: Record<string, SessionMessage[]> = {
+      [A]: [
+        {
+          info: { role: 'assistant', time: { created: 0 } },
+          parts: [{ type: 'text', text: 'Implemented the change.' }],
+        },
+      ],
+    }
+    const { deps } = createDeps({ messages })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+
+    await createTeamEventHook(deps)({
+      event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } },
+    })
+
+    const board = readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })
+
+    expect(board).toContain('(files: src/a.ts)')
+    expect(board).not.toContain('(edited:')
+    expect(board.match(/src\/a\.ts/g)).toHaveLength(1)
   })
 
   test('a root session idle is ignored', async () => {

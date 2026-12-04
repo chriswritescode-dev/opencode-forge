@@ -130,6 +130,40 @@ describe('registerForgeAgentsV2', () => {
     }
     expect(defaultAgent.id).toBe('code')
   })
+
+  test('allows an existing explore subagent to use the team tools and execute', async () => {
+    const { ctx, agents } = createFakeV2Context()
+    agents.push({
+      id: 'explore',
+      info: {
+        id: 'explore',
+        name: 'explore',
+        mode: 'subagent',
+        hidden: false,
+        request: { settings: {}, headers: {}, body: {} },
+        permissions: [],
+      },
+    })
+
+    await registerForgeAgentsV2(ctx, {})
+
+    const explore = agents.find((agent) => agent.id === 'explore')
+    expect(permissionsOf(explore!)).toEqual(
+      expect.arrayContaining([
+        { action: 'team-note', resource: '*', effect: 'allow' },
+        { action: 'team-read', resource: '*', effect: 'allow' },
+        { action: 'execute', resource: '*', effect: 'allow' },
+      ]),
+    )
+  })
+
+  test('does not create an explore agent when none exists', async () => {
+    const { ctx, agents } = createFakeV2Context()
+
+    await registerForgeAgentsV2(ctx, {})
+
+    expect(agents.find((agent) => agent.id === 'explore')).toBeUndefined()
+  })
 })
 
 describe('registerForgeAgentsV2 replaceable agents', () => {

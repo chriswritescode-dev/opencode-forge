@@ -1,6 +1,7 @@
 import type { Plugin } from '@opencode/plugin'
 import { LOOP_PHASE_TOOL_NAMES } from '../constants/loop'
 import { canonicalizePath } from '../sandbox/path'
+import { TEAM_TOOL_NAMES } from '../services/team-board'
 import { createToolManifest } from '../tools'
 import { tool, type ToolDefinition } from '../tools/tool'
 import { processShared } from '../utils/process-shared'
@@ -46,11 +47,9 @@ function formatIssues(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; 
     .join('\n')
 }
 
-const TEAM_TOOL_NAMES: ReadonlySet<string> = new Set(['team-note', 'team-read'])
-
 function toolOptions(name: string) {
   if (LOOP_PHASE_TOOL_NAMES.some((phaseName) => phaseName === name)) return { codemode: false as const }
-  if (TEAM_TOOL_NAMES.has(name)) return { codemode: true as const }
+  if (TEAM_TOOL_NAMES.some((teamTool) => teamTool === name)) return { codemode: true as const }
   return { codemode: { pinned: true } }
 }
 
