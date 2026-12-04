@@ -32,8 +32,10 @@ export type ForgeHooksV2Core = Pick<
   | 'toolAfter'
   | 'teamNotices'
   | 'teamToolFailed'
+  | 'teamToolCompleted'
   | 'chatMessage'
   | 'syncSandboxInstructions'
+  | 'syncTeamInstructions'
   | 'compacting'
   | 'architectReminderFor'
   | 'systemAddendumFor'
@@ -296,6 +298,7 @@ export async function registerForgeHooksV2(
     const metadata = event.result.metadata ?? {}
     const output = { title: '', output: text, metadata }
     await core.toolAfter(input, output)
+    await core.teamToolCompleted(input)
     if (output.output !== text || output.metadata !== metadata) {
       event.result = {
         ...event.result,
@@ -348,6 +351,7 @@ export async function registerForgeHooksV2(
       { message: {}, parts: [{ type: 'text', text: event.prompt.text }] },
     )
     await core.syncSandboxInstructions(event.sessionID, instructionEntries)
+    await core.syncTeamInstructions(event.sessionID, instructionEntries)
   })
 
   await ctx.session.hook('context', async (event) => {
@@ -359,6 +363,7 @@ export async function registerForgeHooksV2(
     }
 
     await core.syncSandboxInstructions(event.sessionID, instructionEntries)
+    await core.syncTeamInstructions(event.sessionID, instructionEntries)
 
     const reminder = core.architectReminderFor(event.agent)
     if (!reminder) return

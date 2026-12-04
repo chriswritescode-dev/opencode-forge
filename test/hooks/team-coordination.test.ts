@@ -2,11 +2,29 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import type { Session, SessionStatus } from '../../src/client/port'
+import type { Session, SessionMessage, SessionStatus } from '../../src/client/port'
+import { FORGE_EVENT_TYPES } from '../../src/host/v2-events'
 import { resolveToolPath } from '../../src/hooks/sandbox-tools'
-import { createTeamNoticeProvider, createTeamToolBeforeHook } from '../../src/hooks/team-coordination'
+import {
+  createTeamEventHook,
+  createTeamInstructionsSync,
+  createTeamNoticeProvider,
+  createTeamToolAfterHook,
+  createTeamToolBeforeHook,
+  TEAM_INSTRUCTION_KEY,
+} from '../../src/hooks/team-coordination'
 import type { ToolArgs } from '../../src/hooks/tool-hook-types'
-import { foreignClaimOwners, postNote, releaseFailedClaims, resetTeamBoard } from '../../src/services/team-board'
+import {
+  foreignClaimOwners,
+  hasTeam,
+  hasTeamContextSeeded,
+  hasUnseenTeamEvents,
+  markTeamContextSeeded,
+  postNote,
+  readTeamBoard,
+  releaseFailedClaims,
+  resetTeamBoard,
+} from '../../src/services/team-board'
 import { createFakeForgeClient } from '../helpers/fake-client'
 import { createMockLogger } from '../helpers/logger'
 
@@ -45,6 +63,8 @@ describe('team coordination', () => {
     statusImpl?: () => Promise<SessionStatus>
     createdAt?: Record<string, number>
     getSessionDirectory?: (sessionID: string) => Promise<string | null>
+    extraSessions?: Session[]
+    messages?: Record<string, SessionMessage[]>
   } = {}) {
     const createdAt = options.createdAt ?? {}
     const sessionFor = (id: string, overrides: Partial<Session> = {}): Session =>
@@ -57,20 +77,26 @@ describe('team coordination', () => {
       [A, sessionFor(A, { title: 'Alice', parentID: ROOT })],
       [B, sessionFor(B, { title: 'Bob', parentID: ROOT })],
     ])
+    for (const session of options.extraSessions ?? []) sessions.set(session.id, session)
     const get = vi.fn(async (params: { sessionID: string }) => {
       const session = sessions.get(params.sessionID)
       if (!session) throw new Error('not found')
       return session
     })
     const status = vi.fn(options.statusImpl ?? (async () => options.statuses ?? {}))
-    const { client } = createFakeForgeClient({ session: { get, status } })
+    const messages = vi.fn(async (params: { sessionID: string }) => options.messages?.[params.sessionID] ?? [])
+    const { client } = createFakeForgeClient({ session: { get, status, messages } })
     const logger = createMockLogger()
     const getSessionDirectory = options.getSessionDirectory ?? (async () => directory)
-    return { deps: { client, logger, getSessionDirectory }, get, status, logger }
+    return { deps: { client, logger, getSessionDirectory }, get, status, messages, logger }
   }
 
   function input(tool: string, sessionID: string, args: ToolArgs) {
     return { tool, sessionID, callID: 'call_1' }
+  }
+
+  function afterInput(tool: string, sessionID: string, args: ToolArgs) {
+    return { tool, sessionID, callID: 'call_1', args }
   }
 
   function key(path: string): string {
@@ -317,5 +343,178 @@ describe('team coordination', () => {
       idleHook(input('edit', B, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
     ).resolves.toBeUndefined()
     expect(foreignClaimOwners(ROOT, A, [key('src/a.ts')])).toEqual([B])
+  })
+
+  test('a nested subagent shares the root team claims of its parent', async () => {
+    const C = 'ses_c'
+    const { deps } = createDeps({
+      statuses: { [A]: { type: 'busy' } },
+      extraSessions: [sessionInfo(directory, C, { title: 'Carol', parentID: A })],
+    })
+    const hook = createTeamToolBeforeHook(deps)
+
+    await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+
+    await expect(
+      hook(input('edit', C, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
+    ).rejects.toThrow(/Alice is editing it/)
+    expect(foreignClaimOwners(ROOT, C, [key('src/a.ts')])).toEqual([A])
+  })
+
+  test('a sibling edit after a read produces a stale-read notice even when the editor is idle', async () => {
+    const { deps } = createDeps({ statuses: { [A]: { type: 'idle' } } })
+    const afterHook = createTeamToolAfterHook(deps)
+    const provider = createTeamNoticeProvider(deps)
+
+    await afterHook(afterInput('read', B, { path: 'src/a.ts' }))
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
+
+    const notice = await provider(B)
+    expect(notice).toContain('src/a.ts was edited by Alice since you read it')
+
+    await afterHook(afterInput('read', B, { path: 'src/a.ts' }))
+    expect(await provider(B)).toBeNull()
+  })
+
+  test('a solo root session read does not create a team', async () => {
+    const { deps } = createDeps()
+    const afterHook = createTeamToolAfterHook(deps)
+
+    await afterHook(afterInput('read', ROOT, { path: 'src/a.ts' }))
+
+    expect(hasTeam(ROOT)).toBe(false)
+  })
+
+  test('a child session idle publishes a completed entry with headline, files, and details', async () => {
+    const messages: Record<string, SessionMessage[]> = {
+      [A]: [
+        {
+          info: { role: 'assistant', time: { created: 0 } },
+          parts: [{ type: 'text', text: 'Implemented the change.\nExtra detail line.' }],
+        },
+      ],
+    }
+    const { deps } = createDeps({ messages })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+
+    const eventHook = createTeamEventHook(deps)
+    await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } } })
+
+    const board = readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed', includeDetails: true })
+    expect(board).toContain('Implemented the change.')
+    expect(board).toContain('(edited: src/a.ts)')
+    expect(board).toContain('Extra detail line.')
+
+    messages[A] = [
+      {
+        info: { role: 'assistant', time: { created: 0 } },
+        parts: [{ type: 'text', text: 'Second report.' }],
+      },
+    ]
+    await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } } })
+
+    const updated = readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed', includeDetails: true })
+    expect(updated).toContain('Second report.')
+    expect(updated).not.toContain('Implemented the change.')
+  })
+
+  test('a root session idle is ignored', async () => {
+    const messages: Record<string, SessionMessage[]> = {
+      [ROOT]: [{ info: { role: 'assistant', time: { created: 0 } }, parts: [{ type: 'text', text: 'done' }] }],
+    }
+    const { deps } = createDeps({ messages })
+    const eventHook = createTeamEventHook(deps)
+
+    await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: ROOT } } })
+
+    expect(readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })).toContain(
+      'No matching team board entries',
+    )
+  })
+
+  test('a child idle with no text and no edits posts nothing', async () => {
+    const { deps } = createDeps({ messages: { [A]: [] } })
+    const eventHook = createTeamEventHook(deps)
+
+    await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } } })
+
+    expect(readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })).toContain(
+      'No matching team board entries',
+    )
+  })
+
+  test('session.deleted forgets the session team state', async () => {
+    const { deps } = createDeps()
+    const eventHook = createTeamEventHook(deps)
+
+    markTeamContextSeeded(A)
+    await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionDeleted, properties: { sessionID: A } } })
+
+    expect(hasTeamContextSeeded(A)).toBe(false)
+  })
+
+  test('a child session gets one startup team-context entry and the cursor advances', async () => {
+    const { deps } = createDeps({ statuses: { [A]: { type: 'busy' } } })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    postNote(ROOT, A, 'shared finding')
+    expect(hasUnseenTeamEvents(ROOT, B)).toBe(true)
+
+    const puts: Array<{ sessionID: string; key: string; value: string }> = []
+    const entries = {
+      list: async () => [] as Array<{ key: string; value: unknown }>,
+      put: async (value: { sessionID: string; key: string; value: string }) => {
+        puts.push(value)
+      },
+    }
+    const sync = createTeamInstructionsSync(deps)
+
+    await sync(B, entries)
+
+    expect(puts).toHaveLength(1)
+    expect(puts[0]!.key).toBe(TEAM_INSTRUCTION_KEY)
+    expect(puts[0]!.value).toContain('<team-context>')
+    expect(puts[0]!.value).toContain('editing src/a.ts')
+    expect(puts[0]!.value).toContain('shared finding')
+    expect(hasUnseenTeamEvents(ROOT, B)).toBe(false)
+
+    await sync(B, entries)
+
+    expect(puts).toHaveLength(1)
+  })
+
+  test('a root session writes no team-context entry and marks itself seeded', async () => {
+    const { deps } = createDeps()
+    const puts: Array<{ sessionID: string; key: string; value: string }> = []
+    const entries = {
+      list: async () => [] as Array<{ key: string; value: unknown }>,
+      put: async (value: { sessionID: string; key: string; value: string }) => {
+        puts.push(value)
+      },
+    }
+    const sync = createTeamInstructionsSync(deps)
+
+    await sync(ROOT, entries)
+
+    expect(puts).toHaveLength(0)
+    expect(hasTeamContextSeeded(ROOT)).toBe(true)
+  })
+
+  test('a pre-existing forge-team entry is not overwritten', async () => {
+    const { deps } = createDeps()
+    const puts: Array<{ sessionID: string; key: string; value: string }> = []
+    const entries = {
+      list: async () => [{ key: TEAM_INSTRUCTION_KEY, value: 'existing' }],
+      put: async (value: { sessionID: string; key: string; value: string }) => {
+        puts.push(value)
+      },
+    }
+    const sync = createTeamInstructionsSync(deps)
+
+    await sync(B, entries)
+
+    expect(puts).toHaveLength(0)
+    expect(hasTeamContextSeeded(B)).toBe(true)
   })
 })

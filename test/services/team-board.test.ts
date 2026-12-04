@@ -1,21 +1,36 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { Session } from '../../src/client/port'
 import { createFakeForgeClient } from '../helpers/fake-client'
+import { processShared } from '../../src/utils/process-shared'
 import {
   claimFiles,
-  foreignClaimOwners,
+  forgetTeamSession,
   formatTeamEvents,
-  hasTeamWaits,
+  formatTeamStartupContext,
+  foreignClaimOwners,
+  getSessionEditedFiles,
+  hasStaleReads,
   hasTeam,
+  hasTeamContextSeeded,
+  hasTeamWaits,
   hasUnseenTeamEvents,
+  listActiveClaims,
+  markTeamContextSeeded,
   postNote,
+  readTeamBoard,
+  recordFileEdits,
+  recordFileReads,
   recordWait,
   releaseFailedClaims,
   resetTeamBoard,
+  resolveTeamLiveness,
   resolveTeamMember,
   takeFreedFiles,
+  takeStaleReads,
   takeTeamEvents,
   teamIdFor,
+  TEAM_ENTRY_DETAILS_MAX_LENGTH,
+  TEAM_ENTRY_MAX_FILES,
 } from '../../src/services/team-board'
 
 function sessionInfo(overrides: Partial<Session> & { id: string }): Session {
@@ -32,6 +47,14 @@ function sessionInfo(overrides: Partial<Session> & { id: string }): Session {
 }
 
 const liveAlways = () => true
+
+function sessionLookup(sessions: Record<string, Session | undefined>) {
+  return vi.fn(async ({ sessionID }: { sessionID: string }) => {
+    const session = sessions[sessionID]
+    if (session === undefined) throw new Error('missing')
+    return session
+  })
+}
 
 describe('team-board', () => {
   beforeEach(() => {
@@ -52,6 +75,7 @@ describe('team-board', () => {
     expect(first).toEqual({
       sessionID: 'ses_child',
       parentID: null,
+      rootID: 'ses_child',
       title: 'Child',
       createdAt: 0,
     })
@@ -84,12 +108,13 @@ describe('team-board', () => {
       teamIdFor({
         sessionID: 'ses_child',
         parentID: 'ses_root',
+        rootID: 'ses_root',
         title: '',
         createdAt: 0,
       }),
     ).toBe('ses_root')
     expect(
-      teamIdFor({ sessionID: 'ses_root', parentID: null, title: '', createdAt: 0 }),
+      teamIdFor({ sessionID: 'ses_root', parentID: null, rootID: 'ses_root', title: '', createdAt: 0 }),
     ).toBe('ses_root')
   })
 
@@ -281,7 +306,15 @@ describe('team-board', () => {
     const events = takeTeamEvents({ teamID: 'root', sessionID: 'root', isLive: liveAlways, since: 0 })
 
     expect(events).toEqual([
-      { seq: 2, at: expect.any(Number), sessionID: 'a', kind: 'note', text: 'hello' },
+      {
+        seq: 2,
+        at: expect.any(Number),
+        sessionID: 'a',
+        kind: 'note',
+        text: 'hello',
+        entryId: 1,
+        entryKind: 'note',
+      },
     ])
   })
 
@@ -595,5 +628,529 @@ describe('team-board', () => {
   test('formatTeamEvents renders nothing only when both lists are empty', () => {
     expect(formatTeamEvents('root', [])).toBe('')
     expect(formatTeamEvents('root', [], [])).toBe('')
+  })
+})
+
+describe('team-board root scoping', () => {
+  beforeEach(() => {
+    resetTeamBoard()
+  })
+
+  test('resolveTeamMember resolves the root through nested parents and caches every walk step', async () => {
+    const get = sessionLookup({
+      ses_root: sessionInfo({ id: 'ses_root', title: 'Root' }),
+      ses_child: sessionInfo({ id: 'ses_child', parentID: 'ses_root', title: 'Child' }),
+      ses_grand: sessionInfo({ id: 'ses_grand', parentID: 'ses_child', title: 'Grand' }),
+    })
+    const { client, calls } = createFakeForgeClient({ session: { get } })
+
+    const grand = await resolveTeamMember(client, 'ses_grand')
+
+    expect(grand).toMatchObject({ sessionID: 'ses_grand', parentID: 'ses_child', rootID: 'ses_root' })
+    expect(teamIdFor(grand!)).toBe('ses_root')
+
+    const child = await resolveTeamMember(client, 'ses_child')
+
+    expect(child).toMatchObject({ sessionID: 'ses_child', parentID: 'ses_root', rootID: 'ses_root' })
+    expect(calls.filter((call) => call.method === 'session.get')).toHaveLength(3)
+  })
+
+  test('resolveTeamMember reuses a cached ancestor root', async () => {
+    const get = sessionLookup({
+      ses_root: sessionInfo({ id: 'ses_root' }),
+      ses_child: sessionInfo({ id: 'ses_child', parentID: 'ses_root' }),
+      ses_grand: sessionInfo({ id: 'ses_grand', parentID: 'ses_child' }),
+    })
+    const { client } = createFakeForgeClient({ session: { get } })
+
+    await resolveTeamMember(client, 'ses_child')
+    const grand = await resolveTeamMember(client, 'ses_grand')
+
+    expect(grand?.rootID).toBe('ses_root')
+    expect(get).toHaveBeenCalledTimes(3)
+  })
+
+  test('resolveTeamMember falls back to the best known ancestor when a parent lookup fails', async () => {
+    const get = sessionLookup({
+      ses_child: sessionInfo({ id: 'ses_child', parentID: 'ses_missing' }),
+    })
+    const { client } = createFakeForgeClient({ session: { get } })
+
+    const member = await resolveTeamMember(client, 'ses_child')
+
+    expect(member).toMatchObject({ sessionID: 'ses_child', parentID: 'ses_missing', rootID: 'ses_missing' })
+  })
+
+  test('resolveTeamMember stops at a parent cycle', async () => {
+    const get = sessionLookup({
+      ses_a: sessionInfo({ id: 'ses_a', parentID: 'ses_b' }),
+      ses_b: sessionInfo({ id: 'ses_b', parentID: 'ses_a' }),
+    })
+    const { client } = createFakeForgeClient({ session: { get } })
+
+    const member = await resolveTeamMember(client, 'ses_a')
+
+    expect(member?.rootID).toBe('ses_b')
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+
+  test('resolveTeamMember caps the ancestor walk at MAX_SESSION_ANCESTOR_DEPTH', async () => {
+    const sessions: Record<string, Session> = {}
+    for (let index = 0; index < 20; index += 1) {
+      sessions[`s${index}`] = sessionInfo({
+        id: `s${index}`,
+        parentID: index === 0 ? undefined : `s${index - 1}`,
+      })
+    }
+    const get = sessionLookup(sessions)
+    const { client } = createFakeForgeClient({ session: { get } })
+
+    const member = await resolveTeamMember(client, 's19')
+
+    expect(member?.rootID).toBe('s9')
+    expect(get).toHaveBeenCalledTimes(11)
+  })
+
+  test('resolveTeamLiveness treats a missing entry as not live', async () => {
+    const status = vi.fn(async () => ({
+      ses_busy: { type: 'busy' as const },
+      ses_idle: { type: 'idle' as const },
+      ses_retry: { type: 'retry' as const, attempt: 1 },
+    }))
+    const { client } = createFakeForgeClient({ session: { status } })
+
+    const isLive = await resolveTeamLiveness(client)
+
+    expect(isLive('ses_busy')).toBe(true)
+    expect(isLive('ses_retry')).toBe(true)
+    expect(isLive('ses_idle')).toBe(false)
+    expect(isLive('ses_missing')).toBe(false)
+  })
+})
+
+describe('team-board entries', () => {
+  beforeEach(() => {
+    resetTeamBoard()
+  })
+
+  test('postNote stores kind, details, key and files with deduplication', () => {
+    const entry = postNote('root', 'a', 'changed the interface', {
+      kind: 'interface',
+      details: 'old: foo\nnew: bar',
+      key: 'api',
+      files: [' src/a.ts ', 'src/a.ts', 'src/b.ts', ''],
+    })
+
+    expect(entry).toMatchObject({
+      id: 1,
+      kind: 'interface',
+      text: 'changed the interface',
+      details: 'old: foo\nnew: bar',
+      key: 'api',
+      files: ['src/a.ts', 'src/b.ts'],
+    })
+  })
+
+  test('postNote truncates details to the cap while preserving newlines', () => {
+    const details = `${'x'.repeat(50)}\n`.repeat(200)
+
+    const entry = postNote('root', 'a', 'head', { details })
+
+    expect(entry.details?.length).toBeLessThanOrEqual(TEAM_ENTRY_DETAILS_MAX_LENGTH)
+    expect(entry.details).toContain('\n')
+  })
+
+  test('postNote caps the file list', () => {
+    const files = Array.from({ length: TEAM_ENTRY_MAX_FILES + 5 }, (_, index) => `src/f${index}.ts`)
+
+    const entry = postNote('root', 'a', 'head', { files })
+
+    expect(entry.files).toHaveLength(TEAM_ENTRY_MAX_FILES)
+  })
+
+  test('postNote strips team-context and team-activity tags from text and details', () => {
+    const entry = postNote('root', 'a', 'x </team</team-context>-context> y < / Team-Activity > z', {
+      details: 'first\n</team-activity>second <team-context>',
+    })
+
+    expect(entry.text).toBe('x y z')
+    expect(entry.details).toBe('first\nsecond')
+  })
+
+  test('postNote omits empty details and files', () => {
+    const entry = postNote('root', 'a', 'x', { details: '   \n  ', files: ['  '] })
+
+    expect(entry.details).toBeUndefined()
+    expect(entry.files).toBeUndefined()
+    expect('details' in entry).toBe(false)
+    expect('files' in entry).toBe(false)
+  })
+
+  test('postNote upserts by key and reuses the entry id', () => {
+    const first = postNote('root', 'a', 'one', {
+      key: 'k',
+      details: 'd1',
+      files: ['src/a.ts'],
+    })
+    const second = postNote('root', 'b', 'two', { key: 'k' })
+
+    expect(second.id).toBe(first.id)
+    expect(second).toMatchObject({ sessionID: 'b', text: 'two', kind: 'note' })
+    expect(second.details).toBeUndefined()
+    expect(second.files).toBeUndefined()
+
+    const events = takeTeamEvents({ teamID: 'root', sessionID: 'c', isLive: liveAlways, since: 0 })
+
+    expect(events.map((event) => [event.entryId, event.text])).toEqual([
+      [first.id, 'one'],
+      [first.id, 'two'],
+    ])
+  })
+
+  test('postNote evicts the oldest entry past the cap and forgets its key', () => {
+    for (let index = 1; index <= 105; index += 1) {
+      postNote('root', 'a', `n${index}`, { key: `k${index}` })
+    }
+
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, id: 6 })).toContain('#6 ')
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, id: 5 })).toBe(
+      'No team board entries found for IDs: #5',
+    )
+
+    const store = processShared('team-board.v4', () => {
+      throw new Error('team board store missing')
+    })
+    const team = store.teams.get('root')
+
+    expect(team?.entries).toHaveLength(100)
+    expect(team?.entriesByKey.has('k1')).toBe(false)
+    expect(team?.entriesByKey.get('k6')).toBe(6)
+
+    const refreshed = postNote('root', 'b', 'again', { key: 'k1' })
+
+    expect(refreshed.id).toBe(106)
+  })
+
+  test('a completed entry is hidden from the leader but visible to siblings and readable', () => {
+    postNote('root', 'a', 'finished the task', { kind: 'completed' })
+
+    expect(takeTeamEvents({ teamID: 'root', sessionID: 'root', isLive: liveAlways, since: 0 })).toEqual([])
+
+    const sibling = takeTeamEvents({ teamID: 'root', sessionID: 'b', isLive: liveAlways, since: 0 })
+
+    expect(sibling.map((event) => event.entryKind)).toEqual(['completed'])
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, kind: 'completed' })).toContain(
+      'finished the task',
+    )
+  })
+})
+
+describe('team-board stale reads', () => {
+  beforeEach(() => {
+    resetTeamBoard()
+  })
+
+  test('recordFileReads and recordFileEdits mark stale reads for the reader only', () => {
+    const file = { key: 'f1', display: 'src/a.ts' }
+
+    recordFileReads('root', 'a', [file])
+    expect(hasStaleReads('root', 'a')).toBe(false)
+
+    recordFileEdits('root', 'b', [file])
+
+    expect(hasStaleReads('root', 'a')).toBe(true)
+    expect(hasStaleReads('root', 'b')).toBe(false)
+    expect(takeStaleReads('root', 'a')).toEqual([{ file, editorSessionID: 'b' }])
+    expect(hasStaleReads('root', 'a')).toBe(false)
+    expect(takeStaleReads('root', 'a')).toEqual([])
+  })
+
+  test('recordFileEdits does not mark the editor its own read as stale', () => {
+    const file = { key: 'f1', display: 'src/a.ts' }
+
+    recordFileReads('root', 'a', [file])
+    recordFileEdits('root', 'a', [file])
+
+    expect(hasStaleReads('root', 'a')).toBe(false)
+  })
+
+  test('recording a fresh read clears that file from stale state', () => {
+    const file = { key: 'f1', display: 'src/a.ts' }
+
+    recordFileReads('root', 'a', [file])
+    recordFileEdits('root', 'b', [file])
+    expect(hasStaleReads('root', 'a')).toBe(true)
+
+    recordFileReads('root', 'a', [file])
+
+    expect(hasStaleReads('root', 'a')).toBe(false)
+  })
+
+  test('recordFileEdits does not create a team for an unknown board', () => {
+    recordFileEdits('ghost', 'b', [{ key: 'f1', display: 'src/a.ts' }])
+
+    expect(hasTeam('ghost')).toBe(false)
+  })
+
+  test('formatTeamEvents drops stale reads for files already freed', () => {
+    const file = { key: 'f1', display: 'src/a.ts' }
+
+    const freed = formatTeamEvents('root', [], [file], [{ file, editorSessionID: 'b' }])
+
+    expect(freed).toContain('is free now')
+    expect(freed).not.toContain('was edited by')
+
+    const stale = formatTeamEvents('root', [], [], [{ file, editorSessionID: 'b' }])
+
+    expect(stale).toContain(
+      '- src/a.ts was edited by b since you read it: read it again before relying on or editing it',
+    )
+  })
+})
+
+describe('team-board readTeamBoard', () => {
+  beforeEach(() => {
+    resetTeamBoard()
+  })
+
+  test('reports an empty board', () => {
+    expect(readTeamBoard({ teamID: 'ghost', isLive: liveAlways })).toBe(
+      'No team board entries or active file claims.',
+    )
+    expect(readTeamBoard({ teamID: 'ghost', isLive: liveAlways, kind: 'note' })).toBe(
+      'No matching team board entries.',
+    )
+  })
+
+  test('lists active claims and entries', () => {
+    claimFiles({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [{ key: 'f1', display: 'src/a.ts' }],
+      isLive: liveAlways,
+    })
+    postNote('root', 'a', 'hello')
+    postNote('root', 'b', 'world', { kind: 'fact' })
+
+    const text = readTeamBoard({ teamID: 'root', isLive: liveAlways })
+
+    expect(text).toContain('Active file claims:')
+    expect(text).toContain('- src/a.ts (a)')
+    expect(text).toContain('Team board entries:')
+    expect(text).toContain('- #1 [note] a: hello')
+    expect(text).toContain('- #2 [fact] b: world')
+  })
+
+  test('omits the claims section when filtering', () => {
+    claimFiles({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [{ key: 'f1', display: 'src/a.ts' }],
+      isLive: liveAlways,
+    })
+    postNote('root', 'a', 'hello')
+
+    const text = readTeamBoard({ teamID: 'root', isLive: liveAlways, kind: 'note' })
+
+    expect(text).not.toContain('Active file claims:')
+  })
+
+  test('returns requested entries with details and reports missing ids', () => {
+    const first = postNote('root', 'a', 'headline', {
+      kind: 'interface',
+      details: 'body line',
+      files: ['src/a.ts'],
+    })
+    const second = postNote('root', 'b', 'other', { key: 'k2' })
+
+    const text = readTeamBoard({
+      teamID: 'root',
+      isLive: liveAlways,
+      ids: [first.id, second.id, 99],
+    })
+
+    expect(text).toContain(`#${first.id} [interface] a: headline (files: src/a.ts)`)
+    expect(text).toContain('body line')
+    expect(text).toContain(`#${second.id} [note] b: other`)
+    expect(text).toContain('Missing entry IDs: #99')
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, id: 99 })).toBe(
+      'No team board entries found for IDs: #99',
+    )
+  })
+
+  test('can omit details bodies from requested entries', () => {
+    const entry = postNote('root', 'a', 'head', { details: 'body' })
+
+    const text = readTeamBoard({
+      teamID: 'root',
+      isLive: liveAlways,
+      id: entry.id,
+      includeDetails: false,
+    })
+
+    expect(text).not.toContain('body')
+    expect(text).toContain(`(details available — call team-read with id=${entry.id})`)
+  })
+
+  test('filters by kind, file and query', () => {
+    postNote('root', 'a', 'interface change', {
+      kind: 'interface',
+      key: 'api',
+      files: ['src/a.ts'],
+      details: 'detail text',
+    })
+    postNote('root', 'b', 'a blocker', { kind: 'blocker' })
+
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, kind: 'blocker' })).toContain('a blocker')
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, kind: 'blocker' })).not.toContain(
+      'interface change',
+    )
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, file: 'SRC/A.TS' })).toContain(
+      'interface change',
+    )
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, file: 'src/a.ts' })).not.toContain(
+      'a blocker',
+    )
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, query: 'detail text' })).toContain(
+      'interface change',
+    )
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, query: 'api' })).toContain(
+      'interface change',
+    )
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways, query: 'nope' })).toBe(
+      'No matching team board entries.',
+    )
+  })
+
+  test('notes when it shows only the latest entries', () => {
+    for (let index = 0; index < 30; index += 1) postNote('root', 'a', `n${index}`)
+
+    const text = readTeamBoard({ teamID: 'root', isLive: liveAlways, limit: 5 })
+
+    expect(text).toContain('(showing last 5 of 30 matching entries)')
+    expect(text).toContain('- #30 [note] a: n29')
+    expect(text).not.toContain('- #24 [note] a: n23')
+  })
+
+  test('truncates oversized output', () => {
+    for (let index = 0; index < 4; index += 1) {
+      postNote('root', 'a', `entry ${index}`, { details: 'x'.repeat(4000) })
+    }
+
+    const text = readTeamBoard({ teamID: 'root', isLive: liveAlways, includeDetails: true, limit: 50 })
+
+    expect(text.length).toBeLessThanOrEqual(12000)
+    expect(text.endsWith('...(truncated; pass specific id/ids or narrower filters)')).toBe(true)
+  })
+
+  test('getSessionEditedFiles and listActiveClaims report ownership', () => {
+    claimFiles({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [
+        { key: 'f1', display: 'src/a.ts' },
+        { key: 'f2', display: 'src/b.ts' },
+      ],
+      isLive: liveAlways,
+    })
+    claimFiles({
+      teamID: 'root',
+      sessionID: 'b',
+      files: [{ key: 'f3', display: 'src/c.ts' }],
+      isLive: liveAlways,
+    })
+
+    expect(getSessionEditedFiles('root', 'a')).toEqual(['src/a.ts', 'src/b.ts'])
+    expect(getSessionEditedFiles('root', 'c')).toEqual([])
+    expect(getSessionEditedFiles('ghost', 'a')).toEqual([])
+    expect(listActiveClaims('root', liveAlways, 'a')).toEqual([
+      { file: { key: 'f3', display: 'src/c.ts' }, ownerSessionID: 'b' },
+    ])
+    expect(listActiveClaims('root', () => false)).toEqual([])
+    expect(listActiveClaims('ghost', liveAlways)).toEqual([])
+  })
+})
+
+describe('team-board startup context', () => {
+  beforeEach(() => {
+    resetTeamBoard()
+  })
+
+  test('renders guidance for an empty team without creating it', () => {
+    const text = formatTeamStartupContext({ teamID: 'ghost', sessionID: 'a', isLive: liveAlways })
+
+    expect(text.startsWith('<team-context>')).toBe(true)
+    expect(text.endsWith('</team-context>')).toBe(true)
+    expect(text).not.toContain('Active sibling file claims:')
+    expect(text).not.toContain('Current team board entries:')
+    expect(hasTeam('ghost')).toBe(false)
+  })
+
+  test('shows sibling claims and entries and advances the cursor', () => {
+    claimFiles({
+      teamID: 'root',
+      sessionID: 'b',
+      files: [{ key: 'f1', display: 'src/a.ts' }],
+      isLive: liveAlways,
+    })
+    postNote('root', 'b', 'sibling fact', { kind: 'fact', details: 'more' })
+    postNote('root', 'a', 'own note')
+
+    const text = formatTeamStartupContext({ teamID: 'root', sessionID: 'a', isLive: liveAlways })
+
+    expect(text).toContain('Active sibling file claims:')
+    expect(text).toContain('- b: editing src/a.ts')
+    expect(text).toContain('Current team board entries:')
+    expect(text).toContain('- #1 [fact] b: sibling fact (team-read id=1)')
+    expect(text).not.toContain('own note')
+    expect(text).not.toContain('more')
+    expect(takeTeamEvents({ teamID: 'root', sessionID: 'a', isLive: liveAlways, since: 0 })).toEqual([])
+  })
+
+  test('limits the recent entries it lists', () => {
+    for (let index = 0; index < 20; index += 1) postNote('root', 'b', `n${index}`)
+
+    const text = formatTeamStartupContext({
+      teamID: 'root',
+      sessionID: 'a',
+      isLive: liveAlways,
+      maxEntries: 5,
+    })
+
+    expect(text).toContain('n19')
+    expect(text).not.toContain('n14')
+  })
+
+  test('marks a session context as seeded once', () => {
+    expect(hasTeamContextSeeded('a')).toBe(false)
+
+    markTeamContextSeeded('a')
+
+    expect(hasTeamContextSeeded('a')).toBe(true)
+    expect(hasTeamContextSeeded('b')).toBe(false)
+  })
+
+  test('forgetTeamSession clears seeded markers, reads and the cached member', async () => {
+    const get = sessionLookup({
+      ses_root: sessionInfo({ id: 'ses_root' }),
+      ses_child: sessionInfo({ id: 'ses_child', parentID: 'ses_root' }),
+    })
+    const { client } = createFakeForgeClient({ session: { get } })
+
+    markTeamContextSeeded('ses_child')
+    const first = await resolveTeamMember(client, 'ses_child')
+    recordFileReads('ses_root', 'ses_child', [{ key: 'f1', display: 'src/a.ts' }])
+    recordFileEdits('ses_root', 'ses_other', [{ key: 'f1', display: 'src/a.ts' }])
+    expect(hasStaleReads('ses_root', 'ses_child')).toBe(true)
+
+    forgetTeamSession('ses_child')
+
+    expect(hasTeamContextSeeded('ses_child')).toBe(false)
+
+    recordFileEdits('ses_root', 'ses_other', [{ key: 'f1', display: 'src/a.ts' }])
+    expect(hasStaleReads('ses_root', 'ses_child')).toBe(false)
+
+    const second = await resolveTeamMember(client, 'ses_child')
+    expect(second).not.toBe(first)
   })
 })

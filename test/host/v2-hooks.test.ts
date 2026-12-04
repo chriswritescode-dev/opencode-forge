@@ -81,8 +81,10 @@ interface StubCoreOptions {
   toolAfter?: ForgeHooksV2Core['toolAfter']
   teamNotices?: ForgeHooksV2Core['teamNotices']
   teamToolFailed?: ForgeHooksV2Core['teamToolFailed']
+  teamToolCompleted?: ForgeHooksV2Core['teamToolCompleted']
   chatMessage?: ForgeHooksV2Core['chatMessage']
   syncSandboxInstructions?: ForgeHooksV2Core['syncSandboxInstructions']
+  syncTeamInstructions?: ForgeHooksV2Core['syncTeamInstructions']
   compacting?: ForgeHooksV2Core['compacting']
   logger?: Logger
 }
@@ -93,6 +95,9 @@ interface StubCore {
   after: Array<{ tool: string; output: string }>
   prompts: Array<{ sessionID?: string; messageID?: string; text: string }>
   instructionSyncs: Array<{ sessionID: string; entries: SessionInstructionEntries }>
+  teamInstructionSyncs: Array<{ sessionID: string; entries: SessionInstructionEntries }>
+  toolCompletions: Array<{ tool: string }>
+  sequence: string[]
 }
 
 function createStubCore(options: StubCoreOptions = {}): StubCore {
@@ -100,6 +105,9 @@ function createStubCore(options: StubCoreOptions = {}): StubCore {
   const after: Array<{ tool: string; output: string }> = []
   const prompts: Array<{ sessionID?: string; messageID?: string; text: string }> = []
   const instructionSyncs: Array<{ sessionID: string; entries: SessionInstructionEntries }> = []
+  const teamInstructionSyncs: Array<{ sessionID: string; entries: SessionInstructionEntries }> = []
+  const toolCompletions: Array<{ tool: string }> = []
+  const sequence: string[] = []
   const logger = options.logger ?? createMockLogger()
   const core: ForgeHooksV2Core = {
     toolBefore: async (input, output) => {
@@ -110,8 +118,16 @@ function createStubCore(options: StubCoreOptions = {}): StubCore {
       after.push({ tool: input.tool, output: output.output })
       await options.toolAfter?.(input, output)
     },
-    teamNotices: options.teamNotices ?? (async () => null),
+    teamNotices: async (sessionID) => {
+      sequence.push('teamNotices')
+      return options.teamNotices ? options.teamNotices(sessionID) : null
+    },
     teamToolFailed: options.teamToolFailed ?? (() => {}),
+    teamToolCompleted: async (input) => {
+      sequence.push('teamToolCompleted')
+      toolCompletions.push({ tool: input.tool })
+      await options.teamToolCompleted?.(input)
+    },
     chatMessage: async (input, output) => {
       const parts = (output as { parts: Array<{ text: string }> }).parts
       prompts.push({ sessionID: input.sessionID, messageID: input.messageID, text: parts[0]!.text })
@@ -120,6 +136,10 @@ function createStubCore(options: StubCoreOptions = {}): StubCore {
     syncSandboxInstructions: async (sessionID, entries) => {
       instructionSyncs.push({ sessionID, entries })
       await options.syncSandboxInstructions?.(sessionID, entries)
+    },
+    syncTeamInstructions: async (sessionID, entries) => {
+      teamInstructionSyncs.push({ sessionID, entries })
+      await options.syncTeamInstructions?.(sessionID, entries)
     },
     compacting: async (input, output) => {
       output.context.push('compaction context')
@@ -136,7 +156,7 @@ function createStubCore(options: StubCoreOptions = {}): StubCore {
     shellShimPath: options.shellShimPath ?? null,
     logger,
   }
-  return { core, before, after, prompts, instructionSyncs }
+  return { core, before, after, prompts, instructionSyncs, teamInstructionSyncs, toolCompletions, sequence }
 }
 
 function registerHooks(
@@ -694,6 +714,49 @@ describe('registerForgeHooksV2 tool hooks', () => {
     await invokeHook(hooks, 'tool', 'execute.after', event)
 
     expect(teamToolFailed).not.toHaveBeenCalled()
+  })
+
+  test('execute.after tracks a completed file tool before the team notice', async () => {
+    const { ctx, hooks } = createFakeV2Context()
+    const { core, toolCompletions, sequence } = createStubCore({ teamNotices: async () => 'team notice' })
+    await registerHooks(ctx, core)
+
+    const event = {
+      tool: 'edit',
+      sessionID: 'ses_1',
+      agent: 'code',
+      messageID: 'msg_1',
+      id: 'call_1',
+      codemode: false,
+      input: { path: 'src/a.ts' },
+      status: 'completed' as const,
+      result: { content: 'edited', metadata: {} },
+    }
+    await invokeHook(hooks, 'tool', 'execute.after', event)
+
+    expect(toolCompletions).toEqual([{ tool: 'edit' }])
+    expect(sequence).toEqual(['teamToolCompleted', 'teamNotices'])
+  })
+
+  test('execute.after does not track a failed file tool', async () => {
+    const { ctx, hooks } = createFakeV2Context()
+    const { core, toolCompletions } = createStubCore()
+    await registerHooks(ctx, core)
+
+    const event = {
+      tool: 'edit',
+      sessionID: 'ses_1',
+      agent: 'code',
+      messageID: 'msg_1',
+      id: 'call_1',
+      codemode: false,
+      input: { path: 'src/a.ts' },
+      status: 'error' as const,
+      error: { message: 'oldString not found' },
+    }
+    await invokeHook(hooks, 'tool', 'execute.after', event)
+
+    expect(toolCompletions).toEqual([])
   })
 
   test('execute.after appends a team notice to string content', async () => {
@@ -1261,6 +1324,32 @@ describe('registerForgeHooksV2 session hooks', () => {
     expect(entries.lists).toEqual(['ses_1'])
     expect(entries.entry.put).toHaveBeenCalledWith({ sessionID: 'ses_1', key: 'forge-sandbox', value: 'note' })
     expect(entries.puts).toEqual([{ sessionID: 'ses_1', key: 'forge-sandbox', value: 'note' }])
+  })
+
+  test('prompt and context sync the team instructions through the session port', async () => {
+    const fake = createFakeV2Context()
+    const entries = withInstructionEntries(fake.ctx)
+    entries.setExisting([{ key: 'forge-team' }])
+    const { core, teamInstructionSyncs } = createStubCore()
+    await registerHooks(fake.ctx, core)
+
+    await invokeHook(fake.hooks, 'session', 'prompt', {
+      sessionID: 'ses_1',
+      messageID: 'msg_1',
+      prompt: { text: 'hello' },
+      delivery: 'queue',
+    })
+    await invokeHook(fake.hooks, 'session', 'context', { sessionID: 'ses_2', agent: 'code', system: [], messages: [] })
+
+    expect(teamInstructionSyncs.map((sync) => sync.sessionID)).toEqual(['ses_1', 'ses_2'])
+
+    const adapter = teamInstructionSyncs[0]!.entries
+    await expect(adapter.list('ses_1')).resolves.toEqual([{ key: 'forge-team' }])
+    await adapter.put({ sessionID: 'ses_1', key: 'forge-team', value: 'note' })
+
+    expect(entries.lists).toEqual(['ses_1'])
+    expect(entries.entry.put).toHaveBeenCalledWith({ sessionID: 'ses_1', key: 'forge-team', value: 'note' })
+    expect(entries.puts).toEqual([{ sessionID: 'ses_1', key: 'forge-team', value: 'note' }])
   })
 
   test('context appends the architect reminder without touching the system parts', async () => {

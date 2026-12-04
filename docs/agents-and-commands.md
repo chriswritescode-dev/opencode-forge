@@ -65,11 +65,13 @@ Source: [`buildMinionAgent()`](../src/agents/minion.ts).
 
 ## Team coordination
 
-Subagents launched under the same parent session form a team. Forge coordinates them without any setup:
+Subagents launched under the same root session form a team, and every session under that root at any nesting depth shares the same board. Forge coordinates them without any setup:
 
 - **File claims.** The first `edit`, `write`, or `patch` a subagent makes to a file claims it. A sibling's edit to a file claimed by a subagent that is still running is refused with the owner's name. Forge then tells the owner that the sibling is waiting, and tells the sibling when the file is free. A claim stops blocking as soon as its owner is no longer running.
-- **Activity notices.** A subagent's tool results end with a `<team-activity>` block whenever siblings have started editing new files or posted notes since its last tool call.
-- **Notes.** `team-note` posts one short line to every agent in the team. The parent session receives notes, but not file activity, attached to its next tool result, and can post notes to all of its subagents the same way.
+- **Activity and stale-read notices.** A subagent's tool results end with a `<team-activity>` block whenever siblings have started editing new files or posted notes since its last tool call. When another agent edits a file a subagent has already read, Forge warns that subagent to re-read the file before relying on or editing it, even after the editor finishes.
+- **Notes.** `team-note` posts one headline line to every agent in the team. Optional `details` (up to 4,000 characters) hold the longer explanation and are fetched on demand with `team-read`; `kind` tags the entry (`note`, `fact`, `interface`, `finding`, `correction`, `blocker`), `key` updates an entry in place, and `files` lists related paths. Both tools are unpinned Code Mode tools, so agents call them inside `execute`. The parent session receives notes, but not file activity, attached to its next tool result, and can post notes to all of its subagents the same way.
+- **Completed entries.** When a subagent's session goes idle, Forge upserts a `completed` board entry with a one-line headline and its edited files, pushed to its siblings, and stores the full final report in `details` for `team-read`.
+- **Startup context.** Every child session receives a one-time `<team-context>` entry on its first turn: a concise usage guide plus a snapshot of current file claims and board entries.
 
 The board lives in the OpenCode server's memory, so it is empty after a server restart. Edits made through the shell are not tracked. The `code` agent's prompt allows up to eight concurrent `minion` subagents.
 

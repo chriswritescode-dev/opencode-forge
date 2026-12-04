@@ -46,9 +46,12 @@ function formatIssues(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; 
     .join('\n')
 }
 
+const TEAM_TOOL_NAMES: ReadonlySet<string> = new Set(['team-note', 'team-read'])
+
 function toolOptions(name: string) {
-  const direct = name === 'team-note' || LOOP_PHASE_TOOL_NAMES.some((phaseName) => phaseName === name)
-  return direct ? { codemode: false as const } : { codemode: { pinned: true } }
+  if (LOOP_PHASE_TOOL_NAMES.some((phaseName) => phaseName === name)) return { codemode: false as const }
+  if (TEAM_TOOL_NAMES.has(name)) return { codemode: true as const }
+  return { codemode: { pinned: true } }
 }
 
 export async function registerForgeToolsV2(

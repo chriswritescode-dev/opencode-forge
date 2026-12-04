@@ -77,16 +77,22 @@ describe('registerForgeToolsV2', () => {
   test('registers every Forge tool with its V1 name, description, and Code Mode options', async () => {
     const forgeTools = createTools(stubContext())
     const registered = await registerTools(stubContext())
-    const directNames = ['loop-handoff', 'loop-complete', 'team-note']
+    const loopPhaseNames = ['loop-handoff', 'loop-complete']
+    const teamNames = ['team-note', 'team-read']
 
     expect(registered.map((tool) => tool.name)).toEqual(Object.keys(forgeTools))
     for (const tool of registered) {
       expect(tool.name).toMatch(/^[A-Za-z0-9_-]{1,64}$/)
       expect(tool.description).toBe(forgeTools[tool.name].description)
-      expect(tool.options).toEqual(directNames.includes(tool.name) ? { codemode: false } : { codemode: { pinned: true } })
+      const expected = loopPhaseNames.includes(tool.name)
+        ? { codemode: false }
+        : teamNames.includes(tool.name)
+          ? { codemode: true }
+          : { codemode: { pinned: true } }
+      expect(tool.options).toEqual(expected)
       expect(tool.input).toMatchObject({ type: 'object' })
     }
-    for (const name of directNames) {
+    for (const name of [...loopPhaseNames, ...teamNames]) {
       expect(registered.map((tool) => tool.name)).toContain(name)
     }
   })

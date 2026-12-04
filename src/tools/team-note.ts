@@ -1,25 +1,75 @@
 import { tool, type ToolDefinition } from './tool'
 import type { ToolContext } from './types'
-import { hasTeam, postNote, resolveTeamMember, teamIdFor } from '../services/team-board'
+import {
+  TEAM_ENTRY_DETAILS_MAX_LENGTH,
+  TEAM_ENTRY_KINDS,
+  TEAM_ENTRY_MAX_FILES,
+  TEAM_ENTRY_TEXT_MAX_LENGTH,
+  TEAM_NOTE_KINDS,
+  postNote,
+  readTeamBoard,
+  resolveTeamLiveness,
+  resolveTeamMember,
+  teamIdFor,
+} from '../services/team-board'
 
 const z = tool.schema
 
 export function createTeamNoteTool(ctx: ToolContext): ToolDefinition {
   return tool({
-    description: 'Post one short note to the other agents working in parallel under the same orchestrator, and to the orchestrator. Use it only for what they cannot see from file activity: a changed shared interface, type, or signature, or a constraint that affects their work. Other agents receive it attached to their next tool result. Not for progress updates or questions.',
+    description: 'Post or update a shared team board entry visible to agents under the same orchestrator. Put a one-line summary in text (pushed inline via <team-activity>) and any longer context in details (fetched on demand via team-read). Use for changed interfaces, discoveries, findings, constraints, or brief updates — not progress chatter.',
     args: {
-      text: z.string().trim().min(1).max(500).describe('The note, one short specific line'),
+      text: z.string().trim().min(1).max(TEAM_ENTRY_TEXT_MAX_LENGTH).describe('One-line headline pushed to siblings'),
+      details: z.string().trim().min(1).max(TEAM_ENTRY_DETAILS_MAX_LENGTH).optional().describe('Optional detailed body fetched on demand via team-read'),
+      kind: z.enum(TEAM_NOTE_KINDS).optional().describe('Entry category (default: note)'),
+      key: z.string().trim().min(1).max(100).optional().describe('Optional stable key to update an existing entry in place'),
+      files: z.array(z.string().trim().min(1).max(200)).max(TEAM_ENTRY_MAX_FILES).optional().describe('Optional related file paths for filtering via team-read'),
     },
     execute: async (args, context) => {
       const member = await resolveTeamMember(ctx.client, context.sessionID)
       if (member === null) {
         return 'Could not resolve this session, so the note was not posted.'
       }
-      postNote(teamIdFor(member), context.sessionID, args.text)
-      if (member.parentID !== null && hasTeam(context.sessionID)) {
-        postNote(context.sessionID, context.sessionID, args.text)
+      const entry = postNote(teamIdFor(member), context.sessionID, args.text, {
+        kind: args.kind,
+        details: args.details,
+        key: args.key,
+        files: args.files,
+      })
+      return `Note #${entry.id} posted to the team.`
+    },
+  })
+}
+
+export function createTeamReadTool(ctx: ToolContext): ToolDefinition {
+  return tool({
+    description: 'Read entries and active file claims from the shared team board. Call with no arguments for active file claims and a compact index; pass id or ids to fetch full details for specific entries, or filter by kind, file, or query.',
+    args: {
+      id: z.number().int().positive().optional().describe('Fetch one entry by id (includes details)'),
+      ids: z.array(z.number().int().positive()).min(1).max(20).optional().describe('Fetch multiple entries by id (includes details)'),
+      kind: z.enum(TEAM_ENTRY_KINDS).optional().describe('Filter by entry kind'),
+      file: z.string().trim().min(1).max(200).optional().describe('Filter entries mentioning this file path'),
+      query: z.string().trim().min(1).max(200).optional().describe('Case-insensitive substring search across entries'),
+      includeDetails: z.boolean().optional().describe('Include full details in filtered listings (default: true for id/ids, false otherwise)'),
+      limit: z.number().int().min(1).max(50).optional().describe('Maximum entries to return (default: 20)'),
+    },
+    execute: async (args, context) => {
+      const member = await resolveTeamMember(ctx.client, context.sessionID)
+      if (member === null) {
+        return 'Could not resolve this session, so the team board could not be read.'
       }
-      return 'Note posted to the team.'
+      const isLive = await resolveTeamLiveness(ctx.client).catch(() => () => false)
+      return readTeamBoard({
+        teamID: teamIdFor(member),
+        isLive,
+        id: args.id,
+        ids: args.ids,
+        kind: args.kind,
+        file: args.file,
+        query: args.query,
+        includeDetails: args.includeDetails,
+        limit: args.limit,
+      })
     },
   })
 }

@@ -37,7 +37,7 @@ import { parseAutoApproveDenyRules } from '../utils/auto-approve-policy'
 import { createTools } from '../tools'
 import { createToolExecuteBeforeHook, createToolExecuteAfterHook, createPlanApprovalEventHook } from '../hooks'
 import { createSandboxToolBeforeHook, createSandboxToolAfterHook } from '../hooks/sandbox-tools'
-import { createTeamNoticeProvider, createTeamToolBeforeHook } from '../hooks/team-coordination'
+import { createTeamEventHook, createTeamInstructionsSync, createTeamNoticeProvider, createTeamToolAfterHook, createTeamToolBeforeHook } from '../hooks/team-coordination'
 import { releaseFailedClaims } from '../services/team-board'
 import type { ToolAfterInput, ToolAfterOutput, ToolBeforeInput, ToolBeforeOutput } from '../hooks/tool-hook-types'
 import type { ToolDefinition } from '../tools/tool'
@@ -79,9 +79,11 @@ export interface ForgeCore {
   applyConfig: ReturnType<typeof createConfigHandler>
   chatMessage(input: { sessionID: string; messageID?: string; agent?: string }, output: ChatMessageOutput): Promise<void>
   syncSandboxInstructions(sessionID: string, entries: SessionInstructionEntries): Promise<void>
+  syncTeamInstructions(sessionID: string, entries: SessionInstructionEntries): Promise<void>
   onEvent(input: { event: ForgeEvent }): Promise<void>
   toolBefore(input: ToolBeforeInput, output: ToolBeforeOutput): Promise<void>
   toolAfter(input: ToolAfterInput, output: ToolAfterOutput): Promise<void>
+  teamToolCompleted(input: ToolAfterInput): Promise<void>
   teamNotices(sessionID: string): Promise<string | null>
   teamToolFailed(callID: string): void
   compacting(input: { sessionID: string }, output: { context: string[]; prompt?: string }): Promise<void>
@@ -1046,11 +1048,19 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     resolveSandboxForSession,
     logger,
   })
+  const getSessionDirectory = async (id: string) => (await hostSessionIdentityLookup(id))?.directory ?? null
   const teamBeforeHook = createTeamToolBeforeHook({
     client: forgeClient,
     logger,
-    getSessionDirectory: async (id) => (await hostSessionIdentityLookup(id))?.directory ?? null,
+    getSessionDirectory,
   })
+  const teamAfterHook = createTeamToolAfterHook({
+    client: forgeClient,
+    logger,
+    getSessionDirectory,
+  })
+  const teamEventHook = createTeamEventHook({ client: forgeClient, logger })
+  const teamInstructionsSync = createTeamInstructionsSync({ client: forgeClient, logger })
   const teamNoticeProvider = createTeamNoticeProvider({ client: forgeClient, logger })
 
   const architectReminderFor = (agent: string | undefined): string | null => {
@@ -1290,12 +1300,16 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     syncSandboxInstructions: async (sessionID, entries) => {
       await sandboxMessageHook(sessionID, entries)
     },
+    syncTeamInstructions: async (sessionID, entries) => {
+      await teamInstructionsSync(sessionID, entries)
+    },
     onEvent: async (input) => {
       await planCaptureEventHook(input)
       await loopHandler.onEvent(input)
       await loopPermissionPatcher.onSessionCreated(input)
       await forgeSessionAttachHook(input)
       await sessionHooks.onEvent(input)
+      await teamEventHook(input)
       await planApprovalEventHook(input)
       if (input.event.type === FORGE_EVENT_TYPES.sessionDeleted) forgetHostSandboxSession(input.event.properties.sessionID)
       if (input.event.type === FORGE_EVENT_TYPES.sessionMoved) {
@@ -1336,6 +1350,9 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       }
       await sandboxAfterHook!(input, output)
       await toolExecuteAfterHook!(input, output)
+    },
+    teamToolCompleted: async (input) => {
+      await teamAfterHook(input)
     },
     teamNotices: teamNoticeProvider,
     teamToolFailed: (callID) => releaseFailedClaims(callID),
