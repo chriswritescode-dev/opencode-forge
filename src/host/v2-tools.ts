@@ -1,6 +1,7 @@
 import type { Plugin } from '@opencode/plugin'
 import { LOOP_PHASE_TOOL_NAMES } from '../constants/loop'
 import { canonicalizePath } from '../sandbox/path'
+import { TEAM_TOOL_NAMES } from '../services/team-board'
 import { createToolManifest } from '../tools'
 import { tool, type ToolDefinition } from '../tools/tool'
 import { processShared } from '../utils/process-shared'
@@ -47,8 +48,9 @@ function formatIssues(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; 
 }
 
 function toolOptions(name: string) {
-  const direct = name === 'team-note' || LOOP_PHASE_TOOL_NAMES.some((phaseName) => phaseName === name)
-  return direct ? { codemode: false as const } : { codemode: { pinned: true } }
+  if (LOOP_PHASE_TOOL_NAMES.some((phaseName) => phaseName === name)) return { codemode: false as const }
+  if (TEAM_TOOL_NAMES.some((teamTool) => teamTool === name)) return { codemode: true as const }
+  return { codemode: { pinned: true } }
 }
 
 export async function registerForgeToolsV2(

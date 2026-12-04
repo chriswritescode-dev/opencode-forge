@@ -3,6 +3,8 @@ import { z } from 'zod'
 import type { AgentConfig } from '../agents'
 import { DEFAULT_AGENT, USER_REPLACEABLE_AGENTS, type PluginCommand } from '../config'
 import { toV2PermissionMap } from '../client/v2-adapter'
+import { TEAM_TOOL_NAMES } from '../services/team-board'
+import { findLastIndex } from '../utils/array'
 import { parseModelString } from '../utils/model-fallback'
 import type { ForgeCore } from './forge-core'
 
@@ -100,6 +102,20 @@ export function registerForgeAgentsV2(
         continue
       }
       editor.update(id, (agent) => applyV2AgentConfig(agent, cfg))
+    }
+    if (editor.get('explore') !== undefined) {
+      editor.update('explore', (agent) => {
+        const rules = agent.permissions
+        const denyAllIndex = findLastIndex(
+          rules,
+          (rule) => rule.action === '*' && rule.resource === '*' && rule.effect === 'deny',
+        )
+        const fromIndex = denyAllIndex >= 0 ? denyAllIndex + 1 : 0
+        const toAdd = [...TEAM_TOOL_NAMES, 'execute']
+          .filter((action) => !rules.slice(fromIndex).some((rule) => rule.action === action))
+          .map((action) => ({ action, resource: '*', effect: 'allow' as const }))
+        rules.splice(fromIndex, 0, ...toAdd)
+      })
     }
     editor.default(DEFAULT_AGENT)
   })

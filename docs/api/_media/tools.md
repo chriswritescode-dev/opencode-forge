@@ -22,6 +22,7 @@ See also: [Agents and Slash Commands](agents-and-commands.md), [Configuration](c
 | `loop-handoff` | Record the coder or auditor handoff for the current loop phase, then end the turn. | [`src/tools/loop-handoff.ts`](../src/tools/loop-handoff.ts) |
 | `loop-complete` | Record the post-action report for the current loop phase, then end the turn. | [`src/tools/loop-handoff.ts`](../src/tools/loop-handoff.ts) |
 | `team-note` | Post one short note to the other agents working in parallel under the same orchestrator, and to the orchestrator. | [`src/tools/team-note.ts`](../src/tools/team-note.ts) |
+| `team-read` | Read active file claims and team board entries, or the full details of specific entries. | [`src/tools/team-note.ts`](../src/tools/team-note.ts) |
 
 ## Plan Tools
 
@@ -220,15 +221,39 @@ Both tools share these rules:
 
 ### `team-note`
 
-Posts one short note to the team board. A team is the set of subagent sessions under one parent session plus that parent. Subagents receive notes attached to their next tool result, and the parent session receives notes from its subagents the same way, so a parent session can use it to tell all of its running subagents something at once. Use it only for what the other agents cannot see from file activity: a changed shared interface, type, or signature, or a constraint that affects their work. It is not for progress updates or questions.
+Posts one note to the team board. A team is root-scoped: every session under one root session, at any nesting depth, shares the board of that root along with the root itself. Subagents receive notes attached to their next tool result, and the parent session receives its subagents' notes the same way, so a parent session can use it to tell all of its running subagents something at once. Use it only for what the other agents cannot see from file activity: a changed shared interface, type, or signature, or a constraint that affects their work. It is not for progress updates or questions.
+
+The note uses progressive disclosure. `text` is the one-line headline pushed to siblings; `details` holds the longer explanation, which is stored on the board and fetched only when another agent calls `team-read`. Passing `key` upserts an existing entry in place instead of appending a new one, which suits a fact or constraint that keeps changing.
 
 Arguments:
 
 | Argument | Description |
 |---|---|
-| `text` | The note, one short specific line of 1 to 500 characters. |
+| `text` | The one-line headline, trimmed to 1 to 500 characters. |
+| `details` | Optional longer context, up to 4,000 characters; not pushed to siblings, read on demand with `team-read`. |
+| `kind` | Optional entry kind: `note` (default), `fact`, `interface`, `finding`, `correction`, or `blocker`. |
+| `key` | Optional stable key; a later note with the same key updates the existing entry instead of appending. |
+| `files` | Optional array of related file paths, up to 20, shown in the entry header. |
 
-Available to every agent. The board lives in server memory and is empty after a server restart. Forge registers it as a Code Mode tool, so agents call it inside `execute` as `tools["team-note"]({ text })`.
+Available to every agent. Every finished subagent's report is recorded automatically as a `completed` entry (one-line headline plus edited files, with the full report in `details`). The board lives in server memory and is empty after a server restart. Forge registers it as an unpinned Code Mode tool, so agents call it inside `execute` as `tools["team-note"]({ text })` (or directly when Code Mode is off).
+
+### `team-read`
+
+Reads the team board and active file claims for the caller's root-scoped team. With no arguments it returns a compact index: active file claims plus the most recent board entries, with a `team-read id=N` hint on entries that have details. Passing `id` or `ids` returns the full text of those entries, including their details. Filters narrow the index by kind, file, or free-text query.
+
+Arguments:
+
+| Argument | Description |
+|---|---|
+| `id` | Read one entry in full, including its details. |
+| `ids` | Read several entries in full; combined with `id` when both are passed. |
+| `kind` | Filter entries by kind: `note`, `fact`, `interface`, `finding`, `correction`, `blocker`, or `completed`. |
+| `file` | Filter entries whose files or text mention a path. |
+| `query` | Filter entries by a case-insensitive substring over text, details, key, files, and author. |
+| `includeDetails` | When listing, include each entry's details; defaults to false for the index and true when `id`/`ids` are given. |
+| `limit` | Maximum entries in an index listing; defaults to 20, capped at 50. |
+
+Available to every agent and registered as an unpinned Code Mode tool, so agents call it inside `execute` as `tools["team-read"]({ id })` (or directly when Code Mode is off).
 
 ## Sandbox Shell
 
