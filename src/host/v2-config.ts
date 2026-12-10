@@ -5,6 +5,7 @@ import { DEFAULT_AGENT, USER_REPLACEABLE_AGENTS, type PluginCommand } from '../c
 import { toV2PermissionMap } from '../client/v2-adapter'
 import { TEAM_TOOL_NAMES } from '../services/team-board'
 import { findLastIndex } from '../utils/array'
+import { errorMessage } from '../utils/error-message'
 import { parseModelString } from '../utils/model-fallback'
 import type { SessionCommandOutcome } from '../services/session-control-commands'
 import type { ForgeCore } from './forge-core'
@@ -205,7 +206,16 @@ export function registerForgeCommandsV2(
         name,
         description,
         execute: async (input) => {
-          const outcome = await sessionCommands.run(name, input.sessionID, input.prompt.text)
+          let outcome: SessionCommandOutcome
+          try {
+            outcome = await sessionCommands.run(name, input.sessionID, input.prompt.text)
+          } catch (err) {
+            outcome = {
+              ok: false,
+              summary: `/${name} failed`,
+              message: errorMessage(err),
+            }
+          }
           const trimmedArgs = input.prompt.text.trim()
           const invoked = trimmedArgs ? `/${name} ${trimmedArgs}` : `/${name}`
           const instruction = outcome.presentation === 'report'

@@ -31,6 +31,12 @@ export interface LoopStatusCommandInput {
   force?: boolean
 }
 
+export interface LoopStatusResult {
+  ok: boolean
+  summary: string
+  message: string
+}
+
 export interface SessionControlCommandsDeps {
   getHostSandboxState(): ForgeHostSandboxStateOutput
   requestHostSandbox(request: ForgeHostSandboxSetInput): ForgeHostSandboxSetOutput
@@ -39,7 +45,7 @@ export interface SessionControlCommandsDeps {
   resolveActiveLoopForSession(sessionId: string): Promise<ActiveLoopSummary | null>
   getSessionAutoApproveState(sessionId: string): Promise<ForgeAutoApproveState>
   setSessionAutoApprove(sessionId: string, enabled: boolean): Promise<ForgeAutoApproveState>
-  getLoopStatus(input: LoopStatusCommandInput, sessionId: string): Promise<string>
+  getLoopStatus(input: LoopStatusCommandInput, sessionId: string): Promise<LoopStatusResult>
   reconcileTimeoutMs?: number
 }
 
@@ -321,6 +327,7 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
     }
 
     let reconcileError: string | null = null
+    let timedOut = false
     const reconcile = deps.reconcileHostSandbox().catch((err) => {
       reconcileError = errorMessage(err)
     })
@@ -328,7 +335,7 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<void>((resolve) => {
       timer = setTimeout(() => {
-        reconcileError = reconcileError ?? 'timed out waiting for sandbox reconciliation'
+        timedOut = true
         resolve()
       }, timeoutMs)
     })
@@ -379,6 +386,13 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
           message: `Sandbox toggle failed: ${reconcileError}. Run /sandbox off then /sandbox on to retry.`,
         }
       }
+      if (timedOut) {
+        return {
+          ok: false,
+          summary: 'Sandbox still starting',
+          message: 'Sandbox is still starting in the background (timed out waiting for confirmation). Run /sandbox status to check progress.',
+        }
+      }
       return {
         ok: false,
         summary: 'Sandbox not confirmed',
@@ -410,6 +424,13 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
         ok: false,
         summary: 'Sandbox off (pending stop)',
         message: `Sandbox is set to off for this session, but reconciliation did not finish (${reconcileError}). Run /sandbox status to check.`,
+      }
+    }
+    if (timedOut && after.applied?.revision !== requested.revision) {
+      return {
+        ok: false,
+        summary: 'Sandbox off (still stopping)',
+        message: 'Sandbox is set to off for this session; stopping the sandbox container is still finishing in the background. Run /sandbox status to check.',
       }
     }
     return {
@@ -533,9 +554,9 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
     const parsed = parseLoopStatusArgs(rawArgs)
     if (parsed.kind === 'invalid') return loopStatusInvalidOutcome(parsed.reason, rawArgs.trim())
 
-    let output: string
+    let result: LoopStatusResult
     try {
-      output = await deps.getLoopStatus(parsed.input, sessionID)
+      result = await deps.getLoopStatus(parsed.input, sessionID)
     } catch (err) {
       return {
         ok: false,
@@ -544,35 +565,7 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
       }
     }
 
-    const firstLine = output
-      .split('\n')
-      .map((line) => line.trim())
-      .find(Boolean) ?? 'Loop status'
-    let ok = true
-    let summary = firstLine
-
-    if (parsed.input.restart) {
-      if (output.startsWith('Restarted loop')) {
-        ok = true
-        summary = firstLine
-      } else {
-        ok = false
-        summary = 'Loop restart failed'
-      }
-    } else if (parsed.input.name) {
-      if (output.startsWith('Multiple loops match')) {
-        ok = false
-        summary = `Multiple loops match "${parsed.input.name}"`
-      } else if (output.startsWith('No loop found')) {
-        ok = false
-        summary = `Loop "${parsed.input.name}" not found`
-      } else {
-        ok = true
-        summary = `Loop status: ${parsed.input.name}`
-      }
-    }
-
-    return { ok, summary, message: output, presentation: 'report' }
+    return { ok: result.ok, summary: result.summary, message: result.message, presentation: 'report' }
   }
 
   return { runSandboxCommand, runAutoApproveCommand, runLoopStatusCommand }

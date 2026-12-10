@@ -13,7 +13,7 @@ import type { ForgeClient } from '../../src/client/port'
 import { closeDatabase, initializeDatabase } from '../../src/storage/database'
 import { createLoopsRepo } from '../../src/storage/repos/loops-repo'
 import { resolveForgeDataDir } from '../../src/utils/opencode-paths'
-import { createFakeV2Context } from '../helpers/fake-v2-context'
+import { createFakeV2Context, type RecordedCommand } from '../helpers/fake-v2-context'
 import { makeLoopRow } from '../helpers/dashboard-fixtures'
 import { useTempConfigHome } from '../helpers/temp-config'
 import pluginModule from '../../src/index'
@@ -79,6 +79,12 @@ function receivedFor(directory: string) {
 
 function lastClient(): ForgeClient {
   return coreEvents.clients[coreEvents.clients.length - 1] as ForgeClient
+}
+
+function requireCommand(commands: RecordedCommand[], name: string): RecordedCommand {
+  const command = commands.find((entry) => entry.name === name)
+  if (!command) throw new Error(`Command ${name} not registered`)
+  return command
 }
 
 async function coreClient(): Promise<ForgeClient> {
@@ -240,7 +246,7 @@ describe('V2 server setup', () => {
     const fake = createFakeV2Context()
     cleanups.push(await pluginModule.setup(fake.ctx))
 
-    const autoApprove = fake.commands.find((command) => command.name === 'auto-approve')!
+    const autoApprove = requireCommand(fake.commands, 'auto-approve')
     await autoApprove.execute({ sessionID: 'ses_auto', prompt: { text: 'on', files: [] }, delivery: 'queue' })
 
     const handlers = fake.rpc.registrations[0]?.handlers as {
@@ -268,7 +274,7 @@ describe('V2 server setup', () => {
     const fake = createFakeV2Context()
     cleanups.push(await pluginModule.setup(fake.ctx))
 
-    const sandbox = fake.commands.find((command) => command.name === 'sandbox')!
+    const sandbox = requireCommand(fake.commands, 'sandbox')
     await sandbox.execute({ sessionID: 'ses_host', prompt: { text: 'status', files: [] }, delivery: 'queue' })
 
     const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
@@ -282,7 +288,7 @@ describe('V2 server setup', () => {
     const fake = createFakeV2Context()
     cleanups.push(await pluginModule.setup(fake.ctx))
 
-    const loopStatus = fake.commands.find((command) => command.name === 'loop-status')!
+    const loopStatus = requireCommand(fake.commands, 'loop-status')
     await loopStatus.execute({ sessionID: 'ses_loop_status', prompt: { text: '', files: [] }, delivery: 'queue' })
 
     expect(fake.calls.some((call) => call.method === 'session.prompt')).toBe(false)
@@ -294,6 +300,23 @@ describe('V2 server setup', () => {
     expect(text).toContain('Present this result clearly to the user without omitting key details.')
   })
 
+  test('running /loop-status for a missing loop reports it synthetically', async () => {
+    const fake = createFakeV2Context()
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    const loopStatus = requireCommand(fake.commands, 'loop-status')
+    await loopStatus.execute({ sessionID: 'ses_missing', prompt: { text: 'missing-loop', files: [] }, delivery: 'queue' })
+
+    expect(fake.calls.some((call) => call.method === 'session.prompt')).toBe(false)
+    const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({
+      sessionID: 'ses_missing',
+      description: 'Loop "missing-loop" not found',
+      resume: true,
+    })
+    expect((synthetic?.args[0] as { text: string }).text).toContain('No loop found for loop "missing-loop".')
+  })
+
   test('running /sandbox after a failed core start reports the failure synthetically', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     onTestFinished(() => errorSpy.mockRestore())
@@ -301,7 +324,7 @@ describe('V2 server setup', () => {
     const fake = createFakeV2Context()
     cleanups.push(await pluginModule.setup(fake.ctx))
 
-    const sandbox = fake.commands.find((command) => command.name === 'sandbox')!
+    const sandbox = requireCommand(fake.commands, 'sandbox')
     await expect(
       sandbox.execute({ sessionID: 'ses_host', prompt: { text: '', files: [] }, delivery: 'queue' }),
     ).resolves.toBeUndefined()

@@ -2,7 +2,7 @@ import { describe, test, expect, vi } from 'vitest'
 import { buildAgents } from '../../src/agents'
 import { createConfigHandler } from '../../src/config'
 import { registerForgeAgentsV2, registerForgeCommandsV2, resolveForgeConfigMaps } from '../../src/host/v2-config'
-import { createFakeV2Context } from '../helpers/fake-v2-context'
+import { createFakeV2Context, type RecordedCommand } from '../helpers/fake-v2-context'
 
 function configMaps() {
   return resolveForgeConfigMaps(createConfigHandler(buildAgents()))
@@ -10,6 +10,12 @@ function configMaps() {
 
 function permissionsOf(agent: { info: Record<string, any> }) {
   return agent.info.permissions as Array<{ action: string; resource: string; effect: string }>
+}
+
+function requireCommand(commands: RecordedCommand[], name: string): RecordedCommand {
+  const command = commands.find((entry) => entry.name === name)
+  if (!command) throw new Error(`Command ${name} not registered`)
+  return command
 }
 
 describe('resolveForgeConfigMaps', () => {
@@ -540,7 +546,7 @@ describe('registerForgeCommandsV2', () => {
 
     await registerForgeCommandsV2(ctx, cfg.command, { run })
 
-    const sandbox = commands.find((command) => command.name === 'sandbox')!
+    const sandbox = requireCommand(commands, 'sandbox')
     await sandbox.execute({
       sessionID: 'ses_1',
       prompt: { text: 'on', files: [] },
@@ -562,7 +568,7 @@ describe('registerForgeCommandsV2', () => {
     )
     expect(sandboxText).not.toContain('Present this result clearly to the user without omitting key details.')
 
-    const autoApprove = commands.find((command) => command.name === 'auto-approve')!
+    const autoApprove = requireCommand(commands, 'auto-approve')
     await autoApprove.execute({
       sessionID: 'ses_2',
       prompt: { text: 'status', files: [] },
@@ -584,7 +590,7 @@ describe('registerForgeCommandsV2', () => {
     )
     expect(autoText).not.toContain('Present this result clearly to the user without omitting key details.')
 
-    const loopStatus = commands.find((command) => command.name === 'loop-status')!
+    const loopStatus = requireCommand(commands, 'loop-status')
     await loopStatus.execute({
       sessionID: 'ses_3',
       prompt: { text: 'name restart', files: [] },
@@ -608,5 +614,33 @@ describe('registerForgeCommandsV2', () => {
 
     expect(calls.some((call) => call.method === 'session.prompt')).toBe(false)
     expect(calls.some((call) => call.method === 'session.switchAgent')).toBe(false)
+  })
+
+  test('a throwing runner posts a synthetic failure rather than rejecting', async () => {
+    const cfg = await configMaps()
+    const { ctx, calls, commands } = createFakeV2Context()
+    const run = vi.fn(async () => {
+      throw new Error('boom')
+    })
+
+    await registerForgeCommandsV2(ctx, cfg.command, { run })
+
+    await expect(
+      requireCommand(commands, 'sandbox').execute({
+        sessionID: 'ses_1',
+        prompt: { text: 'on', files: [] },
+        delivery: 'queue',
+      }),
+    ).resolves.toBeUndefined()
+
+    expect(run).toHaveBeenCalledWith('sandbox', 'ses_1', 'on')
+    const synthetic = calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({
+      sessionID: 'ses_1',
+      description: '/sandbox failed',
+      delivery: 'queue',
+      resume: true,
+    })
+    expect((synthetic?.args[0] as { text: string }).text).toContain('boom')
   })
 })

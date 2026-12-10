@@ -35,6 +35,7 @@ import { createSessionSandboxController, createUnavailableSandboxLifecycleManage
 import type { PluginConfig, CompactionConfig, AutoApproveDenyRule, Logger } from '../types'
 import { parseAutoApproveDenyRules } from '../utils/auto-approve-policy'
 import { createTools } from '../tools'
+import { createLoopStatusRunner } from '../tools/loop'
 import { createToolExecuteBeforeHook, createToolExecuteAfterHook, createPlanApprovalEventHook } from '../hooks'
 import { createSandboxToolBeforeHook, createSandboxToolAfterHook } from '../hooks/sandbox-tools'
 import { createTeamEventHook, createTeamInstructionsSync, createTeamNoticeProvider, createTeamToolAfterHook, createTeamToolBeforeHook } from '../hooks/team-coordination'
@@ -1034,6 +1035,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
   }
 
   const tools = createTools(ctx)
+  const runLoopStatus = createLoopStatusRunner(ctx)
   const toolExecuteBeforeHook = createToolExecuteBeforeHook(ctx, {
     resolveActiveLoopForSession: sessionLoopResolver.resolveActiveLoopForSession,
   })
@@ -1301,11 +1303,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     },
     getSessionAutoApproveState,
     setSessionAutoApprove,
-    getLoopStatus: (input, sessionId) =>
-      tools['loop-status'].execute(
-        { name: input.name, restart: input.restart ?? false, force: input.force ?? false },
-        { sessionID: sessionId, messageID: '', agent: '', signal: new AbortController().signal },
-      ),
+    getLoopStatus: (input) => runLoopStatus(input),
   })
 
   return {

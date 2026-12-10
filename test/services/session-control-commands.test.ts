@@ -57,7 +57,7 @@ function createDeps(overrides: Partial<SessionControlCommandsDeps> = {}): Sessio
     resolveActiveLoopForSession: async () => null,
     getSessionAutoApproveState: async () => ({ enabled: false, inherited: false }),
     setSessionAutoApprove: async (_sessionId, enabled) => ({ enabled, inherited: false }),
-    getLoopStatus: async () => 'No loops found.',
+    getLoopStatus: async () => ({ ok: true, summary: 'No loops found.', message: 'No loops found.' }),
     ...overrides,
   }
 }
@@ -378,7 +378,7 @@ describe('runSandboxCommand toggling', () => {
     })
   })
 
-  test('turning on reports a timeout', async () => {
+  test('turning on reports a timeout as still starting', async () => {
     const deps = createDeps({
       getHostSandboxState: () => baseState(),
       requestHostSandbox: () => ({ revision: 'rev-next' }),
@@ -387,8 +387,26 @@ describe('runSandboxCommand toggling', () => {
     })
     const outcome = await commands(deps).runSandboxCommand(SESSION, 'on')
     expect(outcome.ok).toBe(false)
-    expect(outcome.summary).toBe('Sandbox toggle failed')
-    expect(outcome.message).toContain('timed out waiting for sandbox reconciliation')
+    expect(outcome.summary).toBe('Sandbox still starting')
+    expect(outcome.message).toContain('still starting in the background')
+    expect(outcome.message).not.toContain('/sandbox off then /sandbox on')
+  })
+
+  test('turning off reports a timeout as still stopping', async () => {
+    let state = baseState({ desired: desired('r1', { [SESSION]: true }), applied: applied('r1', true) })
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      requestHostSandbox: () => {
+        state = baseState({ desired: desired('rev-next', { [SESSION]: false }), applied: applied('r1', true) })
+        return { revision: 'rev-next' }
+      },
+      reconcileHostSandbox: () => new Promise<void>(() => {}),
+      reconcileTimeoutMs: 5,
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'off')
+    expect(outcome.ok).toBe(false)
+    expect(outcome.summary).toBe('Sandbox off (still stopping)')
+    expect(outcome.message).toContain('still finishing in the background')
   })
 
   test('turning off succeeds once the sandbox is stopped', async () => {
@@ -873,7 +891,7 @@ describe('auto-approve set state type', () => {
 describe('runLoopStatusCommand listing', () => {
   test('no args reports the first line and the full output', async () => {
     const output = 'Active Loops (1)\n- my-loop (running)'
-    const getLoopStatus = vi.fn(async () => output)
+    const getLoopStatus = vi.fn(async () => ({ ok: true, summary: 'Active Loops (1)', message: output }))
     const outcome = await commands(createDeps({ getLoopStatus })).runLoopStatusCommand(SESSION, '   ')
     expect(getLoopStatus).toHaveBeenCalledWith({}, SESSION)
     expect(outcome).toEqual({ ok: true, summary: 'Active Loops (1)', message: output, presentation: 'report' })
@@ -891,18 +909,17 @@ describe('runLoopStatusCommand listing', () => {
 
   test('a positional name reports that loop', async () => {
     const output = 'Loop "my-loop" is running.\nSections: 2'
-    const getLoopStatus = vi.fn(async () => output)
+    const getLoopStatus = vi.fn(async () => ({ ok: true, summary: 'Loop status: my-loop', message: output }))
     const outcome = await commands(createDeps({ getLoopStatus })).runLoopStatusCommand(SESSION, 'my-loop')
     expect(getLoopStatus).toHaveBeenCalledWith({ name: 'my-loop' }, SESSION)
     expect(outcome).toEqual({ ok: true, summary: 'Loop status: my-loop', message: output, presentation: 'report' })
   })
 
   test('a missing loop reports not found', async () => {
-    const output = 'No loop found named "ghost".'
-    const outcome = await commands(createDeps({ getLoopStatus: async () => output })).runLoopStatusCommand(
-      SESSION,
-      'ghost',
-    )
+    const output = 'No loop found for loop "ghost".'
+    const outcome = await commands(
+      createDeps({ getLoopStatus: async () => ({ ok: false, summary: 'Loop "ghost" not found', message: output }) }),
+    ).runLoopStatusCommand(SESSION, 'ghost')
     expect(outcome).toEqual({
       ok: false,
       summary: 'Loop "ghost" not found',
@@ -913,10 +930,9 @@ describe('runLoopStatusCommand listing', () => {
 
   test('an ambiguous name reports multiple matches', async () => {
     const output = 'Multiple loops match "loop": loop-a, loop-b.'
-    const outcome = await commands(createDeps({ getLoopStatus: async () => output })).runLoopStatusCommand(
-      SESSION,
-      'loop',
-    )
+    const outcome = await commands(
+      createDeps({ getLoopStatus: async () => ({ ok: false, summary: 'Multiple loops match "loop"', message: output }) }),
+    ).runLoopStatusCommand(SESSION, 'loop')
     expect(outcome).toEqual({
       ok: false,
       summary: 'Multiple loops match "loop"',
@@ -936,7 +952,7 @@ describe('runLoopStatusCommand restart arguments', () => {
     ['my-loop --restart --force', { name: 'my-loop', restart: true, force: true }],
     ['name=my-loop restart=true force=true', { name: 'my-loop', restart: true, force: true }],
   ])('parses "%s"', async (args, input) => {
-    const getLoopStatus = vi.fn(async () => 'Restarted loop "my-loop"')
+    const getLoopStatus = vi.fn(async () => ({ ok: true, summary: 'Restarted loop "my-loop"', message: 'Restarted loop "my-loop"' }))
     const outcome = await commands(createDeps({ getLoopStatus })).runLoopStatusCommand(SESSION, args)
     expect(getLoopStatus).toHaveBeenCalledWith(input, SESSION)
     expect(outcome.ok).toBe(true)
@@ -944,14 +960,14 @@ describe('runLoopStatusCommand restart arguments', () => {
   })
 
   test('name=restart is a literal loop name, not a restart flag', async () => {
-    const getLoopStatus = vi.fn(async () => 'Loop "restart" is running.')
+    const getLoopStatus = vi.fn(async () => ({ ok: true, summary: 'Loop status: restart', message: 'Loop "restart" is running.' }))
     const outcome = await commands(createDeps({ getLoopStatus })).runLoopStatusCommand(SESSION, 'name=restart')
     expect(getLoopStatus).toHaveBeenCalledWith({ name: 'restart' }, SESSION)
     expect(outcome.summary).toBe('Loop status: restart')
   })
 
   test('restart=false keeps the loop in status mode', async () => {
-    const getLoopStatus = vi.fn(async () => 'Loop "my-loop" is running.')
+    const getLoopStatus = vi.fn(async () => ({ ok: true, summary: 'Loop status: my-loop', message: 'Loop "my-loop" is running.' }))
     const outcome = await commands(createDeps({ getLoopStatus })).runLoopStatusCommand(SESSION, 'my-loop restart=false')
     expect(getLoopStatus).toHaveBeenCalledWith({ name: 'my-loop' }, SESSION)
     expect(outcome.summary).toBe('Loop status: my-loop')
@@ -959,12 +975,11 @@ describe('runLoopStatusCommand restart arguments', () => {
 })
 
 describe('runLoopStatusCommand restart results', () => {
-  test('a successful restart uses the first line as summary', async () => {
+  test('a successful restart uses the runner summary', async () => {
     const output = 'Restarted loop "my-loop"\nNext section: 2'
-    const outcome = await commands(createDeps({ getLoopStatus: async () => output })).runLoopStatusCommand(
-      SESSION,
-      'my-loop restart',
-    )
+    const outcome = await commands(
+      createDeps({ getLoopStatus: async () => ({ ok: true, summary: 'Restarted loop "my-loop"', message: output }) }),
+    ).runLoopStatusCommand(SESSION, 'my-loop restart')
     expect(outcome).toEqual({
       ok: true,
       summary: 'Restarted loop "my-loop"',
@@ -975,10 +990,9 @@ describe('runLoopStatusCommand restart results', () => {
 
   test('a failed restart keeps the output and reports failure', async () => {
     const output = 'Cannot restart loop "my-loop": it is already completed.'
-    const outcome = await commands(createDeps({ getLoopStatus: async () => output })).runLoopStatusCommand(
-      SESSION,
-      'my-loop restart',
-    )
+    const outcome = await commands(
+      createDeps({ getLoopStatus: async () => ({ ok: false, summary: 'Loop restart failed', message: output }) }),
+    ).runLoopStatusCommand(SESSION, 'my-loop restart')
     expect(outcome).toEqual({
       ok: false,
       summary: 'Loop restart failed',
