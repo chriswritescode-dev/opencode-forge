@@ -505,7 +505,7 @@ export function readOpencodeConfig(path: string): OpencodeConfig {
   try {
     raw = JSON.parse(readFileSync(path, 'utf-8'))
   } catch (err) {
-    throw new Error(`Failed to parse ${path}: ${err instanceof Error ? err.message : String(err)}`)
+    throw new Error(`Failed to parse ${path}: ${err instanceof Error ? err.message : String(err)}`, { cause: err })
   }
   const parsed = opencodeConfigSchema.safeParse(raw)
   if (!parsed.success) throw new Error(`Invalid opencode config in ${path}`)
