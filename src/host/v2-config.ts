@@ -167,8 +167,24 @@ async function runSessionCommand(
   }
 }
 
+async function generateCommandReply(
+  ctx: Pick<Plugin.Context, 'experimental'>,
+  name: ForgeSessionCommandName,
+  prompt: string,
+  fallback: string,
+): Promise<string> {
+  try {
+    const result = await ctx.experimental.generate.text({ prompt })
+    const text = result.text.trim()
+    return text || fallback
+  } catch (err) {
+    console.error(`[forge] Failed to generate /${name} reply`, err)
+    return fallback
+  }
+}
+
 export function registerForgeCommandsV2(
-  ctx: Pick<Plugin.Context, 'session' | 'command'>,
+  ctx: Pick<Plugin.Context, 'session' | 'command' | 'experimental'>,
   cfgCommand: Record<string, PluginCommand>,
   sessionCommands?: ForgeSessionCommandRunner,
 ) {
@@ -227,9 +243,9 @@ export function registerForgeCommandsV2(
           const trimmedArgs = input.prompt.text.trim()
           const invoked = trimmedArgs ? `/${name} ${trimmedArgs}` : `/${name}`
           const instruction = outcome.presentation === 'report'
-            ? 'Present this result clearly to the user without omitting key details. Do not call any tools or take any other action.'
-            : 'Briefly confirm this result to the user in one or two sentences. Do not call any tools or take any other action.'
-          const text = [
+            ? 'Present this result clearly to the user without omitting key details. Reply with only that text.'
+            : 'Briefly confirm this result to the user in one or two sentences. Reply with only that text.'
+          const prompt = [
             `The user ran ${invoked}.`,
             'Forge has already processed this command with the following result:',
             '',
@@ -237,12 +253,12 @@ export function registerForgeCommandsV2(
             '',
             instruction,
           ].join('\n')
+          const reply = await generateCommandReply(ctx, name, prompt, outcome.message)
           await ctx.session.synthetic({
             sessionID: input.sessionID,
             description: outcome.summary,
-            text,
+            text: reply,
             delivery: input.delivery,
-            resume: true,
           })
         },
       })

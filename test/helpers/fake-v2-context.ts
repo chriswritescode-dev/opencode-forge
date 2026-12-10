@@ -78,6 +78,9 @@ export interface FakeV2ContextOptions {
   tool?: Record<string, AnyMethod>
   agent?: Record<string, AnyMethod>
   command?: Record<string, AnyMethod>
+  experimental?: {
+    generate?: Record<string, AnyMethod>
+  }
   shell?: Record<string, AnyMethod>
   storage?: Record<string, AnyMethod>
   worktree?: Record<string, AnyMethod>
@@ -346,6 +349,15 @@ export function createFakeV2Context(options: FakeV2ContextOptions = {}): FakeV2C
     tool: makeDomain('tool', makeToolDefaults(tools, builtinTools), options.tool, calls, hooks),
     agent: makeDomain('agent', makeAgentDefaults(agents, defaultAgent), options.agent, calls, hooks),
     command: makeDomain('command', makeCommandDefaults(commands), options.command, calls, hooks),
+    experimental: {
+      generate: makeDomain(
+        'experimental.generate',
+        { text: async () => ({ text: 'generated reply' }) },
+        options.experimental?.generate,
+        calls,
+        hooks,
+      ),
+    },
     shell: makeDomain('shell', SHELL_DEFAULTS, options.shell, calls, hooks),
     storage: makeDomain('storage', STORAGE_DEFAULTS, options.storage, calls, hooks),
     worktree: makeDomain('worktree', WORKTREE_DEFAULTS, options.worktree, calls, hooks),
