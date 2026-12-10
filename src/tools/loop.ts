@@ -350,7 +350,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
           ctx.loop.service.resolveLoopName(sid) === s.loopName && v.type === 'busy',
         )
         const sessionStatus = isBusy ? 'busy' : (statuses[s.sessionId]?.type ?? 'unavailable')
-        const stallInfo = loopHandler.getStallInfo(s.loopName!)
+        const stallInfo = s.loopName ? loopHandler.getStallInfo(s.loopName) : undefined
         const stallCount = stallInfo?.consecutiveStalls ?? 0
         const stallReason = stallInfo?.lastReason ? ` (${stallInfo.lastReason})` : ''
         const stallSuffix = stallCount > 0 ? ` | Stalls: ${stallCount}${stallReason}` : ''
@@ -513,7 +513,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
 
     const duration = formatDuration(computeElapsedSeconds(state.startedAt))
 
-    const stallInfo = loopHandler.getStallInfo(state.loopName!)
+    const stallInfo = state.loopName ? loopHandler.getStallInfo(state.loopName) : undefined
     const secondsSinceActivity = stallInfo
       ? Math.round((Date.now() - stallInfo.lastActivityTime) / 1000)
       : null

@@ -150,6 +150,23 @@ async function restoreCommandAgent(
   }
 }
 
+async function runSessionCommand(
+  sessionCommands: ForgeSessionCommandRunner,
+  name: ForgeSessionCommandName,
+  sessionID: string,
+  rawArgs: string,
+): Promise<SessionCommandOutcome> {
+  try {
+    return await sessionCommands.run(name, sessionID, rawArgs)
+  } catch (err) {
+    return {
+      ok: false,
+      summary: `/${name} failed`,
+      message: errorMessage(err),
+    }
+  }
+}
+
 export function registerForgeCommandsV2(
   ctx: Pick<Plugin.Context, 'session' | 'command'>,
   cfgCommand: Record<string, PluginCommand>,
@@ -206,16 +223,7 @@ export function registerForgeCommandsV2(
         name,
         description,
         execute: async (input) => {
-          let outcome: SessionCommandOutcome
-          try {
-            outcome = await sessionCommands.run(name, input.sessionID, input.prompt.text)
-          } catch (err) {
-            outcome = {
-              ok: false,
-              summary: `/${name} failed`,
-              message: errorMessage(err),
-            }
-          }
+          const outcome = await runSessionCommand(sessionCommands, name, input.sessionID, input.prompt.text)
           const trimmedArgs = input.prompt.text.trim()
           const invoked = trimmedArgs ? `/${name} ${trimmedArgs}` : `/${name}`
           const instruction = outcome.presentation === 'report'
