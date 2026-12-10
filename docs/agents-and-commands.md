@@ -87,7 +87,7 @@ Forge registers slash commands through the server plugin config hook, in two gro
 | `/auto-approve` | `/auto-approve [on\|off\|toggle\|status]` | Turn permission auto-approve on, off, or toggle it, or report its status. |
 | `/loop-status` | `/loop-status [name] [restart] [force]` | List active loops, show one loop's status, or restart a restartable loop. |
 
-These commands run directly on the server: they perform the action themselves, never switch agents, and do not require the Forge TUI plugin. Forge then posts a synthetic message that resumes the session with the result, and connected TUI clients stay in sync through RPC events. A built-in command is skipped when user config already defines a command with the same name.
+These commands run directly on the server: they perform the action themselves, never switch agents, and do not require the Forge TUI plugin. Forge then posts the result as a synthetic message without resuming the session, so no model runs, and connected TUI clients stay in sync through RPC events. A built-in command is skipped when user config already defines a command with the same name.
 
 ### Prompt-template commands
 

@@ -894,7 +894,7 @@ describe('runLoopStatusCommand listing', () => {
     const getLoopStatus = vi.fn(async () => ({ ok: true, summary: 'Active Loops (1)', message: output }))
     const outcome = await commands(createDeps({ getLoopStatus })).runLoopStatusCommand(SESSION, '   ')
     expect(getLoopStatus).toHaveBeenCalledWith({}, SESSION)
-    expect(outcome).toEqual({ ok: true, summary: 'Active Loops (1)', message: output, presentation: 'report' })
+    expect(outcome).toEqual({ ok: true, summary: 'Active Loops (1)', message: output })
   })
 
   test('no args reports no loops', async () => {
@@ -903,7 +903,6 @@ describe('runLoopStatusCommand listing', () => {
       ok: true,
       summary: 'No loops found.',
       message: 'No loops found.',
-      presentation: 'report',
     })
   })
 
@@ -912,7 +911,7 @@ describe('runLoopStatusCommand listing', () => {
     const getLoopStatus = vi.fn(async () => ({ ok: true, summary: 'Loop status: my-loop', message: output }))
     const outcome = await commands(createDeps({ getLoopStatus })).runLoopStatusCommand(SESSION, 'my-loop')
     expect(getLoopStatus).toHaveBeenCalledWith({ name: 'my-loop' }, SESSION)
-    expect(outcome).toEqual({ ok: true, summary: 'Loop status: my-loop', message: output, presentation: 'report' })
+    expect(outcome).toEqual({ ok: true, summary: 'Loop status: my-loop', message: output })
   })
 
   test('a missing loop reports not found', async () => {
@@ -924,7 +923,6 @@ describe('runLoopStatusCommand listing', () => {
       ok: false,
       summary: 'Loop "ghost" not found',
       message: output,
-      presentation: 'report',
     })
   })
 
@@ -937,7 +935,6 @@ describe('runLoopStatusCommand listing', () => {
       ok: false,
       summary: 'Multiple loops match "loop"',
       message: output,
-      presentation: 'report',
     })
   })
 })
@@ -956,7 +953,6 @@ describe('runLoopStatusCommand restart arguments', () => {
     const outcome = await commands(createDeps({ getLoopStatus })).runLoopStatusCommand(SESSION, args)
     expect(getLoopStatus).toHaveBeenCalledWith(input, SESSION)
     expect(outcome.ok).toBe(true)
-    expect(outcome.presentation).toBe('report')
   })
 
   test('name=restart is a literal loop name, not a restart flag', async () => {
@@ -984,7 +980,6 @@ describe('runLoopStatusCommand restart results', () => {
       ok: true,
       summary: 'Restarted loop "my-loop"',
       message: output,
-      presentation: 'report',
     })
   })
 
@@ -997,7 +992,6 @@ describe('runLoopStatusCommand restart results', () => {
       ok: false,
       summary: 'Loop restart failed',
       message: output,
-      presentation: 'report',
     })
   })
 })

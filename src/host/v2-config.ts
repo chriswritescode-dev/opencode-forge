@@ -224,25 +224,12 @@ export function registerForgeCommandsV2(
         description,
         execute: async (input) => {
           const outcome = await runSessionCommand(sessionCommands, name, input.sessionID, input.prompt.text)
-          const trimmedArgs = input.prompt.text.trim()
-          const invoked = trimmedArgs ? `/${name} ${trimmedArgs}` : `/${name}`
-          const instruction = outcome.presentation === 'report'
-            ? 'Present this result clearly to the user without omitting key details. Do not call any tools or take any other action.'
-            : 'Briefly confirm this result to the user in one or two sentences. Do not call any tools or take any other action.'
-          const text = [
-            `The user ran ${invoked}.`,
-            'Forge has already processed this command with the following result:',
-            '',
-            outcome.message,
-            '',
-            instruction,
-          ].join('\n')
           await ctx.session.synthetic({
             sessionID: input.sessionID,
             description: outcome.summary,
-            text,
+            text: outcome.message,
             delivery: input.delivery,
-            resume: true,
+            resume: false,
           })
         },
       })

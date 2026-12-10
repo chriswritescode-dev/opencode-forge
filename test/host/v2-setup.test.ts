@@ -264,10 +264,9 @@ describe('V2 server setup', () => {
     })
 
     const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
-    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_auto', resume: true, delivery: 'queue' })
-    const text = (synthetic?.args[0] as { text: string }).text
-    expect(text).toContain('/auto-approve on')
-    expect(text).toContain('Auto-approve is now enabled')
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_auto', delivery: 'queue' })
+    expect((synthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
+    expect((synthetic?.args[0] as { text: string }).text).toContain('Auto-approve is now enabled')
   })
 
   test('running /sandbox status reports the sandbox state synthetically', async () => {
@@ -278,10 +277,9 @@ describe('V2 server setup', () => {
     await sandbox.execute({ sessionID: 'ses_host', prompt: { text: 'status', files: [] }, delivery: 'queue' })
 
     const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
-    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_host', resume: true, delivery: 'queue' })
-    const text = (synthetic?.args[0] as { text: string }).text
-    expect(text).toContain('/sandbox status')
-    expect(text).toMatch(/Sandbox is (off|on)/)
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_host', delivery: 'queue' })
+    expect((synthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
+    expect((synthetic?.args[0] as { text: string }).text).toMatch(/Sandbox is (off|on)/)
   })
 
   test('running /loop-status executes on the server and posts the report synthetically', async () => {
@@ -294,10 +292,9 @@ describe('V2 server setup', () => {
     expect(fake.calls.some((call) => call.method === 'session.prompt')).toBe(false)
     expect(fake.calls.some((call) => call.method === 'session.switchAgent')).toBe(false)
     const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
-    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_loop_status', resume: true, delivery: 'queue' })
-    const text = (synthetic?.args[0] as { text: string }).text
-    expect(text).toContain('No loops found.')
-    expect(text).toContain('Present this result clearly to the user without omitting key details.')
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_loop_status', delivery: 'queue' })
+    expect((synthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
+    expect((synthetic?.args[0] as { text: string }).text).toContain('No loops found.')
   })
 
   test('running /loop-status for a missing loop reports it synthetically', async () => {
@@ -312,8 +309,8 @@ describe('V2 server setup', () => {
     expect(synthetic?.args[0]).toMatchObject({
       sessionID: 'ses_missing',
       description: 'Loop "missing-loop" not found',
-      resume: true,
     })
+    expect((synthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
     expect((synthetic?.args[0] as { text: string }).text).toContain('No loop found for loop "missing-loop".')
   })
 
@@ -330,7 +327,8 @@ describe('V2 server setup', () => {
     ).resolves.toBeUndefined()
 
     const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
-    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_host', resume: true })
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_host' })
+    expect((synthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
     expect((synthetic?.args[0] as { description?: string }).description).toBe('/sandbox failed')
     expect((synthetic?.args[0] as { text: string }).text).toContain('Forge failed to start: db is corrupt')
   })

@@ -530,18 +530,13 @@ describe('registerForgeCommandsV2', () => {
     expect(commands.some((command) => command.name === 'loop-status')).toBe(true)
   })
 
-  test('executing a built-in command delegates to the runner and posts a synthetic confirmation', async () => {
+  test('executing a built-in command delegates to the runner and posts its result synthetically without resuming', async () => {
     const cfg = await configMaps()
     const { ctx, calls, commands } = createFakeV2Context()
     const run = vi.fn(async (name: string, sessionID: string, rawArgs: string) => ({
       ok: true,
       summary: `${name} summary`,
       message: `${name} result for ${rawArgs}`,
-      ...(name === 'loop-status'
-        ? { presentation: 'report' as const }
-        : name === 'auto-approve'
-          ? { presentation: 'confirm' as const }
-          : {}),
     }))
 
     await registerForgeCommandsV2(ctx, cfg.command, { run })
@@ -558,15 +553,9 @@ describe('registerForgeCommandsV2', () => {
       sessionID: 'ses_1',
       description: 'sandbox summary',
       delivery: 'queue',
-      resume: true,
     })
-    const sandboxText = (sandboxSynthetic?.args[0] as { text: string }).text
-    expect(sandboxText).toContain('/sandbox on')
-    expect(sandboxText).toContain('sandbox result for on')
-    expect(sandboxText).toContain(
-      'Briefly confirm this result to the user in one or two sentences. Do not call any tools or take any other action.',
-    )
-    expect(sandboxText).not.toContain('Present this result clearly to the user without omitting key details.')
+    expect((sandboxSynthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
+    expect((sandboxSynthetic?.args[0] as { text: string }).text).toBe('sandbox result for on')
 
     const autoApprove = requireCommand(commands, 'auto-approve')
     await autoApprove.execute({
@@ -580,15 +569,9 @@ describe('registerForgeCommandsV2', () => {
       sessionID: 'ses_2',
       description: 'auto-approve summary',
       delivery: 'steer',
-      resume: true,
     })
-    const autoText = (autoSynthetic?.args[0] as { text: string }).text
-    expect(autoText).toContain('/auto-approve status')
-    expect(autoText).toContain('auto-approve result for status')
-    expect(autoText).toContain(
-      'Briefly confirm this result to the user in one or two sentences. Do not call any tools or take any other action.',
-    )
-    expect(autoText).not.toContain('Present this result clearly to the user without omitting key details.')
+    expect((autoSynthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
+    expect((autoSynthetic?.args[0] as { text: string }).text).toBe('auto-approve result for status')
 
     const loopStatus = requireCommand(commands, 'loop-status')
     await loopStatus.execute({
@@ -602,15 +585,9 @@ describe('registerForgeCommandsV2', () => {
       sessionID: 'ses_3',
       description: 'loop-status summary',
       delivery: 'queue',
-      resume: true,
     })
-    const loopText = (loopSynthetic?.args[0] as { text: string }).text
-    expect(loopText).toContain('/loop-status name restart')
-    expect(loopText).toContain('loop-status result for name restart')
-    expect(loopText).toContain(
-      'Present this result clearly to the user without omitting key details. Do not call any tools or take any other action.',
-    )
-    expect(loopText).not.toContain('Briefly confirm this result to the user in one or two sentences.')
+    expect((loopSynthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
+    expect((loopSynthetic?.args[0] as { text: string }).text).toBe('loop-status result for name restart')
 
     expect(calls.some((call) => call.method === 'session.prompt')).toBe(false)
     expect(calls.some((call) => call.method === 'session.switchAgent')).toBe(false)
@@ -639,8 +616,8 @@ describe('registerForgeCommandsV2', () => {
       sessionID: 'ses_1',
       description: '/sandbox failed',
       delivery: 'queue',
-      resume: true,
     })
+    expect((synthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
     expect((synthetic?.args[0] as { text: string }).text).toContain('boom')
   })
 })
