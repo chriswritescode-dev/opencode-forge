@@ -185,7 +185,9 @@ describe('V2 server setup', () => {
     expect(fake.calls.filter((call) => call.method === 'agent.transform')).toHaveLength(1)
     expect(fake.agents.map((agent) => agent.id)).toContain('auditor')
     expect(fake.calls.filter((call) => call.method === 'command.transform')).toHaveLength(1)
-    expect(fake.commands.map((command) => command.name)).toContain('review')
+    expect(fake.commands.map((command) => command.name)).toContain('execute-plan')
+    expect(fake.commands.map((command) => command.name)).not.toContain('review')
+    expect(fake.commands.map((command) => command.name)).not.toContain('review-plan')
     expect(fake.hooks.map((hook) => `${hook.domain}.${hook.event}`)).toEqual(
       expect.arrayContaining([
         'tool.execute.before',
@@ -207,7 +209,9 @@ describe('V2 server setup', () => {
     expect(coreEvents.clients).toEqual([])
     expect(fake.tools.map((tool) => tool.name)).toContain('plan-read')
     expect(fake.agents.map((agent) => agent.id)).toContain('auditor')
-    expect(fake.commands.map((command) => command.name)).toContain('review')
+    expect(fake.commands.map((command) => command.name)).toContain('execute-plan')
+    expect(fake.commands.map((command) => command.name)).not.toContain('review')
+    expect(fake.commands.map((command) => command.name)).not.toContain('review-plan')
     expect(fake.hooks.map((hook) => `${hook.domain}.${hook.event}`)).toEqual(
       expect.arrayContaining([
         'tool.execute.before',
@@ -220,7 +224,7 @@ describe('V2 server setup', () => {
     )
   })
 
-  test('registers the sandbox and auto-approve commands before the core is ready', async () => {
+  test('registers the sandbox, auto-approve, and loop-status commands before the core is ready', async () => {
     gateCoreStart()
     const fake = createFakeV2Context()
 
@@ -228,7 +232,7 @@ describe('V2 server setup', () => {
 
     expect(coreEvents.clients).toEqual([])
     expect(fake.commands.map((command) => command.name)).toEqual(
-      expect.arrayContaining(['sandbox', 'auto-approve']),
+      expect.arrayContaining(['sandbox', 'auto-approve', 'loop-status']),
     )
   })
 
@@ -272,6 +276,22 @@ describe('V2 server setup', () => {
     const text = (synthetic?.args[0] as { text: string }).text
     expect(text).toContain('/sandbox status')
     expect(text).toMatch(/Sandbox is (off|on)/)
+  })
+
+  test('running /loop-status executes on the server and posts the report synthetically', async () => {
+    const fake = createFakeV2Context()
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    const loopStatus = fake.commands.find((command) => command.name === 'loop-status')!
+    await loopStatus.execute({ sessionID: 'ses_loop_status', prompt: { text: '', files: [] }, delivery: 'queue' })
+
+    expect(fake.calls.some((call) => call.method === 'session.prompt')).toBe(false)
+    expect(fake.calls.some((call) => call.method === 'session.switchAgent')).toBe(false)
+    const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_loop_status', resume: true, delivery: 'queue' })
+    const text = (synthetic?.args[0] as { text: string }).text
+    expect(text).toContain('No loops found.')
+    expect(text).toContain('Present this result clearly to the user without omitting key details.')
   })
 
   test('running /sandbox after a failed core start reports the failure synthetically', async () => {

@@ -9,7 +9,7 @@ import { parseModelString } from '../utils/model-fallback'
 import type { SessionCommandOutcome } from '../services/session-control-commands'
 import type { ForgeCore } from './forge-core'
 
-export type ForgeSessionCommandName = 'sandbox' | 'auto-approve'
+export type ForgeSessionCommandName = 'sandbox' | 'auto-approve' | 'loop-status'
 
 export interface ForgeSessionCommandRunner {
   run(name: ForgeSessionCommandName, sessionID: string, rawArgs: string): Promise<SessionCommandOutcome>
@@ -194,6 +194,10 @@ export function registerForgeCommandsV2(
         name: 'auto-approve',
         description: 'Toggle or inspect permission auto-approve for this session (usage: /auto-approve [on|off|toggle|status])',
       },
+      {
+        name: 'loop-status',
+        description: 'Check loop status or restart a loop (usage: /loop-status [name] [restart] [force])',
+      },
     ]
     for (const { name, description } of builtins) {
       if (Object.hasOwn(cfgCommand, name)) continue
@@ -204,13 +208,16 @@ export function registerForgeCommandsV2(
           const outcome = await sessionCommands.run(name, input.sessionID, input.prompt.text)
           const trimmedArgs = input.prompt.text.trim()
           const invoked = trimmedArgs ? `/${name} ${trimmedArgs}` : `/${name}`
+          const instruction = outcome.presentation === 'report'
+            ? 'Present this result clearly to the user without omitting key details. Do not call any tools or take any other action.'
+            : 'Briefly confirm this result to the user in one or two sentences. Do not call any tools or take any other action.'
           const text = [
             `The user ran ${invoked}.`,
             'Forge has already processed this command with the following result:',
             '',
             outcome.message,
             '',
-            'Briefly confirm this result to the user in one or two sentences. Do not call any tools or take any other action.',
+            instruction,
           ].join('\n')
           await ctx.session.synthetic({
             sessionID: input.sessionID,

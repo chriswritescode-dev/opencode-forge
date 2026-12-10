@@ -1301,6 +1301,11 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     },
     getSessionAutoApproveState,
     setSessionAutoApprove,
+    getLoopStatus: (input, sessionId) =>
+      tools['loop-status'].execute(
+        { name: input.name, restart: input.restart ?? false, force: input.force ?? false },
+        { sessionID: sessionId, messageID: '', agent: '', signal: new AbortController().signal },
+      ),
   })
 
   return {

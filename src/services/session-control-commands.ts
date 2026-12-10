@@ -17,11 +17,18 @@ export interface SessionCommandOutcome {
   ok: boolean
   summary: string
   message: string
+  presentation?: 'confirm' | 'report'
 }
 
 export interface ActiveLoopSummary {
   loopName: string
   sandbox: boolean
+}
+
+export interface LoopStatusCommandInput {
+  name?: string
+  restart?: boolean
+  force?: boolean
 }
 
 export interface SessionControlCommandsDeps {
@@ -32,12 +39,14 @@ export interface SessionControlCommandsDeps {
   resolveActiveLoopForSession(sessionId: string): Promise<ActiveLoopSummary | null>
   getSessionAutoApproveState(sessionId: string): Promise<ForgeAutoApproveState>
   setSessionAutoApprove(sessionId: string, enabled: boolean): Promise<ForgeAutoApproveState>
+  getLoopStatus(input: LoopStatusCommandInput, sessionId: string): Promise<string>
   reconcileTimeoutMs?: number
 }
 
 export interface SessionControlCommands {
   runSandboxCommand(sessionID: string, rawArgs: string): Promise<SessionCommandOutcome>
   runAutoApproveCommand(sessionID: string, rawArgs: string): Promise<SessionCommandOutcome>
+  runLoopStatusCommand(sessionID: string, rawArgs: string): Promise<SessionCommandOutcome>
 }
 
 type ToggleAction = 'toggle' | 'on' | 'off' | 'status'
@@ -76,6 +85,72 @@ function parseToggleAction(command: string, rawArgs: string): ParseResult {
       summary: `/${command}: invalid argument`,
       message: `Invalid argument "${trimmed}". Usage: /${command} [on|off|toggle|status]`,
     },
+  }
+}
+
+type LoopStatusInvalidReason = 'missing-name' | 'force-without-restart' | 'invalid'
+
+type LoopStatusParseResult =
+  | { kind: 'ok'; input: LoopStatusCommandInput }
+  | { kind: 'invalid'; reason: LoopStatusInvalidReason }
+
+function parseLoopStatusArgs(rawArgs: string): LoopStatusParseResult {
+  const tokens = rawArgs
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 0)
+  let name: string | undefined
+  let restart = false
+  let force = false
+  for (const token of tokens) {
+    const lower = token.toLowerCase()
+    if (lower === 'restart' || lower === '--restart' || lower === 'restart=true') {
+      restart = true
+    } else if (lower === 'restart=false') {
+      restart = false
+    } else if (lower === 'force' || lower === '--force' || lower === 'force=true') {
+      force = true
+    } else if (lower === 'force=false') {
+      force = false
+    } else if (lower.startsWith('name=')) {
+      const value = token.slice(5)
+      if (value.length === 0 || name !== undefined) return { kind: 'invalid', reason: 'invalid' }
+      name = value
+    } else if (token.startsWith('--') || token.includes('=')) {
+      return { kind: 'invalid', reason: 'invalid' }
+    } else {
+      if (name !== undefined) return { kind: 'invalid', reason: 'invalid' }
+      name = token
+    }
+  }
+  if (force && !restart) return { kind: 'invalid', reason: 'force-without-restart' }
+  if (restart && !name) return { kind: 'invalid', reason: 'missing-name' }
+  const input: LoopStatusCommandInput = {}
+  if (name !== undefined) input.name = name
+  if (restart) input.restart = true
+  if (force) input.force = true
+  return { kind: 'ok', input }
+}
+
+function loopStatusInvalidOutcome(reason: LoopStatusInvalidReason, trimmed: string): SessionCommandOutcome {
+  if (reason === 'missing-name') {
+    return {
+      ok: false,
+      summary: '/loop-status: missing loop name',
+      message: 'Specify a loop name to restart. Usage: /loop-status <name> restart [force]',
+    }
+  }
+  if (reason === 'force-without-restart') {
+    return {
+      ok: false,
+      summary: '/loop-status: invalid argument',
+      message: `Invalid arguments "${trimmed}". Use restart with force. Usage: /loop-status [name] [restart] [force]`,
+    }
+  }
+  return {
+    ok: false,
+    summary: '/loop-status: invalid argument',
+    message: `Invalid arguments "${trimmed}". Usage: /loop-status [name] [restart] [force]`,
   }
 }
 
@@ -402,5 +477,51 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
     return { ok: true, summary: 'Auto-approve turned on', message }
   }
 
-  return { runSandboxCommand, runAutoApproveCommand }
+  const runLoopStatusCommand = async (sessionID: string, rawArgs: string): Promise<SessionCommandOutcome> => {
+    const parsed = parseLoopStatusArgs(rawArgs)
+    if (parsed.kind === 'invalid') return loopStatusInvalidOutcome(parsed.reason, rawArgs.trim())
+
+    let output: string
+    try {
+      output = await deps.getLoopStatus(parsed.input, sessionID)
+    } catch (err) {
+      return {
+        ok: false,
+        summary: 'Loop status failed',
+        message: `Could not read loop status: ${errorMessage(err)}`,
+      }
+    }
+
+    const firstLine = output
+      .split('\n')
+      .map((line) => line.trim())
+      .find(Boolean) ?? 'Loop status'
+    let ok = true
+    let summary = firstLine
+
+    if (parsed.input.restart) {
+      if (output.startsWith('Restarted loop')) {
+        ok = true
+        summary = firstLine
+      } else {
+        ok = false
+        summary = 'Loop restart failed'
+      }
+    } else if (parsed.input.name) {
+      if (output.startsWith('Multiple loops match')) {
+        ok = false
+        summary = `Multiple loops match "${parsed.input.name}"`
+      } else if (output.startsWith('No loop found')) {
+        ok = false
+        summary = `Loop "${parsed.input.name}" not found`
+      } else {
+        ok = true
+        summary = `Loop status: ${parsed.input.name}`
+      }
+    }
+
+    return { ok, summary, message: output, presentation: 'report' }
+  }
+
+  return { runSandboxCommand, runAutoApproveCommand, runLoopStatusCommand }
 }

@@ -93,14 +93,8 @@ export interface MergedAgentConfigIndex {
 
 function buildPluginCommands(promptsDir?: string): PluginCommandIndex {
   return {
-    review: { description: 'Run a code review.', agent: 'auditor', subtask: true,
-      template: loadPrompt(['commands','review.md'], promptsDir) },
-    'review-plan': { description: 'Review a completed implementation against its original plan.', agent: 'auditor', subtask: true,
-      template: loadPrompt(['commands','review-plan.md'], promptsDir) },
     'execute-plan': { description: 'Execute a plan in an iterative development loop, or a fresh standalone session', agent: 'code', subtask: false,
       template: loadPrompt(['commands','execute-plan.md'], promptsDir) },
-    'loop-status': { description: 'Check status of all active loops', agent: 'code', subtask: false,
-      template: loadPrompt(['commands','loop-status.md'], promptsDir) },
     'loop-cancel': { description: 'Cancel the active loop', agent: 'code', subtask: false,
       template: loadPrompt(['commands','loop-cancel.md'], promptsDir) },
   }
