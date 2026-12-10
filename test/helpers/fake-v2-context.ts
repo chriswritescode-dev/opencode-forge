@@ -111,6 +111,14 @@ function makeSessionDefaults(directory: string): Record<string, AnyMethod> {
     switchAgent: async () => {},
     switchModel: async () => {},
     prompt: async () => ({ id: 'msg_fake_1', sessionID: 'ses_fake_1', time: { created: 1 }, type: 'user', text: '' }),
+    synthetic: async (input?: { sessionID?: string; id?: string; text?: string; description?: string; delivery?: 'steer' | 'queue' }) => ({
+      id: input?.id ?? 'inbox_fake_synthetic_1',
+      sessionID: input?.sessionID ?? session.id,
+      time: { created: 1 },
+      type: 'synthetic',
+      payload: { text: input?.text ?? '', description: input?.description },
+      delivery: input?.delivery ?? 'steer',
+    }),
     compact: async (input?: { sessionID?: string; id?: string }) => ({
       id: input?.id ?? 'inbox_fake_compact_1',
       sessionID: input?.sessionID ?? session.id,

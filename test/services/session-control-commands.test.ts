@@ -1,0 +1,728 @@
+import { describe, test, expect, vi } from 'vitest'
+import {
+  createSessionControlCommands,
+  SANDBOX_COMMAND_RECONCILE_TIMEOUT_MS,
+  type ActiveLoopSummary,
+  type SessionControlCommandsDeps,
+} from '../../src/services/session-control-commands'
+import {
+  FORGE_HOST_SANDBOX_DISABLED_ERROR,
+  type ForgeAutoApproveState,
+  type ForgeHostSandboxState,
+} from '../../src/host/forge-rpc'
+import type {
+  SessionSandboxAppliedState,
+  SessionSandboxControllerState,
+  SessionSandboxDesiredState,
+} from '../../src/storage/session-sandbox-state'
+
+const SESSION = 'ses-1'
+const PARENT = 'ses-parent'
+
+function baseState(overrides: Partial<ForgeHostSandboxState> = {}): ForgeHostSandboxState {
+  return {
+    configEnabled: true,
+    hostSessionsDefault: false,
+    desired: null,
+    applied: null,
+    controller: null,
+    ...overrides,
+  }
+}
+
+function desired(
+  revision: string,
+  sessions: Record<string, boolean> = {},
+  defaultEnabled?: boolean,
+): SessionSandboxDesiredState {
+  const state: SessionSandboxDesiredState = { version: 2, revision, sessions, requestedAt: 1 }
+  if (defaultEnabled !== undefined) state.defaultEnabled = defaultEnabled
+  return state
+}
+
+function applied(revision: string, running: boolean, error: string | null = null): SessionSandboxAppliedState {
+  return { version: 2, revision, running, error, appliedAt: 1 }
+}
+
+function controller(revision: string | null, phase: SessionSandboxControllerState['phase']): SessionSandboxControllerState {
+  return { version: 1, phase, revision }
+}
+
+function createDeps(overrides: Partial<SessionControlCommandsDeps> = {}): SessionControlCommandsDeps {
+  return {
+    getHostSandboxState: () => baseState(),
+    requestHostSandbox: () => ({ revision: 'rev-next' }),
+    reconcileHostSandbox: async () => {},
+    getParentSessionId: async () => null,
+    resolveActiveLoopForSession: async () => null,
+    getSessionAutoApproveState: async () => ({ enabled: false, inherited: false }),
+    setSessionAutoApprove: async (_sessionId, enabled) => ({ enabled, inherited: false }),
+    ...overrides,
+  }
+}
+
+function commands(deps: SessionControlCommandsDeps = createDeps()) {
+  return createSessionControlCommands(deps)
+}
+
+describe('SANDBOX_COMMAND_RECONCILE_TIMEOUT_MS', () => {
+  test('is fifteen seconds', () => {
+    expect(SANDBOX_COMMAND_RECONCILE_TIMEOUT_MS).toBe(15_000)
+  })
+})
+
+describe('runSandboxCommand argument parsing', () => {
+  test.each([
+    ['', 'toggle'],
+    ['   ', 'toggle'],
+    ['toggle', 'toggle'],
+    ['TOGGLE', 'toggle'],
+    ['on', 'on'],
+    ['enable', 'on'],
+    ['true', 'on'],
+    ['off', 'off'],
+    ['disable', 'off'],
+    ['false', 'off'],
+    ['status', 'status'],
+    ['info', 'status'],
+  ])('parses "%s" as a valid action', async (args, action) => {
+    const deps = createDeps({ resolveActiveLoopForSession: async () => ({ loopName: 'loop-a', sandbox: false }) })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, args)
+    if (action === 'status') {
+      expect(outcome.summary).toBe('Sandbox is off (loop loop-a)')
+    } else {
+      expect(outcome.ok).toBe(false)
+      expect(outcome.summary).toBe('Sandbox controlled by loop loop-a')
+    }
+  })
+
+  test('rejects an invalid argument with usage text', async () => {
+    const outcome = await commands().runSandboxCommand(SESSION, '  maybe  ')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: '/sandbox: invalid argument',
+      message: 'Invalid argument "maybe". Usage: /sandbox [on|off|toggle|status]',
+    })
+  })
+
+  test('rejects multiple tokens', async () => {
+    const outcome = await commands().runSandboxCommand(SESSION, 'on off')
+    expect(outcome.ok).toBe(false)
+    expect(outcome.summary).toBe('/sandbox: invalid argument')
+  })
+})
+
+describe('runSandboxCommand loop handling', () => {
+  test('reports loop status when the loop sandbox is on', async () => {
+    const outcome = await commands(
+      createDeps({ resolveActiveLoopForSession: async () => ({ loopName: 'loop-a', sandbox: true }) }),
+    ).runSandboxCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Sandbox is on (loop loop-a)',
+      message:
+        'Sandbox is on for this session. This session belongs to active loop "loop-a", so its sandbox is controlled by the loop configuration.',
+    })
+  })
+
+  test('refuses toggling when the session belongs to a loop', async () => {
+    const outcome = await commands(
+      createDeps({ resolveActiveLoopForSession: async () => ({ loopName: 'loop-a', sandbox: false }) }),
+    ).runSandboxCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Sandbox controlled by loop loop-a',
+      message:
+        'Cannot toggle the host-session sandbox here: this session belongs to active loop "loop-a" (loop sandbox is currently off).',
+    })
+  })
+
+  test('reports unavailable when loop lookup throws', async () => {
+    const outcome = await commands(
+      createDeps({
+        resolveActiveLoopForSession: async () => {
+          throw new Error('loop service down')
+        },
+      }),
+    ).runSandboxCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Sandbox unavailable',
+      message: 'Could not verify whether this session is in a loop: loop service down',
+    })
+  })
+})
+
+describe('runSandboxCommand host state guards', () => {
+  test('reports an unavailable host state', async () => {
+    const outcome = await commands(createDeps({ getHostSandboxState: () => ({ error: 'db locked' }) })).runSandboxCommand(
+      SESSION,
+      'status',
+    )
+    expect(outcome).toEqual({ ok: false, summary: 'Sandbox unavailable', message: 'Sandbox unavailable: db locked' })
+  })
+
+  test('reports disabled config', async () => {
+    const outcome = await commands(
+      createDeps({ getHostSandboxState: () => baseState({ configEnabled: false }) }),
+    ).runSandboxCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Sandbox disabled in config',
+      message: FORGE_HOST_SANDBOX_DISABLED_ERROR,
+    })
+  })
+})
+
+describe('runSandboxCommand status', () => {
+  test('off by default', async () => {
+    const outcome = await commands().runSandboxCommand(SESSION, 'status')
+    expect(outcome.ok).toBe(true)
+    expect(outcome.summary).toBe('Sandbox is off')
+    expect(outcome.message).toContain('project default')
+  })
+
+  test('on and running for the session', async () => {
+    const state = baseState({
+      desired: desired('r1', { [SESSION]: true }),
+      applied: applied('r1', true),
+      controller: controller('r1', 'ready'),
+    })
+    const outcome = await commands(createDeps({ getHostSandboxState: () => state })).runSandboxCommand(SESSION, 'status')
+    expect(outcome.summary).toBe('Sandbox is on (running)')
+    expect(outcome.message).toBe('Sandbox is on for this session (running).')
+  })
+
+  test('on and starting', async () => {
+    const state = baseState({
+      desired: desired('r1', { [SESSION]: true }),
+      controller: controller('r1', 'loading'),
+    })
+    const outcome = await commands(createDeps({ getHostSandboxState: () => state })).runSandboxCommand(SESSION, 'status')
+    expect(outcome.summary).toBe('Sandbox is on (starting)')
+  })
+
+  test('on and pending when nothing is applied', async () => {
+    const state = baseState({ desired: desired('r1', { [SESSION]: true }) })
+    const outcome = await commands(createDeps({ getHostSandboxState: () => state })).runSandboxCommand(SESSION, 'status')
+    expect(outcome.summary).toBe('Sandbox is on (pending)')
+  })
+
+  test('on and failed includes the error', async () => {
+    const state = baseState({
+      desired: desired('r1', { [SESSION]: true }),
+      applied: applied('r1', false, 'container broke'),
+    })
+    const outcome = await commands(createDeps({ getHostSandboxState: () => state })).runSandboxCommand(SESSION, 'status')
+    expect(outcome.summary).toBe('Sandbox is on (failed: container broke)')
+    expect(outcome.message).toContain('failed: container broke')
+  })
+
+  test('inherited from an ancestor session', async () => {
+    const state = baseState({ desired: desired('r1', { [PARENT]: true }), applied: applied('r1', true) })
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      getParentSessionId: async (sessionId) => (sessionId === SESSION ? PARENT : null),
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'status')
+    expect(outcome.summary).toBe('Sandbox is on (running)')
+    expect(outcome.message).toContain(`inherited from parent session ${PARENT}`)
+  })
+
+  test('on from the project default', async () => {
+    const state = baseState({ hostSessionsDefault: true })
+    const outcome = await commands(createDeps({ getHostSandboxState: () => state })).runSandboxCommand(SESSION, 'status')
+    expect(outcome.summary).toBe('Sandbox is on (pending)')
+    expect(outcome.message).toContain('project default')
+  })
+})
+
+describe('runSandboxCommand toggling', () => {
+  test('already on is a no-op', async () => {
+    const requestHostSandbox = vi.fn()
+    const state = baseState({
+      desired: desired('r1', { [SESSION]: true }),
+      applied: applied('r1', true),
+    })
+    const outcome = await commands(
+      createDeps({ getHostSandboxState: () => state, requestHostSandbox }),
+    ).runSandboxCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Sandbox already on',
+      message: 'Sandbox is already on and running for this session.',
+    })
+    expect(requestHostSandbox).not.toHaveBeenCalled()
+  })
+
+  test('already off is a no-op when nothing is wanted', async () => {
+    const requestHostSandbox = vi.fn()
+    const state = baseState({ desired: desired('r1', { [SESSION]: false }), applied: applied('r1', false) })
+    const outcome = await commands(
+      createDeps({ getHostSandboxState: () => state, requestHostSandbox }),
+    ).runSandboxCommand(SESSION, 'off')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Sandbox already off',
+      message: 'Sandbox is already off for this session.',
+    })
+    expect(requestHostSandbox).not.toHaveBeenCalled()
+  })
+
+  test('reports a request error', async () => {
+    const outcome = await commands(createDeps({ requestHostSandbox: () => ({ error: 'nope' }) })).runSandboxCommand(
+      SESSION,
+      'on',
+    )
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Sandbox toggle failed',
+      message: 'Sandbox toggle failed: nope',
+    })
+  })
+
+  test('turning on succeeds once applied running', async () => {
+    const requestHostSandbox = vi.fn(() => ({ revision: 'rev-next' }))
+    let state = baseState()
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      requestHostSandbox,
+      reconcileHostSandbox: async () => {
+        state = baseState({ desired: desired('rev-next', { [SESSION]: true }), applied: applied('rev-next', true) })
+      },
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'toggle')
+    expect(requestHostSandbox).toHaveBeenCalledWith({ sessionId: SESSION, enabled: true })
+    expect(outcome.ok).toBe(true)
+    expect(outcome.summary).toBe('Sandbox turned on')
+    expect(outcome.message).toContain('Sandbox is now on for this session.')
+  })
+
+  test('turning on reports a superseded revision', async () => {
+    let state = baseState()
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      requestHostSandbox: () => ({ revision: 'rev-next' }),
+      reconcileHostSandbox: async () => {
+        state = baseState({ desired: desired('rev-newer', { [SESSION]: true }) })
+      },
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Sandbox updated',
+      message: 'Sandbox preference was updated, but a newer sandbox change superseded it.',
+    })
+  })
+
+  test('turning on reports a start failure', async () => {
+    let state = baseState()
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      requestHostSandbox: () => ({ revision: 'rev-next' }),
+      reconcileHostSandbox: async () => {
+        state = baseState({ desired: desired('rev-next', { [SESSION]: true }), applied: applied('rev-next', false, 'boom') })
+      },
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'on')
+    expect(outcome.ok).toBe(false)
+    expect(outcome.summary).toBe('Sandbox failed to start')
+    expect(outcome.message).toContain('Sandbox failed to start: boom.')
+  })
+
+  test('turning on reports a reconcile error', async () => {
+    let state = baseState()
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      requestHostSandbox: () => ({ revision: 'rev-next' }),
+      reconcileHostSandbox: async () => {
+        state = baseState({ desired: desired('rev-next', { [SESSION]: true }) })
+        throw new Error('reconcile boom')
+      },
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'on')
+    expect(outcome.ok).toBe(false)
+    expect(outcome.summary).toBe('Sandbox toggle failed')
+    expect(outcome.message).toContain('Sandbox toggle failed: reconcile boom.')
+  })
+
+  test('turning on reports not confirmed when nothing applied', async () => {
+    let state = baseState()
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      requestHostSandbox: () => ({ revision: 'rev-next' }),
+      reconcileHostSandbox: async () => {
+        state = baseState({ desired: desired('rev-next', { [SESSION]: true }) })
+      },
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Sandbox not confirmed',
+      message: 'Sandbox preference was saved, but the sandbox did not confirm running. Run /sandbox status to check.',
+    })
+  })
+
+  test('turning on surfaces a fresh host state error', async () => {
+    const getHostSandboxState = vi
+      .fn()
+      .mockReturnValueOnce(baseState())
+      .mockReturnValue({ error: 'after boom' })
+    const deps = createDeps({ getHostSandboxState, requestHostSandbox: () => ({ revision: 'rev-next' }) })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Sandbox toggle failed',
+      message: 'Sandbox toggle failed: after boom',
+    })
+  })
+
+  test('turning on reports a timeout', async () => {
+    const deps = createDeps({
+      getHostSandboxState: () => baseState(),
+      requestHostSandbox: () => ({ revision: 'rev-next' }),
+      reconcileHostSandbox: () => new Promise<void>(() => {}),
+      reconcileTimeoutMs: 5,
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'on')
+    expect(outcome.ok).toBe(false)
+    expect(outcome.summary).toBe('Sandbox toggle failed')
+    expect(outcome.message).toContain('timed out waiting for sandbox reconciliation')
+  })
+
+  test('turning off succeeds once the sandbox is stopped', async () => {
+    let state = baseState({ desired: desired('r1', { [SESSION]: true }), applied: applied('r1', true) })
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      requestHostSandbox: () => ({ revision: 'rev-next' }),
+      reconcileHostSandbox: async () => {
+        state = baseState({ desired: desired('rev-next', { [SESSION]: false }), applied: applied('rev-next', false) })
+      },
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'off')
+    expect(outcome.ok).toBe(true)
+    expect(outcome.summary).toBe('Sandbox turned off')
+    expect(outcome.message).toContain('Sandbox is now off for this session; its agent shell, glob, and grep calls run on the host.')
+  })
+
+  test('turning off reports a stop error', async () => {
+    let state = baseState({ desired: desired('r1', { [SESSION]: true }), applied: applied('r1', true) })
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      requestHostSandbox: () => ({ revision: 'rev-next' }),
+      reconcileHostSandbox: async () => {
+        state = baseState({
+          desired: desired('rev-next', { [SESSION]: false }),
+          applied: applied('rev-next', true, 'stop failed'),
+        })
+      },
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'off')
+    expect(outcome.ok).toBe(false)
+    expect(outcome.summary).toBe('Sandbox off (stop error)')
+    expect(outcome.message).toContain('stopping the sandbox container failed: stop failed.')
+  })
+
+  test('turning off reports a pending stop on reconcile error', async () => {
+    let state = baseState({ desired: desired('r1', { [SESSION]: true }), applied: applied('r1', true) })
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      requestHostSandbox: () => ({ revision: 'rev-next' }),
+      reconcileHostSandbox: async () => {
+        state = baseState({ desired: desired('rev-next', { [SESSION]: false }) })
+        throw new Error('reconcile boom')
+      },
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'off')
+    expect(outcome.ok).toBe(false)
+    expect(outcome.summary).toBe('Sandbox off (pending stop)')
+    expect(outcome.message).toContain('reconciliation did not finish (reconcile boom)')
+  })
+
+  test('turning off reports a superseded revision', async () => {
+    let state = baseState({ desired: desired('r1', { [SESSION]: true }), applied: applied('r1', true) })
+    const deps = createDeps({
+      getHostSandboxState: () => state,
+      requestHostSandbox: () => ({ revision: 'rev-next' }),
+      reconcileHostSandbox: async () => {
+        state = baseState({ desired: desired('rev-newer', { [SESSION]: false }) })
+      },
+    })
+    const outcome = await commands(deps).runSandboxCommand(SESSION, 'off')
+    expect(outcome.ok).toBe(true)
+    expect(outcome.summary).toBe('Sandbox updated')
+  })
+})
+
+describe('runAutoApproveCommand argument parsing', () => {
+  test('rejects an invalid argument with usage text', async () => {
+    const outcome = await commands().runAutoApproveCommand(SESSION, 'wat')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: '/auto-approve: invalid argument',
+      message: 'Invalid argument "wat". Usage: /auto-approve [on|off|toggle|status]',
+    })
+  })
+
+  test('accepts enable as on', async () => {
+    const setSessionAutoApprove = vi.fn(async (_sessionId: string, enabled: boolean) => ({ enabled, inherited: false }))
+    const mutating = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => ({ enabled: false, inherited: false }),
+        setSessionAutoApprove,
+      }),
+    ).runAutoApproveCommand(SESSION, 'enable')
+    expect(mutating.ok).toBe(true)
+    expect(setSessionAutoApprove).toHaveBeenCalledWith(SESSION, true)
+  })
+})
+
+describe('runAutoApproveCommand status', () => {
+  test('reports an unavailable state', async () => {
+    const outcome = await commands(
+      createDeps({ getSessionAutoApproveState: async () => ({ error: 'lookup failed' }) }),
+    ).runAutoApproveCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Auto-approve unavailable',
+      message: 'Auto-approve unavailable: lookup failed',
+    })
+  })
+
+  test('reports loop control', async () => {
+    const outcome = await commands(
+      createDeps({ resolveActiveLoopForSession: async () => ({ loopName: 'loop-a', sandbox: true }) }),
+    ).runAutoApproveCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Auto-approve is on (loop loop-a)',
+      message:
+        'Auto-approve is active because this session belongs to active loop "loop-a" (loop sessions auto-approve everything not denied).',
+    })
+  })
+
+  test('falls back to session state when loop lookup throws', async () => {
+    const outcome = await commands(
+      createDeps({
+        resolveActiveLoopForSession: async () => {
+          throw new Error('loop down')
+        },
+        getSessionAutoApproveState: async () => ({ enabled: false, inherited: false }),
+      }),
+    ).runAutoApproveCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Auto-approve is off',
+      message: 'Auto-approve is off for this session.',
+    })
+  })
+
+  test('reports inherited state', async () => {
+    const outcome = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => ({ enabled: true, inherited: true, ownerSessionId: PARENT }),
+      }),
+    ).runAutoApproveCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Auto-approve is on (inherited)',
+      message: `Auto-approve is on for this session (inherited from parent session ${PARENT}).`,
+    })
+  })
+
+  test('reports enabled with sandbox on', async () => {
+    const state = baseState({
+      hostSessionsDefault: true,
+      desired: desired('r1', {}),
+      applied: applied('r1', true),
+    })
+    const outcome = await commands(
+      createDeps({
+        getHostSandboxState: () => state,
+        getSessionAutoApproveState: async () => ({ enabled: true, inherited: false }),
+      }),
+    ).runAutoApproveCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Auto-approve is on',
+      message: 'Auto-approve is on for this session and its subagents (host sandbox is on).',
+    })
+  })
+
+  test('reports enabled with sandbox off', async () => {
+    const outcome = await commands(
+      createDeps({ getSessionAutoApproveState: async () => ({ enabled: true, inherited: false }) }),
+    ).runAutoApproveCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Auto-approve is on',
+      message:
+        'Auto-approve is on for this session and its subagents. Host sandbox is off: approved commands run directly on your machine.',
+    })
+  })
+
+  test('reports enabled with sandbox config disabled as off', async () => {
+    const outcome = await commands(
+      createDeps({
+        getHostSandboxState: () => baseState({ configEnabled: false }),
+        getSessionAutoApproveState: async () => ({ enabled: true, inherited: false }),
+      }),
+    ).runAutoApproveCommand(SESSION, 'status')
+    expect(outcome.message).toContain('Host sandbox is off')
+  })
+
+  test('reports off', async () => {
+    const outcome = await commands().runAutoApproveCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Auto-approve is off',
+      message: 'Auto-approve is off for this session.',
+    })
+  })
+})
+
+describe('runAutoApproveCommand toggling', () => {
+  test('already on is a no-op', async () => {
+    const setSessionAutoApprove = vi.fn()
+    const outcome = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => ({ enabled: true, inherited: false }),
+        setSessionAutoApprove,
+      }),
+    ).runAutoApproveCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Auto-approve already on',
+      message: 'Auto-approve is already on for this session and its subagents.',
+    })
+    expect(setSessionAutoApprove).not.toHaveBeenCalled()
+  })
+
+  test('already on inherited is a no-op', async () => {
+    const outcome = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => ({ enabled: true, inherited: true, ownerSessionId: PARENT }),
+      }),
+    ).runAutoApproveCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Auto-approve already on',
+      message: `Auto-approve is already on for this session (inherited from parent session ${PARENT}).`,
+    })
+  })
+
+  test('already off inside a loop is reported as loop controlled', async () => {
+    const outcome = await commands(
+      createDeps({
+        resolveActiveLoopForSession: async () => ({ loopName: 'loop-a', sandbox: true }),
+        getSessionAutoApproveState: async () => ({ enabled: false, inherited: false }),
+      }),
+    ).runAutoApproveCommand(SESSION, 'off')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Auto-approve controlled by loop loop-a',
+      message: 'Loop sessions already auto-approve everything not denied.',
+    })
+  })
+
+  test('already off is a no-op', async () => {
+    const outcome = await commands().runAutoApproveCommand(SESSION, 'off')
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Auto-approve already off',
+      message: 'Auto-approve is already off for this session.',
+    })
+  })
+
+  test('reports a set error', async () => {
+    const outcome = await commands(
+      createDeps({ setSessionAutoApprove: async () => ({ error: 'write failed' }) }),
+    ).runAutoApproveCommand(SESSION, 'on')
+    expect(outcome).toEqual({ ok: false, summary: 'Auto-approve unchanged', message: 'write failed' })
+  })
+
+  test('turning off disables auto-approve', async () => {
+    const setSessionAutoApprove = vi.fn(async () => ({ enabled: false, inherited: false }))
+    const outcome = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => ({ enabled: true, inherited: false }),
+        setSessionAutoApprove,
+      }),
+    ).runAutoApproveCommand(SESSION, 'off')
+    expect(setSessionAutoApprove).toHaveBeenCalledWith(SESSION, false)
+    expect(outcome).toEqual({
+      ok: true,
+      summary: 'Auto-approve turned off',
+      message: 'Auto-approve is now disabled for this session.',
+    })
+  })
+
+  test('turning on includes expiry and sandbox notice when sandboxed', async () => {
+    const state = baseState({
+      hostSessionsDefault: true,
+      desired: desired('r1', {}),
+      applied: applied('r1', true),
+    })
+    const outcome = await commands(
+      createDeps({
+        getHostSandboxState: () => state,
+        getSessionAutoApproveState: async () => ({ enabled: false, inherited: false }),
+        setSessionAutoApprove: async () => ({ enabled: true, inherited: false }),
+      }),
+    ).runAutoApproveCommand(SESSION, 'toggle')
+    expect(outcome.ok).toBe(true)
+    expect(outcome.summary).toBe('Auto-approve turned on')
+    expect(outcome.message).toBe(
+      'Auto-approve is now enabled for this session and its subagents. Nothing will prompt: deny rules and autoApprove.deny rules are denied, everything else is allowed. Expires after 15 days idle.',
+    )
+  })
+
+  test('turning on warns when the host sandbox is off', async () => {
+    const outcome = await commands(
+      createDeps({
+        getHostSandboxState: () => baseState(),
+        getSessionAutoApproveState: async () => ({ enabled: false, inherited: false }),
+        setSessionAutoApprove: async () => ({ enabled: true, inherited: false }),
+      }),
+    ).runAutoApproveCommand(SESSION, 'on')
+    expect(outcome.message).toContain(
+      'Host sandbox is off: approved commands run directly on your machine.',
+    )
+  })
+
+  test('turning off with toggle uses the current state', async () => {
+    const setSessionAutoApprove = vi.fn(async (_sessionId: string, enabled: boolean) => ({ enabled, inherited: false }))
+    const outcome = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => ({ enabled: true, inherited: false }),
+        setSessionAutoApprove,
+      }),
+    ).runAutoApproveCommand(SESSION, '')
+    expect(setSessionAutoApprove).toHaveBeenCalledWith(SESSION, false)
+    expect(outcome.summary).toBe('Auto-approve turned off')
+  })
+})
+
+describe('active loop summaries are passed through untouched', () => {
+  test('sandbox command reads loop sandbox flag', async () => {
+    const loop: ActiveLoopSummary = { loopName: 'loop-b', sandbox: true }
+    const outcome = await commands(createDeps({ resolveActiveLoopForSession: async () => loop })).runSandboxCommand(
+      SESSION,
+      'status',
+    )
+    expect(outcome.summary).toBe('Sandbox is on (loop loop-b)')
+  })
+})
+
+describe('auto-approve set state type', () => {
+  test('enabled result type is respected', async () => {
+    const nextState: ForgeAutoApproveState = { enabled: true, inherited: false }
+    const outcome = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => ({ enabled: false, inherited: false }),
+        setSessionAutoApprove: async () => nextState,
+      }),
+    ).runAutoApproveCommand(SESSION, 'on')
+    expect(outcome.ok).toBe(true)
+  })
+})

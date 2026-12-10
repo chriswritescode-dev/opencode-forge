@@ -788,6 +788,47 @@ describe('SessionSandboxController', () => {
     }
   })
 
+  test('reconcileNow applies a newly written desired revision without advancing the poll timer', async () => {
+    vi.useFakeTimers()
+    try {
+      repo.setDesired(PROJECT, makeDesired({ revision: 'rev-1' }))
+      const controller = createController({ pollIntervalMs: 60_000 })
+      await controller.start()
+      expect(repo.getApplied(PROJECT)).toMatchObject({ revision: 'rev-1', running: true, error: null })
+      manager.ensureRunningCalls.length = 0
+
+      repo.setDesired(PROJECT, makeDesired({ revision: 'rev-2' }))
+      expect(repo.getApplied(PROJECT)?.revision).toBe('rev-1')
+
+      await controller.reconcileNow()
+
+      expect(repo.getApplied(PROJECT)).toMatchObject({ revision: 'rev-2', running: true, error: null })
+      expect(manager.ensureRunningCalls).toEqual([MANAGER_KEY])
+      await controller.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('reconcileNow is a safe no-op after dispose', async () => {
+    vi.useFakeTimers()
+    try {
+      repo.setDesired(PROJECT, makeDesired({ revision: 'rev-1' }))
+      const controller = createController({ pollIntervalMs: 60_000 })
+      await controller.start()
+      await controller.dispose()
+      repo.setDesired(PROJECT, makeDesired({ revision: 'rev-2' }))
+
+      const before = repo.getApplied(PROJECT)
+      await expect(controller.reconcileNow()).resolves.toBeUndefined()
+
+      expect(repo.getApplied(PROJECT)).toMatchObject({ revision: before?.revision, running: false })
+      expect(manager.ensureRunningCalls).toEqual([MANAGER_KEY])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   test('isIdle follows the wanted flag, liveness, and recorded failures', async () => {
     const off = createController({ hostSessionsDefault: false })
     await off.start()

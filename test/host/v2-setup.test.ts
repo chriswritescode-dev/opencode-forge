@@ -220,6 +220,78 @@ describe('V2 server setup', () => {
     )
   })
 
+  test('registers the sandbox and auto-approve commands before the core is ready', async () => {
+    gateCoreStart()
+    const fake = createFakeV2Context()
+
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    expect(coreEvents.clients).toEqual([])
+    expect(fake.commands.map((command) => command.name)).toEqual(
+      expect.arrayContaining(['sandbox', 'auto-approve']),
+    )
+  })
+
+  test('running /auto-approve on toggles auto-approve, emits the change, and confirms synthetically', async () => {
+    const fake = createFakeV2Context()
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    const autoApprove = fake.commands.find((command) => command.name === 'auto-approve')!
+    await autoApprove.execute({ sessionID: 'ses_auto', prompt: { text: 'on', files: [] }, delivery: 'queue' })
+
+    const handlers = fake.rpc.registrations[0]?.handlers as {
+      autoApproveState: (input: { sessionId: string }) => Promise<Record<string, unknown>>
+    }
+    await expect(handlers.autoApproveState({ sessionId: 'ses_auto' })).resolves.toEqual({
+      enabled: true,
+      ownerSessionId: 'ses_auto',
+      inherited: false,
+    })
+    await waitFor(() => fake.rpc.emitted.some((entry) => entry.event === 'autoApproveChanged'))
+    expect(fake.rpc.emitted).toContainEqual({
+      event: 'autoApproveChanged',
+      data: { projectId: 'proj_fake', sessionId: 'ses_auto' },
+    })
+
+    const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_auto', resume: true, delivery: 'queue' })
+    const text = (synthetic?.args[0] as { text: string }).text
+    expect(text).toContain('/auto-approve on')
+    expect(text).toContain('Auto-approve is now enabled')
+  })
+
+  test('running /sandbox status reports the sandbox state synthetically', async () => {
+    const fake = createFakeV2Context()
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    const sandbox = fake.commands.find((command) => command.name === 'sandbox')!
+    await sandbox.execute({ sessionID: 'ses_host', prompt: { text: 'status', files: [] }, delivery: 'queue' })
+
+    const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_host', resume: true, delivery: 'queue' })
+    const text = (synthetic?.args[0] as { text: string }).text
+    expect(text).toContain('/sandbox status')
+    expect(text).toMatch(/Sandbox is (off|on)/)
+  })
+
+  test('running /sandbox after a failed core start reports the failure synthetically', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    onTestFinished(() => errorSpy.mockRestore())
+    coreGate.failure = new Error('db is corrupt')
+    const fake = createFakeV2Context()
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    const sandbox = fake.commands.find((command) => command.name === 'sandbox')!
+    await expect(
+      sandbox.execute({ sessionID: 'ses_host', prompt: { text: '', files: [] }, delivery: 'queue' }),
+    ).resolves.toBeUndefined()
+
+    const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_host', resume: true })
+    expect((synthetic?.args[0] as { description?: string }).description).toBe('/sandbox failed')
+    expect((synthetic?.args[0] as { text: string }).text).toContain('Forge failed to start: db is corrupt')
+  })
+
   test('a Forge tool executed before the core is ready waits and then succeeds', async () => {
     gateCoreStart()
     const fake = createFakeV2Context()

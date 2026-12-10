@@ -477,4 +477,85 @@ describe('registerForgeCommandsV2', () => {
     expect(calls.filter((call) => call.method === 'session.switchAgent')).toHaveLength(1)
     errorSpy.mockRestore()
   })
+
+  test('registers the sandbox and auto-approve commands alongside config commands', async () => {
+    const cfg = await configMaps()
+    const { ctx, commands } = createFakeV2Context()
+    const run = vi.fn(async () => ({ ok: true, summary: 'summary', message: 'message' }))
+
+    await registerForgeCommandsV2(ctx, cfg.command, { run })
+
+    expect(commands.map((command) => command.name)).toEqual(
+      expect.arrayContaining([...Object.keys(cfg.command), 'sandbox', 'auto-approve']),
+    )
+    expect(commands).toHaveLength(Object.keys(cfg.command).length + 2)
+    expect(commands.find((command) => command.name === 'sandbox')?.description).toContain('/sandbox [on|off|toggle|status]')
+    expect(commands.find((command) => command.name === 'auto-approve')?.description).toContain(
+      '/auto-approve [on|off|toggle|status]',
+    )
+  })
+
+  test('does not add a built-in command that config already defines', async () => {
+    const cfg = await configMaps()
+    const { ctx, commands } = createFakeV2Context()
+    const run = vi.fn(async () => ({ ok: true, summary: 'summary', message: 'message' }))
+
+    await registerForgeCommandsV2(ctx, { sandbox: cfg.command.review }, { run })
+
+    const sandboxes = commands.filter((command) => command.name === 'sandbox')
+    expect(sandboxes).toHaveLength(1)
+    expect(sandboxes[0]?.description).toBe(cfg.command.review.description)
+    expect(commands.some((command) => command.name === 'auto-approve')).toBe(true)
+  })
+
+  test('executing a built-in command delegates to the runner and posts a synthetic confirmation', async () => {
+    const cfg = await configMaps()
+    const { ctx, calls, commands } = createFakeV2Context()
+    const run = vi.fn(async (name: string, sessionID: string, rawArgs: string) => ({
+      ok: true,
+      summary: `${name} summary`,
+      message: `${name} result for ${rawArgs}`,
+    }))
+
+    await registerForgeCommandsV2(ctx, cfg.command, { run })
+
+    const sandbox = commands.find((command) => command.name === 'sandbox')!
+    await sandbox.execute({
+      sessionID: 'ses_1',
+      prompt: { text: 'on', files: [] },
+      delivery: 'queue',
+    })
+    expect(run).toHaveBeenCalledWith('sandbox', 'ses_1', 'on')
+    const sandboxSynthetic = calls.find((call) => call.method === 'session.synthetic')
+    expect(sandboxSynthetic?.args[0]).toMatchObject({
+      sessionID: 'ses_1',
+      description: 'sandbox summary',
+      delivery: 'queue',
+      resume: true,
+    })
+    const sandboxText = (sandboxSynthetic?.args[0] as { text: string }).text
+    expect(sandboxText).toContain('/sandbox on')
+    expect(sandboxText).toContain('sandbox result for on')
+
+    const autoApprove = commands.find((command) => command.name === 'auto-approve')!
+    await autoApprove.execute({
+      sessionID: 'ses_2',
+      prompt: { text: 'status', files: [] },
+      delivery: 'steer',
+    })
+    expect(run).toHaveBeenCalledWith('auto-approve', 'ses_2', 'status')
+    const autoSynthetic = calls.filter((call) => call.method === 'session.synthetic').at(-1)
+    expect(autoSynthetic?.args[0]).toMatchObject({
+      sessionID: 'ses_2',
+      description: 'auto-approve summary',
+      delivery: 'steer',
+      resume: true,
+    })
+    const autoText = (autoSynthetic?.args[0] as { text: string }).text
+    expect(autoText).toContain('/auto-approve status')
+    expect(autoText).toContain('auto-approve result for status')
+
+    expect(calls.some((call) => call.method === 'session.prompt')).toBe(false)
+    expect(calls.some((call) => call.method === 'session.switchAgent')).toBe(false)
+  })
 })
