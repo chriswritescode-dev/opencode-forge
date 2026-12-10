@@ -554,7 +554,7 @@ describe('registerForgeCommandsV2', () => {
       description: 'sandbox summary',
       delivery: 'queue',
     })
-    expect((sandboxSynthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
+    expect((sandboxSynthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
     expect((sandboxSynthetic?.args[0] as { text: string }).text).toBe('sandbox result for on')
 
     const autoApprove = requireCommand(commands, 'auto-approve')
@@ -570,7 +570,7 @@ describe('registerForgeCommandsV2', () => {
       description: 'auto-approve summary',
       delivery: 'steer',
     })
-    expect((autoSynthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
+    expect((autoSynthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
     expect((autoSynthetic?.args[0] as { text: string }).text).toBe('auto-approve result for status')
 
     const loopStatus = requireCommand(commands, 'loop-status')
@@ -586,7 +586,7 @@ describe('registerForgeCommandsV2', () => {
       description: 'loop-status summary',
       delivery: 'queue',
     })
-    expect((loopSynthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
+    expect((loopSynthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
     expect((loopSynthetic?.args[0] as { text: string }).text).toBe('loop-status result for name restart')
 
     expect(calls.some((call) => call.method === 'session.prompt')).toBe(false)
@@ -617,7 +617,7 @@ describe('registerForgeCommandsV2', () => {
       description: '/sandbox failed',
       delivery: 'queue',
     })
-    expect((synthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
+    expect((synthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
     expect((synthetic?.args[0] as { text: string }).text).toContain('boom')
   })
 })

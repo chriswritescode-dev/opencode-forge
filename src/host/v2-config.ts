@@ -229,6 +229,7 @@ export function registerForgeCommandsV2(
             description: outcome.summary,
             text: outcome.message,
             delivery: input.delivery,
+            resume: false,
           })
         },
       })
