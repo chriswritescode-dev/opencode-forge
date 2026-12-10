@@ -6,7 +6,7 @@
 
 # Interface: CreateSessionDirectoryLookupOptions
 
-Defined in: [host/forge-core.ts:194](https://github.com/chriswritescode-dev/opencode-forge/blob/6d78546195e34e25c65a61818e86768209470773/src/host/forge-core.ts#L194)
+Defined in: [host/forge-core.ts:197](https://github.com/chriswritescode-dev/opencode-forge/blob/52a2f9fbd118efac2d79afcd570b23742426a2fe/src/host/forge-core.ts#L197)
 
 ## Properties
 
@@ -14,7 +14,7 @@ Defined in: [host/forge-core.ts:194](https://github.com/chriswritescode-dev/open
 
 > **client**: `ForgeClient`
 
-Defined in: [host/forge-core.ts:195](https://github.com/chriswritescode-dev/opencode-forge/blob/6d78546195e34e25c65a61818e86768209470773/src/host/forge-core.ts#L195)
+Defined in: [host/forge-core.ts:198](https://github.com/chriswritescode-dev/opencode-forge/blob/52a2f9fbd118efac2d79afcd570b23742426a2fe/src/host/forge-core.ts#L198)
 
 ***
 
@@ -22,7 +22,7 @@ Defined in: [host/forge-core.ts:195](https://github.com/chriswritescode-dev/open
 
 > **directory**: `string`
 
-Defined in: [host/forge-core.ts:196](https://github.com/chriswritescode-dev/opencode-forge/blob/6d78546195e34e25c65a61818e86768209470773/src/host/forge-core.ts#L196)
+Defined in: [host/forge-core.ts:199](https://github.com/chriswritescode-dev/opencode-forge/blob/52a2f9fbd118efac2d79afcd570b23742426a2fe/src/host/forge-core.ts#L199)
 
 ***
 
@@ -30,7 +30,7 @@ Defined in: [host/forge-core.ts:196](https://github.com/chriswritescode-dev/open
 
 > **loop**: `Loop`
 
-Defined in: [host/forge-core.ts:197](https://github.com/chriswritescode-dev/opencode-forge/blob/6d78546195e34e25c65a61818e86768209470773/src/host/forge-core.ts#L197)
+Defined in: [host/forge-core.ts:200](https://github.com/chriswritescode-dev/opencode-forge/blob/52a2f9fbd118efac2d79afcd570b23742426a2fe/src/host/forge-core.ts#L200)
 
 ***
 
@@ -38,4 +38,4 @@ Defined in: [host/forge-core.ts:197](https://github.com/chriswritescode-dev/open
 
 > `optional` **negativeTtlMs?**: `number`
 
-Defined in: [host/forge-core.ts:198](https://github.com/chriswritescode-dev/opencode-forge/blob/6d78546195e34e25c65a61818e86768209470773/src/host/forge-core.ts#L198)
+Defined in: [host/forge-core.ts:201](https://github.com/chriswritescode-dev/opencode-forge/blob/52a2f9fbd118efac2d79afcd570b23742426a2fe/src/host/forge-core.ts#L201)

@@ -351,7 +351,19 @@ export async function setupForgeV2(ctx: Plugin.Context): Promise<() => Promise<v
     unregisterTools = await registerForgeToolsV2(ctx, coreTools)
     const cfg = await resolveForgeConfigMaps(applyConfig, ctx.options)
     await registerForgeAgentsV2(ctx, cfg.agent)
-    await registerForgeCommandsV2(ctx, cfg.command)
+    await registerForgeCommandsV2(ctx, cfg.command, {
+      run: async (name, sessionID, rawArgs) => {
+        const result = await withCore((active) => {
+          if (name === 'sandbox') return active.sessionCommands.runSandboxCommand(sessionID, rawArgs)
+          if (name === 'auto-approve') return active.sessionCommands.runAutoApproveCommand(sessionID, rawArgs)
+          return active.sessionCommands.runLoopStatusCommand(sessionID, rawArgs)
+        })
+        if ('error' in result) {
+          return { ok: false, summary: `/${name} failed`, message: result.error }
+        }
+        return result
+      },
+    })
     await registerForgeHooksV2(ctx, () => availableCore, { sandboxRequired: isSandboxConfigEnabled(config) })
   } catch (err) {
     unregisterTools()

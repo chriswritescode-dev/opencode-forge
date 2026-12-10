@@ -77,14 +77,25 @@ The board lives in the OpenCode server's memory, so it is empty after a server r
 
 ## Slash Commands
 
-| Command | Description | Agent | Subtask |
-|---|---|---|---|
-| `/review` | Run a code review. | `auditor` | yes |
-| `/review-plan` | Review a completed implementation against its original plan. | `auditor` | yes |
-| `/execute-plan` | Start an iterative development loop in a worktree (or launch the plan in a fresh standalone session with `mode: new-session`). | `code` | no |
-| `/loop-status` | Check status of all active loops. | `code` | no |
-| `/loop-cancel` | Cancel the active loop. | `code` | no |
+Forge registers slash commands through the server plugin config hook, in two groups.
 
-`/review` and `/review-plan` are declared as subtask commands but run inline in the invoking session, because a plugin command cannot create a child session. Every Forge command switches the session to the command's agent for that one turn and, once the turn finishes, switches it back to the previous agent unless you selected a different agent in the meantime.
+### Session control commands
 
-Source: [`buildPluginCommands()`](../src/config.ts).
+| Command | Usage | Description |
+|---|---|---|
+| `/sandbox` | `/sandbox [on\|off\|toggle\|status]` | Turn the host-session sandbox on, off, or toggle it, or report its status. |
+| `/auto-approve` | `/auto-approve [on\|off\|toggle\|status]` | Turn permission auto-approve on, off, or toggle it, or report its status. |
+| `/loop-status` | `/loop-status [name] [restart] [force]` | List active loops, show one loop's status, or restart a restartable loop. |
+
+These commands run directly on the server: they perform the action themselves, never switch agents, and do not require the Forge TUI plugin. Forge then posts a synthetic message that resumes the session with the result, and connected TUI clients stay in sync through RPC events. A built-in command is skipped when user config already defines a command with the same name.
+
+### Prompt-template commands
+
+| Command | Description | Agent |
+|---|---|---|
+| `/execute-plan` | Start an iterative development loop in a worktree (or launch the plan in a fresh standalone session with `mode: new-session`). | `code` |
+| `/loop-cancel` | Cancel the active loop. | `code` |
+
+These commands send a prompt template: they switch the session to the command's agent for that turn and switch it back afterward unless you selected a different agent in the meantime.
+
+Sources: [`registerForgeCommandsV2()`](../src/host/v2-config.ts), [`createSessionControlCommands()`](../src/services/session-control-commands.ts), [`buildPluginCommands()`](../src/config.ts).

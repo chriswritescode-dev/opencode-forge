@@ -2,7 +2,7 @@ import { describe, test, expect, vi } from 'vitest'
 import { buildAgents } from '../../src/agents'
 import { createConfigHandler } from '../../src/config'
 import { registerForgeAgentsV2, registerForgeCommandsV2, resolveForgeConfigMaps } from '../../src/host/v2-config'
-import { createFakeV2Context } from '../helpers/fake-v2-context'
+import { createFakeV2Context, type RecordedCommand } from '../helpers/fake-v2-context'
 
 function configMaps() {
   return resolveForgeConfigMaps(createConfigHandler(buildAgents()))
@@ -12,12 +12,21 @@ function permissionsOf(agent: { info: Record<string, any> }) {
   return agent.info.permissions as Array<{ action: string; resource: string; effect: string }>
 }
 
+function requireCommand(commands: RecordedCommand[], name: string): RecordedCommand {
+  const command = commands.find((entry) => entry.name === name)
+  if (!command) throw new Error(`Command ${name} not registered`)
+  return command
+}
+
 describe('resolveForgeConfigMaps', () => {
   test('resolves the agent and command maps from createConfigHandler', async () => {
     const cfg = await configMaps()
 
     expect(Object.keys(cfg.agent)).toEqual(expect.arrayContaining(['code', 'architect', 'auditor', 'build', 'plan']))
-    expect(Object.keys(cfg.command)).toEqual(expect.arrayContaining(['review', 'execute-plan', 'loop-status']))
+    expect(Object.keys(cfg.command)).toEqual(expect.arrayContaining(['execute-plan', 'loop-cancel']))
+    for (const removed of ['review', 'review-plan', 'loop-status']) {
+      expect(cfg.command).not.toHaveProperty(removed)
+    }
   })
 
   test('drops only the malformed agent and command entries', async () => {
@@ -31,7 +40,10 @@ describe('resolveForgeConfigMaps', () => {
     expect(cfg.agent.broken).toBeUndefined()
     expect(cfg.command.broken).toBeUndefined()
     expect(Object.keys(cfg.agent)).toEqual(expect.arrayContaining(['code', 'architect', 'auditor']))
-    expect(Object.keys(cfg.command)).toEqual(expect.arrayContaining(['review', 'execute-plan']))
+    expect(Object.keys(cfg.command)).toEqual(expect.arrayContaining(['execute-plan', 'loop-cancel']))
+    for (const removed of ['review', 'review-plan', 'loop-status']) {
+      expect(cfg.command).not.toHaveProperty(removed)
+    }
   })
 })
 
@@ -267,7 +279,7 @@ describe('registerForgeAgentsV2 replaceable agents', () => {
 })
 
 describe('registerForgeCommandsV2', () => {
-  test('review command switches to the auditor and substitutes $ARGUMENTS', async () => {
+  test('execute-plan command switches to code and substitutes $ARGUMENTS', async () => {
     const cfg = await configMaps()
     const { ctx, calls, commands } = createFakeV2Context()
 
@@ -275,10 +287,10 @@ describe('registerForgeCommandsV2', () => {
 
     expect(commands.map((command) => command.name)).toEqual(Object.keys(cfg.command))
 
-    const review = commands.find((command) => command.name === 'review')
-    expect(review?.description).toBe(cfg.command.review.description)
+    const executePlan = commands.find((command) => command.name === 'execute-plan')
+    expect(executePlan?.description).toBe(cfg.command['execute-plan'].description)
 
-    await review?.execute({
+    await executePlan?.execute({
       sessionID: 'ses_1',
       prompt: { text: 'HEAD~1', files: [{ uri: 'file:///tmp/plan.md' }] },
       delivery: 'queue',
@@ -286,7 +298,7 @@ describe('registerForgeCommandsV2', () => {
 
     expect(calls).toContainEqual({
       method: 'session.switchAgent',
-      args: [{ sessionID: 'ses_1', agent: 'auditor' }],
+      args: [{ sessionID: 'ses_1', agent: 'code' }],
     })
 
     const prompt = calls.find((call) => call.method === 'session.prompt')
@@ -296,7 +308,7 @@ describe('registerForgeCommandsV2', () => {
       files: [{ uri: 'file:///tmp/plan.md' }],
     })
     const text = (prompt?.args[0] as { text: string }).text
-    expect(text).toContain('Input: HEAD~1')
+    expect(text).toContain('HEAD~1')
     expect(text).not.toContain('$ARGUMENTS')
   })
 
@@ -306,12 +318,12 @@ describe('registerForgeCommandsV2', () => {
 
     await registerForgeCommandsV2(ctx, cfg.command)
 
-    const template = cfg.command.review.template
+    const template = cfg.command['execute-plan'].template
     expect(template.split('$ARGUMENTS').length).toBeGreaterThan(1)
 
-    const review = commands.find((command) => command.name === 'review')
+    const executePlan = commands.find((command) => command.name === 'execute-plan')
     const input = 'literal $& $$ $` $\' and $ARGUMENTS end'
-    await review?.execute({
+    await executePlan?.execute({
       sessionID: 'ses_2',
       prompt: { text: input, files: [{ uri: 'file:///tmp/plan.md' }] },
       delivery: 'queue',
@@ -319,7 +331,7 @@ describe('registerForgeCommandsV2', () => {
 
     expect(calls).toContainEqual({
       method: 'session.switchAgent',
-      args: [{ sessionID: 'ses_2', agent: 'auditor' }],
+      args: [{ sessionID: 'ses_2', agent: 'code' }],
     })
 
     const prompt = calls.find((call) => call.method === 'session.prompt')
@@ -336,15 +348,15 @@ describe('registerForgeCommandsV2', () => {
     let getCount = 0
     const { ctx, calls, commands } = createFakeV2Context({
       session: {
-        get: async () => ({ agent: getCount++ === 0 ? 'code' : 'auditor' }),
+        get: async () => ({ agent: getCount++ === 0 ? 'architect' : 'code' }),
         wait: async () => {},
       },
     })
 
     await registerForgeCommandsV2(ctx, cfg.command)
 
-    const review = commands.find((command) => command.name === 'review')
-    await review?.execute({
+    const executePlan = commands.find((command) => command.name === 'execute-plan')
+    await executePlan?.execute({
       sessionID: 'ses_1',
       prompt: { text: 'HEAD~1', files: [] },
       delivery: 'queue',
@@ -362,8 +374,8 @@ describe('registerForgeCommandsV2', () => {
     })
 
     const switches = calls.filter((call) => call.method === 'session.switchAgent')
-    expect(switches[0].args).toEqual([{ sessionID: 'ses_1', agent: 'auditor' }])
-    expect(switches[1].args).toEqual([{ sessionID: 'ses_1', agent: 'code' }])
+    expect(switches[0].args).toEqual([{ sessionID: 'ses_1', agent: 'code' }])
+    expect(switches[1].args).toEqual([{ sessionID: 'ses_1', agent: 'architect' }])
   })
 
   test('does not restore when the user switched agents during the turn', async () => {
@@ -371,15 +383,15 @@ describe('registerForgeCommandsV2', () => {
     let getCount = 0
     const { ctx, calls, commands } = createFakeV2Context({
       session: {
-        get: async () => ({ agent: getCount++ === 0 ? 'code' : 'architect' }),
+        get: async () => ({ agent: getCount++ === 0 ? 'architect' : 'auditor' }),
         wait: async () => {},
       },
     })
 
     await registerForgeCommandsV2(ctx, cfg.command)
 
-    const review = commands.find((command) => command.name === 'review')
-    await review?.execute({
+    const executePlan = commands.find((command) => command.name === 'execute-plan')
+    await executePlan?.execute({
       sessionID: 'ses_1',
       prompt: { text: 'HEAD~1', files: [] },
       delivery: 'queue',
@@ -391,22 +403,22 @@ describe('registerForgeCommandsV2', () => {
 
     const switches = calls.filter((call) => call.method === 'session.switchAgent')
     expect(switches).toHaveLength(1)
-    expect(switches[0].args).toEqual([{ sessionID: 'ses_1', agent: 'auditor' }])
+    expect(switches[0].args).toEqual([{ sessionID: 'ses_1', agent: 'code' }])
   })
 
   test('does not switch or restore when already on the command agent', async () => {
     const cfg = await configMaps()
     const { ctx, calls, commands } = createFakeV2Context({
       session: {
-        get: async () => ({ agent: 'auditor' }),
+        get: async () => ({ agent: 'code' }),
         wait: async () => {},
       },
     })
 
     await registerForgeCommandsV2(ctx, cfg.command)
 
-    const review = commands.find((command) => command.name === 'review')
-    await review?.execute({
+    const executePlan = commands.find((command) => command.name === 'execute-plan')
+    await executePlan?.execute({
       sessionID: 'ses_1',
       prompt: { text: 'HEAD~1', files: [] },
       delivery: 'queue',
@@ -432,8 +444,8 @@ describe('registerForgeCommandsV2', () => {
 
     await registerForgeCommandsV2(ctx, cfg.command)
 
-    const review = commands.find((command) => command.name === 'review')
-    await review?.execute({
+    const executePlan = commands.find((command) => command.name === 'execute-plan')
+    await executePlan?.execute({
       sessionID: 'ses_1',
       prompt: { text: 'HEAD~1', files: [] },
       delivery: 'queue',
@@ -444,6 +456,9 @@ describe('registerForgeCommandsV2', () => {
       'session.switchAgent',
       'session.prompt',
     ])
+    expect(calls.find((call) => call.method === 'session.switchAgent')?.args).toEqual([
+      { sessionID: 'ses_1', agent: 'code' },
+    ])
     expect(errorSpy).toHaveBeenCalled()
     errorSpy.mockRestore()
   })
@@ -453,7 +468,7 @@ describe('registerForgeCommandsV2', () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { ctx, calls, commands } = createFakeV2Context({
       session: {
-        get: async () => ({ agent: 'code' }),
+        get: async () => ({ agent: 'architect' }),
         wait: async () => {
           throw new Error('wait failed')
         },
@@ -462,9 +477,9 @@ describe('registerForgeCommandsV2', () => {
 
     await registerForgeCommandsV2(ctx, cfg.command)
 
-    const review = commands.find((command) => command.name === 'review')
+    const executePlan = commands.find((command) => command.name === 'execute-plan')
     await expect(
-      review?.execute({
+      executePlan?.execute({
         sessionID: 'ses_1',
         prompt: { text: 'HEAD~1', files: [] },
         delivery: 'queue',
@@ -475,6 +490,157 @@ describe('registerForgeCommandsV2', () => {
       expect(errorSpy).toHaveBeenCalled()
     })
     expect(calls.filter((call) => call.method === 'session.switchAgent')).toHaveLength(1)
+    expect(calls.find((call) => call.method === 'session.switchAgent')?.args).toEqual([
+      { sessionID: 'ses_1', agent: 'code' },
+    ])
     errorSpy.mockRestore()
+  })
+
+  test('registers the sandbox, auto-approve, and loop-status commands alongside config commands', async () => {
+    const cfg = await configMaps()
+    const { ctx, commands } = createFakeV2Context()
+    const run = vi.fn(async () => ({ ok: true, summary: 'summary', message: 'message' }))
+
+    await registerForgeCommandsV2(ctx, cfg.command, { run })
+
+    expect(commands.map((command) => command.name)).toEqual(
+      expect.arrayContaining([...Object.keys(cfg.command), 'sandbox', 'auto-approve', 'loop-status']),
+    )
+    expect(commands).toHaveLength(Object.keys(cfg.command).length + 3)
+    expect(commands.find((command) => command.name === 'sandbox')?.description).toContain('/sandbox [on|off|toggle|status]')
+    expect(commands.find((command) => command.name === 'auto-approve')?.description).toContain(
+      '/auto-approve [on|off|toggle|status]',
+    )
+    expect(commands.find((command) => command.name === 'loop-status')?.description).toContain(
+      '/loop-status [name] [restart] [force]',
+    )
+  })
+
+  test('does not add a built-in command that config already defines', async () => {
+    const cfg = await configMaps()
+    const { ctx, commands } = createFakeV2Context()
+    const run = vi.fn(async () => ({ ok: true, summary: 'summary', message: 'message' }))
+
+    await registerForgeCommandsV2(ctx, { sandbox: cfg.command['execute-plan'] }, { run })
+
+    const sandboxes = commands.filter((command) => command.name === 'sandbox')
+    expect(sandboxes).toHaveLength(1)
+    expect(sandboxes[0]?.description).toBe(cfg.command['execute-plan'].description)
+    expect(commands.some((command) => command.name === 'auto-approve')).toBe(true)
+    expect(commands.some((command) => command.name === 'loop-status')).toBe(true)
+  })
+
+  test('executing a built-in command delegates to the runner and posts a synthetic confirmation', async () => {
+    const cfg = await configMaps()
+    const { ctx, calls, commands } = createFakeV2Context()
+    const run = vi.fn(async (name: string, sessionID: string, rawArgs: string) => ({
+      ok: true,
+      summary: `${name} summary`,
+      message: `${name} result for ${rawArgs}`,
+      ...(name === 'loop-status'
+        ? { presentation: 'report' as const }
+        : name === 'auto-approve'
+          ? { presentation: 'confirm' as const }
+          : {}),
+    }))
+
+    await registerForgeCommandsV2(ctx, cfg.command, { run })
+
+    const sandbox = requireCommand(commands, 'sandbox')
+    await sandbox.execute({
+      sessionID: 'ses_1',
+      prompt: { text: 'on', files: [] },
+      delivery: 'queue',
+    })
+    expect(run).toHaveBeenCalledWith('sandbox', 'ses_1', 'on')
+    const sandboxSynthetic = calls.find((call) => call.method === 'session.synthetic')
+    expect(sandboxSynthetic?.args[0]).toMatchObject({
+      sessionID: 'ses_1',
+      description: 'sandbox summary',
+      delivery: 'queue',
+      resume: true,
+    })
+    const sandboxText = (sandboxSynthetic?.args[0] as { text: string }).text
+    expect(sandboxText).toContain('/sandbox on')
+    expect(sandboxText).toContain('sandbox result for on')
+    expect(sandboxText).toContain(
+      'Briefly confirm this result to the user in one or two sentences. Do not call any tools or take any other action.',
+    )
+    expect(sandboxText).not.toContain('Present this result clearly to the user without omitting key details.')
+
+    const autoApprove = requireCommand(commands, 'auto-approve')
+    await autoApprove.execute({
+      sessionID: 'ses_2',
+      prompt: { text: 'status', files: [] },
+      delivery: 'steer',
+    })
+    expect(run).toHaveBeenCalledWith('auto-approve', 'ses_2', 'status')
+    const autoSynthetic = calls.filter((call) => call.method === 'session.synthetic').at(-1)
+    expect(autoSynthetic?.args[0]).toMatchObject({
+      sessionID: 'ses_2',
+      description: 'auto-approve summary',
+      delivery: 'steer',
+      resume: true,
+    })
+    const autoText = (autoSynthetic?.args[0] as { text: string }).text
+    expect(autoText).toContain('/auto-approve status')
+    expect(autoText).toContain('auto-approve result for status')
+    expect(autoText).toContain(
+      'Briefly confirm this result to the user in one or two sentences. Do not call any tools or take any other action.',
+    )
+    expect(autoText).not.toContain('Present this result clearly to the user without omitting key details.')
+
+    const loopStatus = requireCommand(commands, 'loop-status')
+    await loopStatus.execute({
+      sessionID: 'ses_3',
+      prompt: { text: 'name restart', files: [] },
+      delivery: 'queue',
+    })
+    expect(run).toHaveBeenCalledWith('loop-status', 'ses_3', 'name restart')
+    const loopSynthetic = calls.filter((call) => call.method === 'session.synthetic').at(-1)
+    expect(loopSynthetic?.args[0]).toMatchObject({
+      sessionID: 'ses_3',
+      description: 'loop-status summary',
+      delivery: 'queue',
+      resume: true,
+    })
+    const loopText = (loopSynthetic?.args[0] as { text: string }).text
+    expect(loopText).toContain('/loop-status name restart')
+    expect(loopText).toContain('loop-status result for name restart')
+    expect(loopText).toContain(
+      'Present this result clearly to the user without omitting key details. Do not call any tools or take any other action.',
+    )
+    expect(loopText).not.toContain('Briefly confirm this result to the user in one or two sentences.')
+
+    expect(calls.some((call) => call.method === 'session.prompt')).toBe(false)
+    expect(calls.some((call) => call.method === 'session.switchAgent')).toBe(false)
+  })
+
+  test('a throwing runner posts a synthetic failure rather than rejecting', async () => {
+    const cfg = await configMaps()
+    const { ctx, calls, commands } = createFakeV2Context()
+    const run = vi.fn(async () => {
+      throw new Error('boom')
+    })
+
+    await registerForgeCommandsV2(ctx, cfg.command, { run })
+
+    await expect(
+      requireCommand(commands, 'sandbox').execute({
+        sessionID: 'ses_1',
+        prompt: { text: 'on', files: [] },
+        delivery: 'queue',
+      }),
+    ).resolves.toBeUndefined()
+
+    expect(run).toHaveBeenCalledWith('sandbox', 'ses_1', 'on')
+    const synthetic = calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({
+      sessionID: 'ses_1',
+      description: '/sandbox failed',
+      delivery: 'queue',
+      resume: true,
+    })
+    expect((synthetic?.args[0] as { text: string }).text).toContain('boom')
   })
 })

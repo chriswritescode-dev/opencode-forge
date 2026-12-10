@@ -5,8 +5,16 @@ import { DEFAULT_AGENT, USER_REPLACEABLE_AGENTS, type PluginCommand } from '../c
 import { toV2PermissionMap } from '../client/v2-adapter'
 import { TEAM_TOOL_NAMES } from '../services/team-board'
 import { findLastIndex } from '../utils/array'
+import { errorMessage } from '../utils/error-message'
 import { parseModelString } from '../utils/model-fallback'
+import type { SessionCommandOutcome } from '../services/session-control-commands'
 import type { ForgeCore } from './forge-core'
+
+export type ForgeSessionCommandName = 'sandbox' | 'auto-approve' | 'loop-status'
+
+export interface ForgeSessionCommandRunner {
+  run(name: ForgeSessionCommandName, sessionID: string, rawArgs: string): Promise<SessionCommandOutcome>
+}
 
 type V2AgentEditor = Parameters<Parameters<Plugin.Context['agent']['transform']>[0]>[0]
 type V2AgentInfo = Parameters<V2AgentEditor['update']>[1] extends (agent: infer Info) => void ? Info : never
@@ -142,9 +150,27 @@ async function restoreCommandAgent(
   }
 }
 
+async function runSessionCommand(
+  sessionCommands: ForgeSessionCommandRunner,
+  name: ForgeSessionCommandName,
+  sessionID: string,
+  rawArgs: string,
+): Promise<SessionCommandOutcome> {
+  try {
+    return await sessionCommands.run(name, sessionID, rawArgs)
+  } catch (err) {
+    return {
+      ok: false,
+      summary: `/${name} failed`,
+      message: errorMessage(err),
+    }
+  }
+}
+
 export function registerForgeCommandsV2(
   ctx: Pick<Plugin.Context, 'session' | 'command'>,
   cfgCommand: Record<string, PluginCommand>,
+  sessionCommands?: ForgeSessionCommandRunner,
 ) {
   return ctx.command.transform((editor) => {
     for (const [name, command] of Object.entries(cfgCommand)) {
@@ -173,6 +199,51 @@ export function registerForgeCommandsV2(
           if (commandAgent && previous !== undefined && previous !== commandAgent) {
             void restoreCommandAgent(ctx, input.sessionID, commandAgent, previous)
           }
+        },
+      })
+    }
+    if (!sessionCommands) return
+    const builtins: ReadonlyArray<{ name: ForgeSessionCommandName; description: string }> = [
+      {
+        name: 'sandbox',
+        description: 'Toggle or inspect the host-session sandbox for this session (usage: /sandbox [on|off|toggle|status])',
+      },
+      {
+        name: 'auto-approve',
+        description: 'Toggle or inspect permission auto-approve for this session (usage: /auto-approve [on|off|toggle|status])',
+      },
+      {
+        name: 'loop-status',
+        description: 'Check loop status or restart a loop (usage: /loop-status [name] [restart] [force])',
+      },
+    ]
+    for (const { name, description } of builtins) {
+      if (Object.hasOwn(cfgCommand, name)) continue
+      editor.add({
+        name,
+        description,
+        execute: async (input) => {
+          const outcome = await runSessionCommand(sessionCommands, name, input.sessionID, input.prompt.text)
+          const trimmedArgs = input.prompt.text.trim()
+          const invoked = trimmedArgs ? `/${name} ${trimmedArgs}` : `/${name}`
+          const instruction = outcome.presentation === 'report'
+            ? 'Present this result clearly to the user without omitting key details. Do not call any tools or take any other action.'
+            : 'Briefly confirm this result to the user in one or two sentences. Do not call any tools or take any other action.'
+          const text = [
+            `The user ran ${invoked}.`,
+            'Forge has already processed this command with the following result:',
+            '',
+            outcome.message,
+            '',
+            instruction,
+          ].join('\n')
+          await ctx.session.synthetic({
+            sessionID: input.sessionID,
+            description: outcome.summary,
+            text,
+            delivery: input.delivery,
+            resume: true,
+          })
         },
       })
     }

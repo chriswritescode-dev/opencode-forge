@@ -13,7 +13,7 @@ import type { ForgeClient } from '../../src/client/port'
 import { closeDatabase, initializeDatabase } from '../../src/storage/database'
 import { createLoopsRepo } from '../../src/storage/repos/loops-repo'
 import { resolveForgeDataDir } from '../../src/utils/opencode-paths'
-import { createFakeV2Context } from '../helpers/fake-v2-context'
+import { createFakeV2Context, type RecordedCommand } from '../helpers/fake-v2-context'
 import { makeLoopRow } from '../helpers/dashboard-fixtures'
 import { useTempConfigHome } from '../helpers/temp-config'
 import pluginModule from '../../src/index'
@@ -79,6 +79,12 @@ function receivedFor(directory: string) {
 
 function lastClient(): ForgeClient {
   return coreEvents.clients[coreEvents.clients.length - 1] as ForgeClient
+}
+
+function requireCommand(commands: RecordedCommand[], name: string): RecordedCommand {
+  const command = commands.find((entry) => entry.name === name)
+  if (!command) throw new Error(`Command ${name} not registered`)
+  return command
 }
 
 async function coreClient(): Promise<ForgeClient> {
@@ -185,7 +191,9 @@ describe('V2 server setup', () => {
     expect(fake.calls.filter((call) => call.method === 'agent.transform')).toHaveLength(1)
     expect(fake.agents.map((agent) => agent.id)).toContain('auditor')
     expect(fake.calls.filter((call) => call.method === 'command.transform')).toHaveLength(1)
-    expect(fake.commands.map((command) => command.name)).toContain('review')
+    expect(fake.commands.map((command) => command.name)).toContain('execute-plan')
+    expect(fake.commands.map((command) => command.name)).not.toContain('review')
+    expect(fake.commands.map((command) => command.name)).not.toContain('review-plan')
     expect(fake.hooks.map((hook) => `${hook.domain}.${hook.event}`)).toEqual(
       expect.arrayContaining([
         'tool.execute.before',
@@ -207,7 +215,9 @@ describe('V2 server setup', () => {
     expect(coreEvents.clients).toEqual([])
     expect(fake.tools.map((tool) => tool.name)).toContain('plan-read')
     expect(fake.agents.map((agent) => agent.id)).toContain('auditor')
-    expect(fake.commands.map((command) => command.name)).toContain('review')
+    expect(fake.commands.map((command) => command.name)).toContain('execute-plan')
+    expect(fake.commands.map((command) => command.name)).not.toContain('review')
+    expect(fake.commands.map((command) => command.name)).not.toContain('review-plan')
     expect(fake.hooks.map((hook) => `${hook.domain}.${hook.event}`)).toEqual(
       expect.arrayContaining([
         'tool.execute.before',
@@ -218,6 +228,111 @@ describe('V2 server setup', () => {
         'session.compaction',
       ]),
     )
+  })
+
+  test('registers the sandbox, auto-approve, and loop-status commands before the core is ready', async () => {
+    gateCoreStart()
+    const fake = createFakeV2Context()
+
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    expect(coreEvents.clients).toEqual([])
+    expect(fake.commands.map((command) => command.name)).toEqual(
+      expect.arrayContaining(['sandbox', 'auto-approve', 'loop-status']),
+    )
+  })
+
+  test('running /auto-approve on toggles auto-approve, emits the change, and confirms synthetically', async () => {
+    const fake = createFakeV2Context()
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    const autoApprove = requireCommand(fake.commands, 'auto-approve')
+    await autoApprove.execute({ sessionID: 'ses_auto', prompt: { text: 'on', files: [] }, delivery: 'queue' })
+
+    const handlers = fake.rpc.registrations[0]?.handlers as {
+      autoApproveState: (input: { sessionId: string }) => Promise<Record<string, unknown>>
+    }
+    await expect(handlers.autoApproveState({ sessionId: 'ses_auto' })).resolves.toEqual({
+      enabled: true,
+      ownerSessionId: 'ses_auto',
+      inherited: false,
+    })
+    await waitFor(() => fake.rpc.emitted.some((entry) => entry.event === 'autoApproveChanged'))
+    expect(fake.rpc.emitted).toContainEqual({
+      event: 'autoApproveChanged',
+      data: { projectId: 'proj_fake', sessionId: 'ses_auto' },
+    })
+
+    const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_auto', resume: true, delivery: 'queue' })
+    const text = (synthetic?.args[0] as { text: string }).text
+    expect(text).toContain('/auto-approve on')
+    expect(text).toContain('Auto-approve is now enabled')
+  })
+
+  test('running /sandbox status reports the sandbox state synthetically', async () => {
+    const fake = createFakeV2Context()
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    const sandbox = requireCommand(fake.commands, 'sandbox')
+    await sandbox.execute({ sessionID: 'ses_host', prompt: { text: 'status', files: [] }, delivery: 'queue' })
+
+    const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_host', resume: true, delivery: 'queue' })
+    const text = (synthetic?.args[0] as { text: string }).text
+    expect(text).toContain('/sandbox status')
+    expect(text).toMatch(/Sandbox is (off|on)/)
+  })
+
+  test('running /loop-status executes on the server and posts the report synthetically', async () => {
+    const fake = createFakeV2Context()
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    const loopStatus = requireCommand(fake.commands, 'loop-status')
+    await loopStatus.execute({ sessionID: 'ses_loop_status', prompt: { text: '', files: [] }, delivery: 'queue' })
+
+    expect(fake.calls.some((call) => call.method === 'session.prompt')).toBe(false)
+    expect(fake.calls.some((call) => call.method === 'session.switchAgent')).toBe(false)
+    const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_loop_status', resume: true, delivery: 'queue' })
+    const text = (synthetic?.args[0] as { text: string }).text
+    expect(text).toContain('No loops found.')
+    expect(text).toContain('Present this result clearly to the user without omitting key details.')
+  })
+
+  test('running /loop-status for a missing loop reports it synthetically', async () => {
+    const fake = createFakeV2Context()
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    const loopStatus = requireCommand(fake.commands, 'loop-status')
+    await loopStatus.execute({ sessionID: 'ses_missing', prompt: { text: 'missing-loop', files: [] }, delivery: 'queue' })
+
+    expect(fake.calls.some((call) => call.method === 'session.prompt')).toBe(false)
+    const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({
+      sessionID: 'ses_missing',
+      description: 'Loop "missing-loop" not found',
+      resume: true,
+    })
+    expect((synthetic?.args[0] as { text: string }).text).toContain('No loop found for loop "missing-loop".')
+  })
+
+  test('running /sandbox after a failed core start reports the failure synthetically', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    onTestFinished(() => errorSpy.mockRestore())
+    coreGate.failure = new Error('db is corrupt')
+    const fake = createFakeV2Context()
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    const sandbox = requireCommand(fake.commands, 'sandbox')
+    await expect(
+      sandbox.execute({ sessionID: 'ses_host', prompt: { text: '', files: [] }, delivery: 'queue' }),
+    ).resolves.toBeUndefined()
+
+    const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
+    expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_host', resume: true })
+    expect((synthetic?.args[0] as { description?: string }).description).toBe('/sandbox failed')
+    expect((synthetic?.args[0] as { text: string }).text).toContain('Forge failed to start: db is corrupt')
   })
 
   test('a Forge tool executed before the core is ready waits and then succeeds', async () => {

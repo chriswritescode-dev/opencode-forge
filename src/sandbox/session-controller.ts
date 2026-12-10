@@ -61,6 +61,7 @@ export interface ResolveSandboxSessionOpts {
 
 export interface SessionSandboxController {
   start(): Promise<void>
+  reconcileNow(): Promise<void>
   resolveSandboxForSession(sessionId: string, opts?: ResolveSandboxSessionOpts): Promise<SandboxContext | null>
   isIdle(): boolean
   dispose(): Promise<void>
@@ -475,44 +476,73 @@ export function createSessionSandboxController(deps: SessionSandboxControllerDep
     })
   }
 
-  return {
-    async start(): Promise<void> {
-      if (startPromise) return startPromise
-      const starting = (async () => {
-        try {
-          readDesired()
-          writeControllerState('loading')
-          if (!disposed) {
-            const seeded = preferences.updateDesired(projectId, (current) => current ?? {
-              version: 2,
-              revision: freshRevision(),
-              sessions: {},
-              requestedAt: Date.now(),
-            })
-            cachedDesired = seeded
-            await serialized(async () => {
-              await removeStaleFolderSandboxes()
-              await reconcile()
-            })
-          }
-        } catch (err) {
-          try {
-            writeControllerState('failed')
-          } catch (stateErr) {
-            logger.log(`[session-sandbox] failed to persist controller failure state: ${errorMessage(stateErr)}`)
-          }
-          throw err
+  async function start(): Promise<void> {
+    if (startPromise) return startPromise
+    const starting = (async () => {
+      try {
+        readDesired()
+        writeControllerState('loading')
+        if (!disposed) {
+          const seeded = preferences.updateDesired(projectId, (current) => current ?? {
+            version: 2,
+            revision: freshRevision(),
+            sessions: {},
+            requestedAt: Date.now(),
+          })
+          cachedDesired = seeded
+          await serialized(async () => {
+            await removeStaleFolderSandboxes()
+            await reconcile()
+          })
         }
+      } catch (err) {
+        try {
+          writeControllerState('failed')
+        } catch (stateErr) {
+          logger.log(`[session-sandbox] failed to persist controller failure state: ${errorMessage(stateErr)}`)
+        }
+        throw err
+      }
+      if (disposed) return
+      writeControllerState('ready')
+      schedulePoll()
+    })()
+    startPromise = starting
+    void starting.catch(() => {
+      if (startPromise === starting) startPromise = null
+    })
+    return starting
+  }
+
+  async function reconcileNow(): Promise<void> {
+    if (disposed) return
+    await start()
+    if (disposed) return
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    try {
+      await serialized(async () => {
         if (disposed) return
-        writeControllerState('ready')
-        schedulePoll()
-      })()
-      startPromise = starting
-      void starting.catch(() => {
-        if (startPromise === starting) startPromise = null
+        await pruneMissingFolders()
+        await reconcile()
       })
-      return starting
-    },
+    } finally {
+      if (!disposed) {
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer)
+          pollTimer = null
+        }
+        schedulePoll()
+      }
+    }
+  }
+
+  return {
+    start,
+
+    reconcileNow,
 
     resolveSandboxForSession,
 

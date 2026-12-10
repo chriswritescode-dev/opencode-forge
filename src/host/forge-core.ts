@@ -35,6 +35,7 @@ import { createSessionSandboxController, createUnavailableSandboxLifecycleManage
 import type { PluginConfig, CompactionConfig, AutoApproveDenyRule, Logger } from '../types'
 import { parseAutoApproveDenyRules } from '../utils/auto-approve-policy'
 import { createTools } from '../tools'
+import { createLoopStatusRunner } from '../tools/loop'
 import { createToolExecuteBeforeHook, createToolExecuteAfterHook, createPlanApprovalEventHook } from '../hooks'
 import { createSandboxToolBeforeHook, createSandboxToolAfterHook } from '../hooks/sandbox-tools'
 import { createTeamEventHook, createTeamInstructionsSync, createTeamNoticeProvider, createTeamToolAfterHook, createTeamToolBeforeHook } from '../hooks/team-coordination'
@@ -50,6 +51,7 @@ import { ParentLookupUndeterminedError } from '../utils/session-ancestry'
 import { resolveSessionAutoApproveFlag } from '../utils/session-auto-approve-flag'
 import { createSessionLoopResolver } from '../services/session-loop-resolver'
 import { createUnifiedSandboxResolver } from '../services/unified-sandbox-resolver'
+import { createSessionControlCommands, type SessionControlCommands } from '../services/session-control-commands'
 import { createPlanCaptureEventHook } from '../hooks/plan-capture'
 import { createForgeSessionAttachHook, createForgeSessionMessageAttachHook } from '../hooks/forge-session-attach'
 import { createLoopPermissionPatcher } from '../hooks/loop-permission'
@@ -106,6 +108,7 @@ export interface ForgeCore {
     host: ReadonlyArray<AutoApproveDenyRule>
   }
   tui: TuiRpcService
+  sessionCommands: SessionControlCommands
   dashboard: DashboardService
   logger: Logger
   cleanup(): Promise<void>
@@ -1032,6 +1035,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
   }
 
   const tools = createTools(ctx)
+  const runLoopStatus = createLoopStatusRunner(ctx)
   const toolExecuteBeforeHook = createToolExecuteBeforeHook(ctx, {
     resolveActiveLoopForSession: sessionLoopResolver.resolveActiveLoopForSession,
   })
@@ -1288,6 +1292,20 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     return getSessionAutoApproveState(sessionID)
   }
 
+  const sessionCommands = createSessionControlCommands({
+    getHostSandboxState: () => tui.getHostSandboxState(),
+    requestHostSandbox: (request) => tui.requestHostSandbox(request),
+    reconcileHostSandbox: () => sharedSessionSandbox.controller.reconcileNow(),
+    getParentSessionId: parentSessionLookup,
+    resolveActiveLoopForSession: async (sessionId) => {
+      const resolved = await sessionLoopResolver.resolveActiveLoopForSession(sessionId)
+      return resolved ? { loopName: resolved.loopName, sandbox: resolved.sandbox ?? false } : null
+    },
+    getSessionAutoApproveState,
+    setSessionAutoApprove,
+    getLoopStatus: (input) => runLoopStatus(input),
+  })
+
   return {
     tools,
     applyConfig,
@@ -1386,6 +1404,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     autoApproveDenyRules,
     sandboxModeDenyRules,
     tui,
+    sessionCommands,
     dashboard,
     logger,
     cleanup,
