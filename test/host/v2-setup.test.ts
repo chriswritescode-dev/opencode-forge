@@ -266,11 +266,7 @@ describe('V2 server setup', () => {
     const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
     expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_auto', delivery: 'queue' })
     expect((synthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
-    expect((synthetic?.args[0] as { text: string }).text).toBe('generated reply')
-    const generate = fake.calls.find((call) => call.method === 'experimental.generate.text')
-    const prompt = (generate?.args[0] as { prompt: string }).prompt
-    expect(prompt).toContain('/auto-approve on')
-    expect(prompt).toContain('Auto-approve is now enabled')
+    expect((synthetic?.args[0] as { text: string }).text).toContain('Auto-approve is now enabled')
   })
 
   test('running /sandbox status reports the sandbox state synthetically', async () => {
@@ -283,11 +279,7 @@ describe('V2 server setup', () => {
     const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
     expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_host', delivery: 'queue' })
     expect((synthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
-    expect((synthetic?.args[0] as { text: string }).text).toBe('generated reply')
-    const generate = fake.calls.find((call) => call.method === 'experimental.generate.text')
-    const prompt = (generate?.args[0] as { prompt: string }).prompt
-    expect(prompt).toContain('/sandbox status')
-    expect(prompt).toMatch(/Sandbox is (off|on)/)
+    expect((synthetic?.args[0] as { text: string }).text).toMatch(/Sandbox is (off|on)/)
   })
 
   test('running /loop-status executes on the server and posts the report synthetically', async () => {
@@ -302,11 +294,7 @@ describe('V2 server setup', () => {
     const synthetic = fake.calls.find((call) => call.method === 'session.synthetic')
     expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_loop_status', delivery: 'queue' })
     expect((synthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
-    expect((synthetic?.args[0] as { text: string }).text).toBe('generated reply')
-    const generate = fake.calls.find((call) => call.method === 'experimental.generate.text')
-    const prompt = (generate?.args[0] as { prompt: string }).prompt
-    expect(prompt).toContain('No loops found.')
-    expect(prompt).toContain('Present this result clearly to the user without omitting key details.')
+    expect((synthetic?.args[0] as { text: string }).text).toContain('No loops found.')
   })
 
   test('running /loop-status for a missing loop reports it synthetically', async () => {
@@ -323,9 +311,7 @@ describe('V2 server setup', () => {
       description: 'Loop "missing-loop" not found',
     })
     expect((synthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
-    const generate = fake.calls.find((call) => call.method === 'experimental.generate.text')
-    const prompt = (generate?.args[0] as { prompt: string }).prompt
-    expect(prompt).toContain('No loop found for loop "missing-loop".')
+    expect((synthetic?.args[0] as { text: string }).text).toContain('No loop found for loop "missing-loop".')
   })
 
   test('running /sandbox after a failed core start reports the failure synthetically', async () => {
@@ -344,9 +330,7 @@ describe('V2 server setup', () => {
     expect(synthetic?.args[0]).toMatchObject({ sessionID: 'ses_host' })
     expect((synthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
     expect((synthetic?.args[0] as { description?: string }).description).toBe('/sandbox failed')
-    const generate = fake.calls.find((call) => call.method === 'experimental.generate.text')
-    const prompt = (generate?.args[0] as { prompt: string }).prompt
-    expect(prompt).toContain('Forge failed to start: db is corrupt')
+    expect((synthetic?.args[0] as { text: string }).text).toContain('Forge failed to start: db is corrupt')
   })
 
   test('a Forge tool executed before the core is ready waits and then succeeds', async () => {

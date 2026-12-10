@@ -17,7 +17,6 @@ export interface SessionCommandOutcome {
   ok: boolean
   summary: string
   message: string
-  presentation?: 'confirm' | 'report'
 }
 
 export interface ActiveLoopSummary {
@@ -565,7 +564,7 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
       }
     }
 
-    return { ok: result.ok, summary: result.summary, message: result.message, presentation: 'report' }
+    return { ok: result.ok, summary: result.summary, message: result.message }
   }
 
   return { runSandboxCommand, runAutoApproveCommand, runLoopStatusCommand }

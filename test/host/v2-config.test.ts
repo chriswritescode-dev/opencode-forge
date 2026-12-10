@@ -530,27 +530,16 @@ describe('registerForgeCommandsV2', () => {
     expect(commands.some((command) => command.name === 'loop-status')).toBe(true)
   })
 
-  test('executing a built-in command delegates to the runner and posts the generated reply without resuming', async () => {
+  test('executing a built-in command delegates to the runner and posts its result synthetically without resuming', async () => {
     const cfg = await configMaps()
     const { ctx, calls, commands } = createFakeV2Context()
     const run = vi.fn(async (name: string, sessionID: string, rawArgs: string) => ({
       ok: true,
       summary: `${name} summary`,
       message: `${name} result for ${rawArgs}`,
-      ...(name === 'loop-status'
-        ? { presentation: 'report' as const }
-        : name === 'auto-approve'
-          ? { presentation: 'confirm' as const }
-          : {}),
     }))
 
     await registerForgeCommandsV2(ctx, cfg.command, { run })
-
-    const lastPrompt = () => {
-      const call = calls.filter((entry) => entry.method === 'experimental.generate.text').at(-1)
-      return (call?.args[0] as { prompt: string }).prompt
-    }
-    const lastGenerateCall = () => calls.filter((entry) => entry.method === 'experimental.generate.text').at(-1)
 
     const sandbox = requireCommand(commands, 'sandbox')
     await sandbox.execute({
@@ -566,15 +555,7 @@ describe('registerForgeCommandsV2', () => {
       delivery: 'queue',
     })
     expect((sandboxSynthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
-    expect((sandboxSynthetic?.args[0] as { text: string }).text).toBe('generated reply')
-    const sandboxPrompt = lastPrompt()
-    expect(sandboxPrompt).toContain('/sandbox on')
-    expect(sandboxPrompt).toContain('sandbox result for on')
-    expect(sandboxPrompt).toContain(
-      'Briefly confirm this result to the user in one or two sentences. Reply with only that text.',
-    )
-    expect(sandboxPrompt).not.toContain('Present this result clearly to the user without omitting key details.')
-    expect(lastGenerateCall()?.args[0]).not.toHaveProperty('model')
+    expect((sandboxSynthetic?.args[0] as { text: string }).text).toBe('sandbox result for on')
 
     const autoApprove = requireCommand(commands, 'auto-approve')
     await autoApprove.execute({
@@ -590,14 +571,7 @@ describe('registerForgeCommandsV2', () => {
       delivery: 'steer',
     })
     expect((autoSynthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
-    expect((autoSynthetic?.args[0] as { text: string }).text).toBe('generated reply')
-    const autoPrompt = lastPrompt()
-    expect(autoPrompt).toContain('/auto-approve status')
-    expect(autoPrompt).toContain('auto-approve result for status')
-    expect(autoPrompt).toContain(
-      'Briefly confirm this result to the user in one or two sentences. Reply with only that text.',
-    )
-    expect(autoPrompt).not.toContain('Present this result clearly to the user without omitting key details.')
+    expect((autoSynthetic?.args[0] as { text: string }).text).toBe('auto-approve result for status')
 
     const loopStatus = requireCommand(commands, 'loop-status')
     await loopStatus.execute({
@@ -613,14 +587,7 @@ describe('registerForgeCommandsV2', () => {
       delivery: 'queue',
     })
     expect((loopSynthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
-    expect((loopSynthetic?.args[0] as { text: string }).text).toBe('generated reply')
-    const loopPrompt = lastPrompt()
-    expect(loopPrompt).toContain('/loop-status name restart')
-    expect(loopPrompt).toContain('loop-status result for name restart')
-    expect(loopPrompt).toContain(
-      'Present this result clearly to the user without omitting key details. Reply with only that text.',
-    )
-    expect(loopPrompt).not.toContain('Briefly confirm this result to the user in one or two sentences.')
+    expect((loopSynthetic?.args[0] as { text: string }).text).toBe('loop-status result for name restart')
 
     expect(calls.some((call) => call.method === 'session.prompt')).toBe(false)
     expect(calls.some((call) => call.method === 'session.switchAgent')).toBe(false)
@@ -651,56 +618,6 @@ describe('registerForgeCommandsV2', () => {
       delivery: 'queue',
     })
     expect((synthetic?.args[0] as { resume?: unknown }).resume).toBeUndefined()
-    const prompt = calls.find((call) => call.method === 'experimental.generate.text')
-    expect((prompt?.args[0] as { prompt: string }).prompt).toContain('boom')
-  })
-
-  test('falls back to the outcome message when generation throws', async () => {
-    const cfg = await configMaps()
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const { ctx, calls, commands } = createFakeV2Context({
-      experimental: {
-        generate: {
-          text: async () => {
-            throw new Error('gen failed')
-          },
-        },
-      },
-    })
-    const run = vi.fn(async () => ({ ok: true, summary: 'summary', message: 'fallback result' }))
-
-    await registerForgeCommandsV2(ctx, cfg.command, { run })
-    await requireCommand(commands, 'sandbox').execute({
-      sessionID: 'ses_1',
-      prompt: { text: 'on', files: [] },
-      delivery: 'queue',
-    })
-
-    const synthetic = calls.find((call) => call.method === 'session.synthetic')
-    expect((synthetic?.args[0] as { text: string }).text).toBe('fallback result')
-    expect(errorSpy).toHaveBeenCalled()
-    errorSpy.mockRestore()
-  })
-
-  test('falls back to the outcome message when generation returns empty text', async () => {
-    const cfg = await configMaps()
-    const { ctx, calls, commands } = createFakeV2Context({
-      experimental: {
-        generate: {
-          text: async () => ({ text: '   ' }),
-        },
-      },
-    })
-    const run = vi.fn(async () => ({ ok: true, summary: 'summary', message: 'fallback result' }))
-
-    await registerForgeCommandsV2(ctx, cfg.command, { run })
-    await requireCommand(commands, 'sandbox').execute({
-      sessionID: 'ses_1',
-      prompt: { text: 'on', files: [] },
-      delivery: 'queue',
-    })
-
-    const synthetic = calls.find((call) => call.method === 'session.synthetic')
-    expect((synthetic?.args[0] as { text: string }).text).toBe('fallback result')
+    expect((synthetic?.args[0] as { text: string }).text).toContain('boom')
   })
 })
