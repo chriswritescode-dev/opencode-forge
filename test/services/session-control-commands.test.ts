@@ -455,6 +455,72 @@ describe('runSandboxCommand toggling', () => {
   })
 })
 
+describe('runSandboxCommand unexpected exceptions', () => {
+  test('reports unavailable when the host state read throws', async () => {
+    const outcome = await commands(
+      createDeps({
+        getHostSandboxState: () => {
+          throw new Error('read exploded')
+        },
+      }),
+    ).runSandboxCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Sandbox unavailable',
+      message: 'Sandbox unavailable: read exploded',
+    })
+  })
+
+  test('reports unavailable when the parent lookup throws', async () => {
+    const state = baseState({ desired: desired('r1', { [PARENT]: true }) })
+    const outcome = await commands(
+      createDeps({
+        getHostSandboxState: () => state,
+        getParentSessionId: async () => {
+          throw new Error('parent lookup exploded')
+        },
+      }),
+    ).runSandboxCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Sandbox unavailable',
+      message: 'Sandbox unavailable: parent lookup exploded',
+    })
+  })
+
+  test('reports a toggle failure when the request throws', async () => {
+    const outcome = await commands(
+      createDeps({
+        requestHostSandbox: () => {
+          throw new Error('request exploded')
+        },
+      }),
+    ).runSandboxCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Sandbox toggle failed',
+      message: 'Sandbox toggle failed: request exploded',
+    })
+  })
+
+  test('reports a toggle failure when the post-reconcile read throws', async () => {
+    const getHostSandboxState = vi
+      .fn()
+      .mockReturnValueOnce(baseState())
+      .mockImplementation(() => {
+        throw new Error('after boom')
+      })
+    const outcome = await commands(
+      createDeps({ getHostSandboxState, requestHostSandbox: () => ({ revision: 'rev-next' }) }),
+    ).runSandboxCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Sandbox toggle failed',
+      message: 'Sandbox toggle failed: after boom',
+    })
+  })
+})
+
 describe('runAutoApproveCommand argument parsing', () => {
   test('rejects an invalid argument with usage text', async () => {
     const outcome = await commands().runAutoApproveCommand(SESSION, 'wat')
@@ -642,6 +708,50 @@ describe('runAutoApproveCommand toggling', () => {
     expect(outcome).toEqual({ ok: false, summary: 'Auto-approve unchanged', message: 'write failed' })
   })
 
+  test.each(['off', 'toggle'])('refuses %s when auto-approve is inherited', async (args) => {
+    const setSessionAutoApprove = vi.fn()
+    const outcome = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => ({ enabled: true, inherited: true, ownerSessionId: PARENT }),
+        setSessionAutoApprove,
+      }),
+    ).runAutoApproveCommand(SESSION, args)
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Auto-approve inherited',
+      message: `Auto-approve is inherited from parent session ${PARENT}; turn it off there.`,
+    })
+    expect(setSessionAutoApprove).not.toHaveBeenCalled()
+  })
+
+  test('reports unchanged when a concurrent change keeps it on', async () => {
+    const outcome = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => ({ enabled: true, inherited: false }),
+        setSessionAutoApprove: async () => ({ enabled: true, inherited: true, ownerSessionId: 'ses_parent' }),
+      }),
+    ).runAutoApproveCommand(SESSION, 'off')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Auto-approve unchanged',
+      message: 'Auto-approve is still on for this session.',
+    })
+  })
+
+  test('reports unchanged when enabling does not take effect', async () => {
+    const outcome = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => ({ enabled: false, inherited: false }),
+        setSessionAutoApprove: async () => ({ enabled: false, inherited: false }),
+      }),
+    ).runAutoApproveCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Auto-approve unchanged',
+      message: 'Auto-approve is still off for this session.',
+    })
+  })
+
   test('turning off disables auto-approve', async () => {
     const setSessionAutoApprove = vi.fn(async () => ({ enabled: false, inherited: false }))
     const outcome = await commands(
@@ -701,6 +811,38 @@ describe('runAutoApproveCommand toggling', () => {
     ).runAutoApproveCommand(SESSION, '')
     expect(setSessionAutoApprove).toHaveBeenCalledWith(SESSION, false)
     expect(outcome.summary).toBe('Auto-approve turned off')
+  })
+})
+
+describe('runAutoApproveCommand unexpected exceptions', () => {
+  test('reports unavailable when the state read throws', async () => {
+    const outcome = await commands(
+      createDeps({
+        getSessionAutoApproveState: async () => {
+          throw new Error('lookup exploded')
+        },
+      }),
+    ).runAutoApproveCommand(SESSION, 'status')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Auto-approve unavailable',
+      message: 'Auto-approve unavailable: lookup exploded',
+    })
+  })
+
+  test('reports unchanged when the set throws', async () => {
+    const outcome = await commands(
+      createDeps({
+        setSessionAutoApprove: async () => {
+          throw new Error('write exploded')
+        },
+      }),
+    ).runAutoApproveCommand(SESSION, 'on')
+    expect(outcome).toEqual({
+      ok: false,
+      summary: 'Auto-approve unchanged',
+      message: 'Auto-approve toggle failed: write exploded',
+    })
   })
 })
 

@@ -529,7 +529,13 @@ export function createSessionSandboxController(deps: SessionSandboxControllerDep
         await reconcile()
       })
     } finally {
-      schedulePoll()
+      if (!disposed) {
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer)
+          pollTimer = null
+        }
+        schedulePoll()
+      }
     }
   }
 

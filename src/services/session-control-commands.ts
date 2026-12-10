@@ -281,15 +281,21 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
       }
     }
 
-    const state = deps.getHostSandboxState()
-    if ('error' in state) {
-      return { ok: false, summary: 'Sandbox unavailable', message: `Sandbox unavailable: ${state.error}` }
+    let state: ForgeHostSandboxState
+    let resolution: SandboxWanted
+    try {
+      const read = deps.getHostSandboxState()
+      if ('error' in read) {
+        return { ok: false, summary: 'Sandbox unavailable', message: `Sandbox unavailable: ${read.error}` }
+      }
+      if (!read.configEnabled) {
+        return { ok: false, summary: 'Sandbox disabled in config', message: FORGE_HOST_SANDBOX_DISABLED_ERROR }
+      }
+      state = read
+      resolution = await resolveSandboxWanted(read, sessionID, deps.getParentSessionId)
+    } catch (err) {
+      return { ok: false, summary: 'Sandbox unavailable', message: `Sandbox unavailable: ${errorMessage(err)}` }
     }
-    if (!state.configEnabled) {
-      return { ok: false, summary: 'Sandbox disabled in config', message: FORGE_HOST_SANDBOX_DISABLED_ERROR }
-    }
-
-    const resolution = await resolveSandboxWanted(state, sessionID, deps.getParentSessionId)
     const wanted = resolution.wanted
     const runtime = sandboxRuntime(state, wanted)
 
@@ -303,9 +309,15 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
       return { ok: true, summary: 'Sandbox already off', message: 'Sandbox is already off for this session.' }
     }
 
-    const requested = deps.requestHostSandbox({ sessionId: sessionID, enabled: next })
-    if ('error' in requested) {
-      return { ok: false, summary: 'Sandbox toggle failed', message: `Sandbox toggle failed: ${requested.error}` }
+    let requested: { revision: string }
+    try {
+      const request = deps.requestHostSandbox({ sessionId: sessionID, enabled: next })
+      if ('error' in request) {
+        return { ok: false, summary: 'Sandbox toggle failed', message: `Sandbox toggle failed: ${request.error}` }
+      }
+      requested = request
+    } catch (err) {
+      return { ok: false, summary: 'Sandbox toggle failed', message: `Sandbox toggle failed: ${errorMessage(err)}` }
     }
 
     let reconcileError: string | null = null
@@ -326,9 +338,15 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
       if (timer !== undefined) clearTimeout(timer)
     }
 
-    const after = deps.getHostSandboxState()
-    if ('error' in after) {
-      return { ok: false, summary: 'Sandbox toggle failed', message: `Sandbox toggle failed: ${after.error}` }
+    let after: ForgeHostSandboxState
+    try {
+      const read = deps.getHostSandboxState()
+      if ('error' in read) {
+        return { ok: false, summary: 'Sandbox toggle failed', message: `Sandbox toggle failed: ${read.error}` }
+      }
+      after = read
+    } catch (err) {
+      return { ok: false, summary: 'Sandbox toggle failed', message: `Sandbox toggle failed: ${errorMessage(err)}` }
     }
 
     if (next === true) {
@@ -407,9 +425,19 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
     if ('invalid' in parsed) return parsed.invalid
     const action = parsed.action
 
-    const state = await deps.getSessionAutoApproveState(sessionID)
-    if ('error' in state) {
-      return { ok: false, summary: 'Auto-approve unavailable', message: `Auto-approve unavailable: ${state.error}` }
+    let state: { enabled: boolean; ownerSessionId?: string; inherited: boolean }
+    try {
+      const read = await deps.getSessionAutoApproveState(sessionID)
+      if ('error' in read) {
+        return { ok: false, summary: 'Auto-approve unavailable', message: `Auto-approve unavailable: ${read.error}` }
+      }
+      state = read
+    } catch (err) {
+      return {
+        ok: false,
+        summary: 'Auto-approve unavailable',
+        message: `Auto-approve unavailable: ${errorMessage(err)}`,
+      }
     }
 
     if (action === 'status') {
@@ -442,6 +470,13 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
     }
 
     const next = action === 'toggle' ? !state.enabled : action === 'on'
+    if (!next && state.enabled && state.inherited) {
+      return {
+        ok: false,
+        summary: 'Auto-approve inherited',
+        message: `Auto-approve is inherited from parent session ${state.ownerSessionId}; turn it off there.`,
+      }
+    }
     if (action === 'on' && state.enabled) {
       return {
         ok: true,
@@ -463,9 +498,26 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
       return { ok: true, summary: 'Auto-approve already off', message: 'Auto-approve is already off for this session.' }
     }
 
-    const result = await deps.setSessionAutoApprove(sessionID, next)
-    if ('error' in result) {
-      return { ok: false, summary: 'Auto-approve unchanged', message: result.error }
+    let result: { enabled: boolean; ownerSessionId?: string; inherited: boolean }
+    try {
+      const written = await deps.setSessionAutoApprove(sessionID, next)
+      if ('error' in written) {
+        return { ok: false, summary: 'Auto-approve unchanged', message: written.error }
+      }
+      result = written
+    } catch (err) {
+      return {
+        ok: false,
+        summary: 'Auto-approve unchanged',
+        message: `Auto-approve toggle failed: ${errorMessage(err)}`,
+      }
+    }
+    if (result.enabled !== next) {
+      return {
+        ok: false,
+        summary: 'Auto-approve unchanged',
+        message: `Auto-approve is still ${result.enabled ? 'on' : 'off'} for this session.`,
+      }
     }
     if (!result.enabled) {
       return { ok: true, summary: 'Auto-approve turned off', message: 'Auto-approve is now disabled for this session.' }
