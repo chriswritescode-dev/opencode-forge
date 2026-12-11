@@ -1,9 +1,33 @@
 import { describe, test, expect } from 'vitest'
-import { isSameOrDescendantPath, isInsideAnyMount } from '../src/sandbox/path'
+import { expandHomePath, isSameOrDescendantPath, isInsideAnyMount } from '../src/sandbox/path'
 import type { SandboxMount } from '../src/sandbox/path'
 
 const WORKTREE_MOUNT: SandboxMount = { hostDir: '/home/user/project', containerDir: '/workspace' }
 const PROJECT_MOUNT: SandboxMount = { hostDir: '/home/user/source', containerDir: '/project', readOnly: true }
+
+describe('expandHomePath', () => {
+  const home = '/home/tester'
+
+  test('expands bare tilde to the home directory', () => {
+    expect(expandHomePath('~', home)).toBe(home)
+  })
+
+  test('expands tilde-prefixed path under the home directory', () => {
+    expect(expandHomePath('~/notes', home)).toBe('/home/tester/notes')
+  })
+
+  test('leaves absolute paths unchanged', () => {
+    expect(expandHomePath('/var/lib/app', home)).toBe('/var/lib/app')
+  })
+
+  test('leaves relative paths unchanged', () => {
+    expect(expandHomePath('some/relative', home)).toBe('some/relative')
+  })
+
+  test('leaves ~user unchanged', () => {
+    expect(expandHomePath('~user/notes', home)).toBe('~user/notes')
+  })
+})
 
 describe('isSameOrDescendantPath', () => {
   test('returns true for exact match', () => {

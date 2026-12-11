@@ -8,7 +8,7 @@
 
 > **createSessionDirectoryLookup**(`options`): (`sessionId`) => `Promise`\<`string` \| `null`\>
 
-Defined in: [host/forge-core.ts:262](https://github.com/chriswritescode-dev/opencode-forge/blob/82cf1c67db3727566364ce8199df0968baff7f60/src/host/forge-core.ts#L262)
+Defined in: [host/forge-core.ts:262](https://github.com/chriswritescode-dev/opencode-forge/blob/9382ef357e032c592d330bdd3a7bb8d65ddc0cf2/src/host/forge-core.ts#L262)
 
 ## Parameters
 

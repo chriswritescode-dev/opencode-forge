@@ -1,10 +1,9 @@
-import { homedir } from 'os'
-import { isAbsolute, join, resolve } from 'path'
+import { isAbsolute, resolve } from 'path'
 import type { ToolAfterHook, ToolAfterInput, ToolAfterOutput, ToolArgs, ToolBeforeHook, ToolBeforeOutput } from './tool-hook-types'
 import type { Logger } from '../types'
 import type { SandboxContext } from '../sandbox/context'
 import { executeSandboxGlob, executeSandboxGrep } from '../sandbox/exec-fs'
-import { canonicalizeExistingPath, canonicalizePath, findContainingMount, isInsideAnyMount } from '../sandbox/path'
+import { canonicalizeExistingPath, canonicalizePath, expandHomePath, findContainingMount, isInsideAnyMount } from '../sandbox/path'
 
 export const WRITE_FILE_TOOLS: ReadonlySet<string> = new Set(['edit', 'write', 'patch'])
 const FILE_TOOLS: ReadonlySet<string> = new Set(['read', ...WRITE_FILE_TOOLS])
@@ -20,8 +19,7 @@ export function fileToolTargets(tool: string, args: ToolArgs): string[] {
 }
 
 export function resolveToolPath(path: string, baseDir: string): string {
-  const expanded = path === '~' || path.startsWith('~/') ? join(homedir(), path.slice(1)) : path
-  return canonicalizeExistingPath(resolve(baseDir, expanded))
+  return canonicalizeExistingPath(resolve(baseDir, expandHomePath(path)))
 }
 
 function assertFileToolInsideSandbox(tool: string, args: ToolArgs, sandbox: SandboxContext): void {

@@ -407,7 +407,7 @@ Configure additional bind mounts with `sandbox.mounts`. Each entry is a host dir
 
 Rules:
 
-- `host` must be an absolute path.
+- `host` may be absolute or use `~`/`~/...`, which expand to the current user's home directory.
 - Mounts default to read-only.
 - Invalid entries are skipped and logged.
 - Mounts cannot equal or nest inside reserved paths such as the worktree, the project mount, git metadata, or earlier custom mounts.
@@ -495,7 +495,7 @@ Because the mounts are the boundary, loop and audit permission rulesets contain 
 
 ## External Directory Access
 
-`loop.allowExternalDirectories` entries become **read-only** bind mounts at their identical host paths, added automatically, so in-container `bash`/`glob`/`grep` and the host file tools see the same tree. Entries that do not exist on the host are skipped with a log line.
+`loop.allowExternalDirectories` entries become **read-only** bind mounts at their identical host paths, added automatically, so in-container `bash`/`glob`/`grep` and the host file tools see the same tree. Entries may be absolute or use `~`/`~/...`, which expand to the current user's home directory. Entries that do not exist on the host are skipped with a log line.
 
 The mount is read-only because the setting exists to grant read access. To make an external directory writable, add it to `sandbox.mounts` with `"readonly": false`; explicit `sandbox.mounts` entries are resolved first, so they win for any path listed in both.
 

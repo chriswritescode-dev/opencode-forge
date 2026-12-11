@@ -1,7 +1,7 @@
 import { describe, test, expect, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync } from 'fs'
 import { join, resolve, relative } from 'path'
-import { tmpdir } from 'os'
+import { tmpdir, homedir } from 'os'
 import { resolveCustomMounts } from '../../src/sandbox/manager'
 import type { SandboxMountConfig } from '../../src/types'
 import { createMockLogger } from '../helpers/logger'
@@ -149,5 +149,19 @@ describe('resolveCustomMounts', () => {
     expect(logger.log).toHaveBeenCalledTimes(1)
     expect(logger.log.mock.calls[0][0]).toContain('host path must be absolute')
     expect(logger.log.mock.calls[0][0]).toContain(rel)
+  })
+
+  test('tilde host path is expanded to the home directory', () => {
+    const logger = createMockLogger()
+    const raw: SandboxMountConfig[] = [
+      { host: '~/forge-mount-does-not-exist' },
+    ]
+    const result = resolveCustomMounts(raw, new Set(['/workspace']), logger)
+    expect(result).toEqual([])
+    expect(logger.log).toHaveBeenCalledTimes(1)
+    const message = logger.log.mock.calls[0][0]
+    expect(message).toContain('host path does not exist')
+    expect(message).toContain(join(homedir(), 'forge-mount-does-not-exist'))
+    expect(message).not.toContain('host path must be absolute')
   })
 })
