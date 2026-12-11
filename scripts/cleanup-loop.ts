@@ -254,15 +254,15 @@ async function cleanupSandbox(loopName: string, dryRun: boolean, runtime: Sandbo
   }
   console.log(`  present (state=${state})`)
   if (dryRun) {
-    console.log(`[dry-run] would: msb rm --force ${sandboxName} --quiet`)
+    console.log(`[dry-run] would: msb rm --force ${sandboxName}`)
     return true
   }
   try {
     await runtime.removeSandbox(sandboxName)
-    console.log(`  ✓ msb rm --force ${sandboxName} --quiet`)
+    console.log(`  ✓ msb rm --force ${sandboxName}`)
     return true
   } catch (err) {
-    console.error(`  ✗ msb rm --force ${sandboxName} --quiet: ${err instanceof Error ? err.message : String(err)}`)
+    console.error(`  ✗ msb rm --force ${sandboxName}: ${err instanceof Error ? err.message : String(err)}`)
     return false
   }
 }
