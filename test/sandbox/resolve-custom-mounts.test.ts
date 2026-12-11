@@ -1,10 +1,17 @@
-import { describe, test, expect, afterEach } from 'vitest'
+import { describe, test, expect, afterEach, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync } from 'fs'
 import { join, resolve, relative } from 'path'
 import { tmpdir } from 'os'
 import { resolveCustomMounts } from '../../src/sandbox/manager'
 import type { SandboxMountConfig } from '../../src/types'
 import { createMockLogger } from '../helpers/logger'
+
+const homeDirRef = vi.hoisted(() => ({ current: '' }))
+
+vi.mock('os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('os')>()
+  return { ...actual, homedir: () => homeDirRef.current }
+})
 
 describe('resolveCustomMounts', () => {
   let tmpDir: string | undefined
@@ -135,6 +142,22 @@ describe('resolveCustomMounts', () => {
     expect(result).toHaveLength(1)
     expect(logger.log).toHaveBeenCalledTimes(1)
     expect(logger.log.mock.calls[0][0]).toContain('missing host path')
+  })
+
+  test('~ host path expands to the home directory', () => {
+    const dir = withTempDir()
+    const nested = join(dir, 'brain')
+    mkdirSync(nested, { recursive: true })
+    homeDirRef.current = dir
+    const logger = createMockLogger()
+    const raw: SandboxMountConfig[] = [
+      { host: '~/brain' },
+    ]
+    const result = resolveCustomMounts(raw, new Set(['/workspace']), logger)
+    expect(result).toEqual([
+      { hostDir: resolve(nested), containerDir: resolve(nested), readOnly: true },
+    ])
+    expect(logger.log).not.toHaveBeenCalled()
   })
 
   test('relative host path that exists in cwd is skipped', () => {

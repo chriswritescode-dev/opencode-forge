@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { homedir } from 'os'
 import type { SandboxRuntime, SandboxWorkspace, CreateSandboxOpts, SandboxState } from './msb'
 import { buildNetworkAllow, egressRestrictionRequested, describeMsbUnavailable, msbSizeToMib, normalizeMsbSize, parseMsbCpus, MsbPortInUseError, SANDBOX_CACHE_DIR, type MsbAvailability } from './msb'
 import { fetchSandboxSecretValues, resolveSandboxSecret, resolveSandboxSecretFilePath } from './secrets'
@@ -90,11 +91,12 @@ export function resolveCustomMounts(
       logger.log(`Sandbox: skipping custom mount with missing host path: ${JSON.stringify(entry)}`)
       continue
     }
-    if (!isAbsolute(host)) {
+    const expanded = host === '~' || host.startsWith('~/') ? join(homedir(), host.slice(1)) : host
+    if (!isAbsolute(expanded)) {
       logger.log(`Sandbox: skipping custom mount; host path must be absolute: ${host}`)
       continue
     }
-    const hostDir = resolve(host)
+    const hostDir = resolve(expanded)
     if (!existsSync(hostDir)) {
       logger.log(`Sandbox: skipping custom mount; host path does not exist: ${hostDir}`)
       continue

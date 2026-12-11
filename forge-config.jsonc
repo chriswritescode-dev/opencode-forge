@@ -197,9 +197,10 @@
     // },
     // Additional host directories to bind-mount into the sandbox at their identical host path.
     // "readonly" defaults to true (read-only); set false to grant the sandbox read-write access.
+    // A "host" may start with "~" for the current user's home directory.
     // "mounts": [
     //   { "host": "/abs/host/reference" },
-    //   { "host": "/abs/host/cache", "readonly": false }
+    //   { "host": "~/shared/cache", "readonly": false }
     // ]
     // Per-sandbox resources. Both disks are dedicated block devices mounted at create time and are
     // sparse, so the generous defaults cost no real host disk until used. Disk sizes are fixed at

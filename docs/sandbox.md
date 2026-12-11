@@ -407,7 +407,7 @@ Configure additional bind mounts with `sandbox.mounts`. Each entry is a host dir
 
 Rules:
 
-- `host` must be an absolute path.
+- `host` must be an absolute path or start with `~` (expanded to the current user's home directory).
 - Mounts default to read-only.
 - Invalid entries are skipped and logged.
 - Mounts cannot equal or nest inside reserved paths such as the worktree, the project mount, git metadata, or earlier custom mounts.
