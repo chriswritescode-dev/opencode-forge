@@ -1747,19 +1747,22 @@ describe('runtime', () => {
     const { calls, runner } = recordingRunner()
     const rt = createMsbRuntime(logger, { run: runner })
     await rt.removeSandbox('forge-a')
-    expect(calls[0].args).toEqual(['rm', '--force', 'forge-a', '--quiet'])
+    expect(calls[0].args).toEqual(['rm', '--force', 'forge-a'])
     expect(calls).toHaveLength(2)
     expect(calls[1].args).toEqual(['volume', 'rm', 'forge-a-docker-data', 'forge-a-cache-data'])
   })
 
   test('removeSandbox tolerates a not-found failure', async () => {
-    const { runner } = recordingRunner((rec) =>
-      rec.args[0] === 'rm'
-        ? { stdout: '', stderr: 'no such sandbox forge-a', exitCode: 1 }
-        : { stdout: '', stderr: '', exitCode: 0 },
-    )
-    const rt = createMsbRuntime(logger, { run: runner })
-    await expect(rt.removeSandbox('forge-a')).resolves.toBeUndefined()
+    for (const stderr of ['error: sandbox not found: forge-a', 'no such sandbox forge-a']) {
+      const { calls, runner } = recordingRunner((rec) =>
+        rec.args[0] === 'rm'
+          ? { stdout: '', stderr, exitCode: 1 }
+          : { stdout: '', stderr: '', exitCode: 0 },
+      )
+      const rt = createMsbRuntime(logger, { run: runner })
+      await expect(rt.removeSandbox('forge-a')).resolves.toBeUndefined()
+      expect(calls[1]?.args).toEqual(['volume', 'rm', 'forge-a-docker-data', 'forge-a-cache-data'])
+    }
   })
 
   test('removeSandbox treats already-removed named volumes as success', async () => {
@@ -1799,7 +1802,7 @@ describe('runtime', () => {
     const rt = createMsbRuntime(logger, { run: runner })
     await expect(rt.removeSandbox('forge-a')).rejects.toThrow('Failed to remove sandbox')
     expect(calls).toHaveLength(1)
-    expect(calls[0].args).toEqual(['rm', '--force', 'forge-a', '--quiet'])
+    expect(calls[0].args).toEqual(['rm', '--force', 'forge-a'])
   })
 
   test('removeSandbox removes exactly the set of volumes buildMsbCreateArgs mounts', async () => {
@@ -2002,7 +2005,7 @@ describe('runtime', () => {
 
     await rt.startSandbox('forge-c', secretEnv)
 
-    expect(calls[0].args).toEqual(['start', 'forge-c', '--quiet'])
+    expect(calls[0].args).toEqual(['start', 'forge-c'])
     expect(calls[0].opts?.timeout).toBe(MSB_DEFAULT_TIMEOUT)
     expect(calls[0].opts?.env).toEqual(secretEnv)
     expect(calls[0].args.join(' ')).not.toContain('rotated-value')

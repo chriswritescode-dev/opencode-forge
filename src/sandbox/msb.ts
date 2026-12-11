@@ -772,14 +772,14 @@ export function createMsbRuntime(logger: Logger, opts?: { run?: CommandRunner })
   async function removeNamedVolumes(volumes: string[]): Promise<void> {
     const result = await run(['volume', 'rm', ...volumes])
     if (result.exitCode !== 0 && !MSB_VOLUME_REMOVE_MISSING_RE.test(`${result.stdout}\n${result.stderr}`)) {
-      throw new Error(`Failed to remove named volumes: ${result.stderr}`)
+      throw new Error(`Failed to remove named volumes: ${result.stderr || result.stdout}`)
     }
   }
 
   async function removeSandbox(name: string): Promise<void> {
-    const result = await run(['rm', '--force', name, '--quiet'])
+    const result = await run(['rm', '--force', name])
     if (result.exitCode !== 0 && !MSB_REMOVE_MISSING_RE.test(`${result.stdout}\n${result.stderr}`)) {
-      throw new Error(`Failed to remove sandbox: ${result.stderr}`)
+      throw new Error(`Failed to remove sandbox: ${result.stderr || result.stdout}`)
     }
     const volumes = [dockerDataVolumeName(name), cacheDiskVolumeName(name)]
     try {
@@ -882,7 +882,7 @@ export function createMsbRuntime(logger: Logger, opts?: { run?: CommandRunner })
   }
 
   async function startSandbox(name: string, secretEnv?: Record<string, string>): Promise<void> {
-    const result = await run(['start', name, '--quiet'], { timeout: MSB_DEFAULT_TIMEOUT, env: secretEnv })
+    const result = await run(['start', name], { timeout: MSB_DEFAULT_TIMEOUT, env: secretEnv })
     if (result.exitCode !== 0) {
       throw new Error(`Failed to start sandbox ${name}: ${result.stderr || result.stdout}`)
     }

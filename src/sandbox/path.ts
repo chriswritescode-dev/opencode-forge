@@ -1,4 +1,5 @@
 import { realpathSync } from 'fs'
+import { homedir } from 'os'
 import { basename, dirname, join } from 'path'
 
 export interface SandboxMount {
@@ -28,6 +29,12 @@ export function canonicalizeExistingPath(path: string): string {
       current = parent
     }
   }
+}
+
+export function expandHomePath(path: string, home: string = homedir()): string {
+  if (path === '~') return home
+  if (path.startsWith('~/')) return join(home, path.slice(2))
+  return path
 }
 
 export function isSameOrDescendantPath(path: string, prefix: string): boolean {

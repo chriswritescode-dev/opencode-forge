@@ -173,7 +173,7 @@ describe('cleanup-loop sandbox removal', () => {
     })
     expect(run.status).toBe(0)
     expect(run.stdout).toContain('Dry run complete.')
-    expect(run.stdout).toContain('would: msb rm --force forge-foo-bar --quiet')
+    expect(run.stdout).toContain('would: msb rm --force forge-foo-bar')
     expect(run.msbArgs).not.toContain('rm')
   })
 

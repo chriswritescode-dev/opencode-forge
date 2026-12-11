@@ -9,7 +9,7 @@ import { resolve, join, isAbsolute, basename, dirname, posix as posixPath } from
 import { mkdirSync, existsSync } from 'fs'
 import { readFile } from 'fs/promises'
 import { defaultGitService, type GitService } from '../utils/git-service'
-import { canonicalizePath, isSameOrDescendantPath, type SandboxMount } from './path'
+import { canonicalizePath, expandHomePath, isSameOrDescendantPath, type SandboxMount } from './path'
 import { HOST_SESSION_KEY_PREFIX } from './session-controller'
 import { formatTemplateBuildCommands, type SandboxImageExtension } from './template'
 
@@ -90,11 +90,12 @@ export function resolveCustomMounts(
       logger.log(`Sandbox: skipping custom mount with missing host path: ${JSON.stringify(entry)}`)
       continue
     }
-    if (!isAbsolute(host)) {
+    const expandedHost = expandHomePath(host)
+    if (!isAbsolute(expandedHost)) {
       logger.log(`Sandbox: skipping custom mount; host path must be absolute: ${host}`)
       continue
     }
-    const hostDir = resolve(host)
+    const hostDir = resolve(expandedHost)
     if (!existsSync(hostDir)) {
       logger.log(`Sandbox: skipping custom mount; host path does not exist: ${hostDir}`)
       continue
