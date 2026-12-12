@@ -8,4 +8,4 @@
 
 > `const` **VERSION**: `"1.5.0"` = `'1.5.0'`
 
-Defined in: [version.ts:1](https://github.com/chriswritescode-dev/opencode-forge/blob/c38900f4f706110bf4e724bf841970fdf8eeea30/src/version.ts#L1)
+Defined in: [version.ts:1](https://github.com/chriswritescode-dev/opencode-forge/blob/c6ba98bb3f1091915ad4e78f705f2dc8e14be2e0/src/version.ts#L1)
