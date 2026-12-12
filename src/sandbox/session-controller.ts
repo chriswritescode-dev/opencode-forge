@@ -557,7 +557,15 @@ export function createSessionSandboxController(deps: SessionSandboxControllerDep
     resolveSandboxForSession,
 
     isIdle(): boolean {
-      const desired = disposed ? cachedDesired : readDesired()
+      let desired = cachedDesired
+      if (!disposed) {
+        try {
+          desired = readDesired()
+        } catch (err) {
+          logger.log(`[session-sandbox] failed to read desired state in isIdle: ${errorMessage(err)}`)
+          desired = cachedDesired
+        }
+      }
       return !isHostSandboxWanted(desired, deps.hostSessionsDefault) && desired?.defaultEnabled !== true && !sandboxActive() && recordedFailure === null
     },
 

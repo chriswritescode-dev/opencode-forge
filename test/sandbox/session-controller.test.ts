@@ -1002,6 +1002,35 @@ describe('SessionSandboxController', () => {
     await controller.dispose()
   })
 
+  test('isIdle falls back to the cached desired state when reading desired state throws', async () => {
+    const off = createController({ hostSessionsDefault: false, pollIntervalMs: 60_000 })
+    await off.start()
+    expect(off.isIdle()).toBe(true)
+
+    const offFailure = vi.spyOn(repo, 'getDesired').mockImplementation(() => {
+      throw new Error('db busy')
+    })
+    expect(() => off.isIdle()).not.toThrow()
+    expect(off.isIdle()).toBe(true)
+    expect(logger.log.mock.calls.some(([message]) => String(message).includes('failed to read desired state in isIdle'))).toBe(true)
+    offFailure.mockRestore()
+    await off.dispose()
+
+    repo.setDesired(PROJECT, makeDesired({ revision: 'rev-on', defaultEnabled: true }))
+    const on = createController({ hostSessionsDefault: false, pollIntervalMs: 60_000 })
+    await on.start()
+    expect(on.isIdle()).toBe(false)
+
+    const onFailure = vi.spyOn(repo, 'getDesired').mockImplementation(() => {
+      throw new Error('db busy')
+    })
+    expect(() => on.isIdle()).not.toThrow()
+    expect(on.isIdle()).toBe(false)
+    expect(logger.log.mock.calls.some(([message]) => String(message).includes('failed to read desired state in isIdle'))).toBe(true)
+    onFailure.mockRestore()
+    await on.dispose()
+  })
+
   test('notifies onChange after applied and controller writes', async () => {
     repo.setDesired(PROJECT, makeDesired({ revision: 'rev-notify' }))
     const onChange = vi.fn()

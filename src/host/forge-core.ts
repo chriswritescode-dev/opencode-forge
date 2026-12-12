@@ -871,6 +871,8 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     })
   }
 
+  const pinNegativeCache = new LRUCache<true>(500)
+
   const pinSessionIfNew = async (
     sessionId: string,
     desired: SessionSandboxDesiredState,
@@ -878,25 +880,45 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     if (desired.defaultEnabled === undefined || desired.defaultEnabled === isHostSessionsDefaultEnabled(config)) {
       return undefined
     }
+    const threshold = desired.defaultSetAt ?? desired.requestedAt
+    const negativeKey = `${sessionId}:${threshold}`
+    if (pinNegativeCache.get(negativeKey)) return undefined
     try {
       const visited = new Set<string>()
       let rootInfo: Session | null = null
       let currentId: string | null = sessionId
       for (let depth = 0; currentId !== null && depth <= MAX_SESSION_ANCESTOR_DEPTH; depth++) {
-        if (visited.has(currentId)) return undefined
+        if (visited.has(currentId)) {
+          pinNegativeCache.set(negativeKey, true)
+          return undefined
+        }
         visited.add(currentId)
         const info = await forgeClient.session.get({ sessionID: currentId, directory })
         rootInfo = info
         currentId = info.parentID ?? null
       }
-      if (!rootInfo || rootInfo.parentID || rootInfo.workspaceID) return undefined
-      if (rootInfo.projectID && rootInfo.projectID !== projectId) return undefined
-      if (isForgeWorktreeDir(dataDir, rootInfo.directory)) return undefined
-      if (loopsRepo.getBySessionId(projectId, rootInfo.id)) return undefined
+      if (!rootInfo || rootInfo.parentID || rootInfo.workspaceID) {
+        pinNegativeCache.set(negativeKey, true)
+        return undefined
+      }
+      if (rootInfo.projectID && rootInfo.projectID !== projectId) {
+        pinNegativeCache.set(negativeKey, true)
+        return undefined
+      }
+      if (isForgeWorktreeDir(dataDir, rootInfo.directory)) {
+        pinNegativeCache.set(negativeKey, true)
+        return undefined
+      }
+      if (loopsRepo.getBySessionId(projectId, rootInfo.id)) {
+        pinNegativeCache.set(negativeKey, true)
+        return undefined
+      }
       if (Object.hasOwn(desired.sessions, rootInfo.id)) return desired.sessions[rootInfo.id]
       const createdAt = rootInfo.time?.created
-      const threshold = desired.defaultSetAt ?? desired.requestedAt
-      if (!createdAt || createdAt < threshold) return undefined
+      if (!createdAt || createdAt < threshold) {
+        pinNegativeCache.set(negativeKey, true)
+        return undefined
+      }
       const pinned = sandboxPreferences.pinDesiredSessionDefault(projectId, rootInfo.id)
       if (!pinned) {
         const latest = sandboxPreferences.getDesired(projectId)
@@ -928,6 +950,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
 
   const moveHostSandboxSession = (sessionID: string | undefined, projectID: string | undefined): void => {
     if (!sessionID || !projectID) return
+    if (projectID === projectId) pinNegativeCache.clear()
     try {
       const affectedProjectIds = sandboxPreferences.moveDesiredSession(sessionID, projectID, randomUUID())
       for (const affectedProjectId of affectedProjectIds) {
