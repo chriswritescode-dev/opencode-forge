@@ -76,7 +76,7 @@ Migration 157 drops the `goals` and `goal_chunks` tables: goals and the `archite
 
 Forge ships two plugin entrypoints plus standalone management surfaces:
 
-- **Server plugin** — enabled through the `plugins` array in `opencode.json`. Provides the core hooks, tools, agents, plan storage, loop orchestration, review persistence, and sandbox support.
+- **Server plugin** — enabled through the `plugins` array in `opencode.json`. Provides the core hooks, tools, agents, plan storage, loop orchestration, review persistence, sandbox support, and server-side slash commands (`/sandbox`, `/auto-approve`, `/loop-status`).
 - **TUI plugin** — the loop sidebar, the unified execution dialog (launch, restart, and per-loop launch settings), and the per-session host-sandbox and auto-approve toggles. It loads from the server plugin entry, or from the `cli.json` `plugins` array, and reads and changes Forge state over the server's RPC surface, so it also works attached to a remote OpenCode server. It also hosts the [Dashboard](_media/dashboard.md): a project list with search, plus Loops, Findings and Plans sections and per-loop detail.
 - **Installer CLI** — installs/upgrades bundled prompts and skills, and registers the plugin in opencode's config directory (`--link`/`--vendor`/`--unlink`).
 - **Dashboard** — a TUI observability surface opened from the command palette (`Open dashboard`) or a keybind, covering every project's loops, findings, and plans.
@@ -96,7 +96,8 @@ The server side — loops, plans, review findings, tools, agents, commands, perm
 - **Execution** — approved-plan launch paths in dedicated worktree sessions
 - **Loops** — iterative coding/auditing with an isolated git worktree and optional msb sandbox
 - **Review Findings** — persistent, loop-scoped review findings across loop sessions
-- **TUI** — loop sidebar, a unified execution dialog with model, variant, and per-loop launch settings, and per-session host-sandbox and auto-approve toggles
+- **Server-side Commands** — `/sandbox [on|off|toggle|status]`, `/auto-approve [on|off|toggle|status]`, and `/loop-status [name] [restart] [force]` run directly on the server with no model turn, letting desktop, web, and other clients without the Forge TUI toggle per-session sandboxing and auto-approve or inspect and restart loops while staying in sync with connected TUIs
+- **TUI** — loop sidebar, a unified execution dialog with agent, model, variant, and per-loop launch settings, and per-session host-sandbox and auto-approve toggles
 - **Dashboard** — a TUI repo shell for loops, findings, and plans, with live loop state, a text state-machine view, and stored plan diffs
 
 ## Documentation
@@ -117,17 +118,25 @@ The server side — loops, plans, review findings, tools, agents, commands, perm
 
 ## Screenshots
 
-The unified execution dialog — plan, execution model and variant, and auditor model and variant selection:
+The unified execution dialog — plan, execution agent/model/variant, and auditor agent/model/variant selection:
 
 ![Execution dialog](_media/execution-dialog.webp)
 
-The rest of the dialog — loop name, the per-loop settings summary, and the launch modes:
+The rest of the dialog — the per-loop settings summary, launch modes, and restarting an existing loop:
 
 ![Execution options](_media/execution-options.webp)
 
-The per-loop settings submenu — max iterations and sandbox resource overrides:
+The per-loop settings submenu — max iterations, post-action agent, and sandbox resource and LAN overrides:
 
 ![Loop settings](_media/loop-settings.webp)
+
+The TUI dashboard — project loops with live status, iteration and section meters, bug counts, and cost:
+
+![TUI dashboard](_media/dashboard.webp)
+
+The loop detail view — live header, text state-machine diagram, phase bar, and recent transitions:
+
+![Loop detail timeline](_media/dashboard-loop.webp)
 
 ## Loop Flow
 
