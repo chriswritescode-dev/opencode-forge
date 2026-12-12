@@ -33,7 +33,7 @@ describe('withoutSandboxSession', () => {
   })
 
   test('drops the entry with a new revision and preserves overrides without mutating the input', () => {
-    const desired = makeDesired({ sessions: { 'sess-1': true, 'sess-2': false }, overrides: { allowLan: true } })
+    const desired = makeDesired({ sessions: { 'sess-1': true, 'sess-2': false }, defaultEnabled: false, defaultSetAt: 555, overrides: { allowLan: true } })
     const before = Date.now()
     const next = withoutSandboxSession(desired, 'sess-1', 'rev-2')
 
@@ -41,11 +41,26 @@ describe('withoutSandboxSession', () => {
       version: 2,
       revision: 'rev-2',
       sessions: { 'sess-2': false },
+      defaultEnabled: false,
+      defaultSetAt: 555,
       requestedAt: expect.any(Number),
       overrides: { allowLan: true },
     })
     expect(next?.requestedAt).toBeGreaterThanOrEqual(before)
     expect(desired.sessions).toEqual({ 'sess-1': true, 'sess-2': false })
+  })
+
+  test('backfills defaultSetAt from requestedAt when a legacy default has no timestamp', () => {
+    const next = withoutSandboxSession(makeDesired({ sessions: { 'sess-1': true }, defaultEnabled: false }), 'sess-1', 'rev-2')
+
+    expect(next?.defaultSetAt).toBe(1000)
+    expect(next?.requestedAt).toBeGreaterThan(1000)
+  })
+
+  test('leaves defaultSetAt absent when no stored default exists', () => {
+    const next = withoutSandboxSession(makeDesired({ sessions: { 'sess-1': true } }), 'sess-1', 'rev-2')
+
+    expect(next).not.toHaveProperty('defaultSetAt')
   })
 })
 
@@ -55,7 +70,7 @@ describe('withPinnedSandboxSession', () => {
   })
 
   test('pins the stored default with the new revision and preserves other entries and overrides', () => {
-    const desired = makeDesired({ sessions: { 'sess-1': true }, defaultEnabled: false, overrides: { allowLan: true } })
+    const desired = makeDesired({ sessions: { 'sess-1': true }, defaultEnabled: false, defaultSetAt: 555, overrides: { allowLan: true } })
     const before = Date.now()
     const next = withPinnedSandboxSession(desired, 'sess-2', 'rev-2')
 
@@ -64,6 +79,7 @@ describe('withPinnedSandboxSession', () => {
       revision: 'rev-2',
       sessions: { 'sess-1': true, 'sess-2': false },
       defaultEnabled: false,
+      defaultSetAt: 555,
       requestedAt: expect.any(Number),
       overrides: { allowLan: true },
     })
@@ -84,6 +100,12 @@ describe('withPinnedSandboxSession', () => {
 
     expect(Object.hasOwn(next?.sessions ?? {}, 'toString')).toBe(true)
     expect(next?.sessions['toString']).toBe(true)
+  })
+
+  test('backfills defaultSetAt from requestedAt when a legacy default has no timestamp', () => {
+    const next = withPinnedSandboxSession(makeDesired({ sessions: {}, defaultEnabled: true }), 'sess-2', 'rev-2')
+
+    expect(next?.defaultSetAt).toBe(1000)
   })
 })
 
@@ -112,6 +134,7 @@ describe('SessionSandboxPreferencesRepo', () => {
         revision: 'abc',
         sessions: { 'sess-2': false, 'sess-3': true },
         defaultEnabled: false,
+        defaultSetAt: 1234,
         requestedAt: 999,
       })
       repo.setDesired(PROJECT_A, state)
@@ -225,6 +248,25 @@ describe('SessionSandboxPreferencesRepo', () => {
       expect(repo.getDesired(PROJECT_B)?.sessions).toEqual({ 'sess-1': false })
       expect(repo.getDesired(PROJECT_A)?.sessions).toEqual({})
       expect(repo.getDesired(PROJECT_C)?.sessions).toEqual({})
+    })
+
+    test('backfills the target default timestamp when the target default has none', () => {
+      repo.setDesired(PROJECT_A, makeDesired({ revision: 'rev-a', sessions: { 'sess-1': true }, requestedAt: 1000 }))
+      repo.setDesired(PROJECT_B, makeDesired({
+        revision: 'rev-b',
+        sessions: { 'sess-9': true },
+        defaultEnabled: false,
+        requestedAt: 500,
+      }))
+
+      expect(repo.moveDesiredSession('sess-1', PROJECT_B, 'rev-move')).toEqual([PROJECT_A, PROJECT_B])
+
+      expect(repo.getDesired(PROJECT_B)).toMatchObject({
+        defaultEnabled: false,
+        defaultSetAt: 500,
+        sessions: { 'sess-9': true, 'sess-1': true },
+      })
+      expect(repo.getDesired(PROJECT_A)).not.toHaveProperty('defaultSetAt')
     })
   })
 
@@ -470,6 +512,33 @@ describe('SessionSandboxPreferencesRepo', () => {
 
       expect(repo.pinDesiredSessionDefault(PROJECT_A, 'sess-1')).toBeNull()
       expect(repo.getDesired(PROJECT_A)).toEqual(state)
+    })
+
+    test('does not write when the session was created before the stored default was set', () => {
+      const state = makeDesired({ revision: 'rev-1', sessions: {}, defaultEnabled: true, requestedAt: 1000 })
+      repo.setDesired(PROJECT_A, state)
+
+      expect(repo.pinDesiredSessionDefault(PROJECT_A, 'sess-1', 999)).toBeNull()
+      expect(repo.getDesired(PROJECT_A)).toEqual(state)
+    })
+
+    test('pins a session created at or after the stored default was set', () => {
+      repo.setDesired(PROJECT_A, makeDesired({ revision: 'rev-1', sessions: {}, defaultEnabled: true, requestedAt: 1000 }))
+
+      const next = repo.pinDesiredSessionDefault(PROJECT_A, 'sess-1', 1000)
+
+      expect(next?.sessions).toEqual({ 'sess-1': true })
+      expect(next?.defaultSetAt).toBe(1000)
+      expect(repo.getDesired(PROJECT_A)).toEqual(next)
+    })
+
+    test('uses the stored default timestamp as the cutoff when present', () => {
+      const state = makeDesired({ revision: 'rev-1', sessions: {}, defaultEnabled: true, defaultSetAt: 2000, requestedAt: 1000 })
+      repo.setDesired(PROJECT_A, state)
+
+      expect(repo.pinDesiredSessionDefault(PROJECT_A, 'sess-1', 1500)).toBeNull()
+      expect(repo.getDesired(PROJECT_A)).toEqual(state)
+      expect(repo.pinDesiredSessionDefault(PROJECT_A, 'sess-1', 2000)?.sessions).toEqual({ 'sess-1': true })
     })
   })
 })

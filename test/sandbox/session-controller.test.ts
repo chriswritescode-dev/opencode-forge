@@ -122,6 +122,7 @@ describe('SessionSandboxController', () => {
     hostSessionsDefault?: boolean
     getParentSessionId?: (sid: string) => Promise<string | null>
     getSessionIdentity?: (sid: string) => Promise<{ projectId: string; directory: string } | null>
+    pinSessionIfNew?: (sid: string, desired: SessionSandboxDesiredState) => Promise<boolean | undefined>
     onChange?: () => void
   } = {}) {
     return trackController(createSessionSandboxController({
@@ -132,6 +133,7 @@ describe('SessionSandboxController', () => {
       hostSessionsDefault: overrides.hostSessionsDefault ?? true,
       getParentSessionId: overrides.getParentSessionId ?? (async () => null),
       getSessionIdentity: overrides.getSessionIdentity ?? (async () => ({ projectId: PROJECT, directory: DIRECTORY })),
+      ...(overrides.pinSessionIfNew ? { pinSessionIfNew: overrides.pinSessionIfNew } : {}),
       ...(overrides.onChange ? { onChange: overrides.onChange } : {}),
       logger,
       ...(overrides.pollIntervalMs ? { pollIntervalMs: overrides.pollIntervalMs } : {}),
@@ -252,6 +254,69 @@ describe('SessionSandboxController', () => {
     expect(manager.ensureRunningCalls).toEqual([])
     expect(repo.getApplied(PROJECT)).toMatchObject({ revision: 'rev-1', running: false, error: null })
     await expect(controller.resolveSandboxForSession('session-plain')).resolves.toBeNull()
+    await controller.dispose()
+  })
+
+  test('resolveSandboxForSession pins an unseen session to a stored default off and keeps it on the host', async () => {
+    repo.setDesired(PROJECT, makeDesired({ defaultEnabled: false }))
+    const pins: string[] = []
+    const controller = createController({
+      hostSessionsDefault: true,
+      pinSessionIfNew: async (sid) => {
+        pins.push(sid)
+        return false
+      },
+    })
+    await controller.start()
+    expect(manager.ensureRunningCalls).toEqual([MANAGER_KEY])
+
+    await expect(controller.resolveSandboxForSession('session-new')).resolves.toBeNull()
+
+    expect(pins).toEqual(['session-new'])
+    await controller.dispose()
+  })
+
+  test('resolveSandboxForSession starts the sandbox for an unseen session pinned on by the stored default', async () => {
+    repo.setDesired(PROJECT, makeDesired({ defaultEnabled: true }))
+    const pins: string[] = []
+    const controller = createController({
+      hostSessionsDefault: false,
+      pinSessionIfNew: async (sid) => {
+        pins.push(sid)
+        return true
+      },
+    })
+    await controller.start()
+    expect(manager.ensureRunningCalls).toEqual([])
+
+    const context = await controller.resolveSandboxForSession('session-new')
+
+    expect(context?.containerName).toBe(`forge-${MANAGER_KEY}`)
+    expect(pins).toEqual(['session-new'])
+    await controller.dispose()
+  })
+
+  test('resolveSandboxForSession does not pin a session that already has its own entry', async () => {
+    repo.setDesired(PROJECT, makeDesired({ defaultEnabled: false, sessions: { 'session-known': false } }))
+    const pinSessionIfNew = vi.fn(async () => true)
+    const controller = createController({ hostSessionsDefault: true, pinSessionIfNew })
+    await controller.start()
+
+    await expect(controller.resolveSandboxForSession('session-known')).resolves.toBeNull()
+
+    expect(pinSessionIfNew).not.toHaveBeenCalled()
+    await controller.dispose()
+  })
+
+  test('resolveSandboxForSession does not pin when the stored default matches the config default', async () => {
+    repo.setDesired(PROJECT, makeDesired({ defaultEnabled: true }))
+    const pinSessionIfNew = vi.fn(async () => false)
+    const controller = createController({ hostSessionsDefault: true, pinSessionIfNew })
+    await controller.start()
+
+    expect(await controller.resolveSandboxForSession('session-plain')).not.toBeNull()
+
+    expect(pinSessionIfNew).not.toHaveBeenCalled()
     await controller.dispose()
   })
 
@@ -914,6 +979,55 @@ describe('SessionSandboxController', () => {
     const on = createController()
     await on.start()
     expect(on.isIdle()).toBe(false)
+    await on.dispose()
+  })
+
+  test('isIdle reads the persisted desired state instead of the last reconciled snapshot', async () => {
+    const controller = createController({ hostSessionsDefault: false, pollIntervalMs: 60_000 })
+    await controller.start()
+    expect(controller.isIdle()).toBe(true)
+
+    repo.setDesired(PROJECT, makeDesired({ revision: 'rev-opt-in', sessions: { 'session-in': true } }))
+
+    expect(controller.isIdle()).toBe(false)
+    await controller.dispose()
+  })
+
+  test('isIdle is false while a stored default is on even with no opt-in session', async () => {
+    repo.setDesired(PROJECT, makeDesired({ defaultEnabled: true }))
+    const controller = createController({ hostSessionsDefault: false, pollIntervalMs: 60_000 })
+    await controller.start()
+
+    expect(controller.isIdle()).toBe(false)
+    await controller.dispose()
+  })
+
+  test('isIdle falls back to the cached desired state when reading desired state throws', async () => {
+    const off = createController({ hostSessionsDefault: false, pollIntervalMs: 60_000 })
+    await off.start()
+    expect(off.isIdle()).toBe(true)
+
+    const offFailure = vi.spyOn(repo, 'getDesired').mockImplementation(() => {
+      throw new Error('db busy')
+    })
+    expect(() => off.isIdle()).not.toThrow()
+    expect(off.isIdle()).toBe(true)
+    expect(logger.log.mock.calls.some(([message]) => String(message).includes('failed to read desired state in isIdle'))).toBe(true)
+    offFailure.mockRestore()
+    await off.dispose()
+
+    repo.setDesired(PROJECT, makeDesired({ revision: 'rev-on', defaultEnabled: true }))
+    const on = createController({ hostSessionsDefault: false, pollIntervalMs: 60_000 })
+    await on.start()
+    expect(on.isIdle()).toBe(false)
+
+    const onFailure = vi.spyOn(repo, 'getDesired').mockImplementation(() => {
+      throw new Error('db busy')
+    })
+    expect(() => on.isIdle()).not.toThrow()
+    expect(on.isIdle()).toBe(false)
+    expect(logger.log.mock.calls.some(([message]) => String(message).includes('failed to read desired state in isIdle'))).toBe(true)
+    onFailure.mockRestore()
     await on.dispose()
   })
 

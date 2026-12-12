@@ -73,7 +73,19 @@ function withKeybind(command: KeymapCommandConfig, bind: string | undefined): Ke
   return bind ? { ...command, bind } : command
 }
 
+function resolveSessionDirectory(context: Plugin.Context): string | null {
+  try {
+    const route = context.ui?.router?.current()
+    if (route?.type !== 'session') return null
+    return context.data?.session?.get(route.sessionID)?.location?.directory ?? null
+  } catch {
+    return null
+  }
+}
+
 function resolveV2TuiDirectory(context: Plugin.Context): string | null {
+  const sessionDirectory = resolveSessionDirectory(context)
+  if (sessionDirectory) return sessionDirectory
   try {
     return context.location?.directory ?? context.data.location.default().directory
   } catch {

@@ -119,6 +119,9 @@ function createFakeV2TuiContext(fakeOptions: FakeV2TuiOptions = {}) {
     fakeOptions.route ?? { type: 'home' as const },
   )
   const [location, setLocation] = createSignal(fakeOptions.location)
+  const [sessions, setSessions] = createSignal<Array<{ id: string; location: { directory: string } }>>(
+    fakeOptions.sessions ?? [],
+  )
 
   const sessionRemove = vi.fn(async (_input: { sessionID: string }) => {})
   const sessionList = vi.fn(async () => ({ data: [], cursor: {} }))
@@ -235,8 +238,8 @@ function createFakeV2TuiContext(fakeOptions: FakeV2TuiOptions = {}) {
         }
       }),
       session: {
-        list: () => fakeOptions.sessions ?? [],
-        get: (sessionID: string) => fakeOptions.sessions?.find((session) => session.id === sessionID),
+        list: () => sessions(),
+        get: (sessionID: string) => sessions().find((session) => session.id === sessionID),
       },
     },
     client: { location: { get: locationGet }, rpc, session: { list: sessionList, remove: sessionRemove, create: sessionCreate } },
@@ -329,6 +332,7 @@ function createFakeV2TuiContext(fakeOptions: FakeV2TuiOptions = {}) {
     sandboxTemplateBuildStart,
     setRoute,
     setLocation,
+    setSessions,
     findRpcSubscription: (name: string) => rpcSubscriptions.find((subscription) => subscription.name === name),
   }
 }
@@ -699,6 +703,107 @@ describe('V2 TUI setup', () => {
 
       await vi.waitFor(() => expect(fake.loopSidebar).toHaveBeenCalledTimes(2))
       expect(fake.loopSidebar.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/b' } })
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('follows the session directory when a tab switches to a session in another repo', async () => {
+    const projects: Record<string, string> = { '/work/a': 'proj-a', '/work/b': 'proj-b' }
+    const fake = createFakeV2TuiContext({
+      location: { directory: '/work/a' },
+      route: { type: 'session', sessionID: 'ses_a' },
+      sessions: [
+        { id: 'ses_a', location: { directory: '/work/a' } },
+        { id: 'ses_b', location: { directory: '/work/b' } },
+      ],
+    })
+    fake.locationGet.mockImplementation(async (input) => ({
+      project: { id: projects[input?.location?.directory ?? ''] ?? 'unknown' },
+    }))
+
+    const cleanup = setupForgeTuiV2(fake.ctx)
+    try {
+      await vi.waitFor(() => expect(fake.loopSidebar).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() => expect(fake.hostSandboxState).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() => expect(fake.autoApproveState).toHaveBeenCalledTimes(1))
+      expect(fake.loopSidebar.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/a' } })
+
+      fake.setRoute({ type: 'session', sessionID: 'ses_b' })
+
+      await vi.waitFor(() => expect(fake.loopSidebar).toHaveBeenCalledTimes(2))
+      expect(fake.loopSidebar.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/b' } })
+
+      await vi.waitFor(() => expect(fake.hostSandboxState).toHaveBeenCalledTimes(2))
+      expect(fake.hostSandboxState.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/b' } })
+
+      await vi.waitFor(() => expect(fake.autoApproveState).toHaveBeenCalledTimes(2))
+      expect(fake.autoApproveState.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/b' } })
+
+      findCommand(fake, 'forge.sandbox.toggleHost').run?.()
+      await vi.waitFor(() => expect(fake.hostSandboxSet).toHaveBeenCalledTimes(1))
+      expect(fake.hostSandboxSet.mock.calls[0]?.[0]).toEqual({ sessionId: 'ses_b', enabled: false })
+      expect(fake.hostSandboxSet.mock.calls[0]?.[1]).toEqual({ location: { directory: '/work/b' } })
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('falls back to the TUI location when the route leaves a session', async () => {
+    const projects: Record<string, string> = { '/work/a': 'proj-a', '/work/b': 'proj-b' }
+    const fake = createFakeV2TuiContext({
+      location: { directory: '/work/a' },
+      route: { type: 'session', sessionID: 'ses_b' },
+      sessions: [{ id: 'ses_b', location: { directory: '/work/b' } }],
+    })
+    fake.locationGet.mockImplementation(async (input) => ({
+      project: { id: projects[input?.location?.directory ?? ''] ?? 'unknown' },
+    }))
+
+    const cleanup = setupForgeTuiV2(fake.ctx)
+    try {
+      await vi.waitFor(() => expect(fake.loopSidebar).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() => expect(fake.hostSandboxState).toHaveBeenCalledTimes(1))
+      expect(fake.loopSidebar.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/b' } })
+
+      fake.setRoute({ type: 'home' })
+
+      await vi.waitFor(() => expect(fake.loopSidebar).toHaveBeenCalledTimes(2))
+      expect(fake.loopSidebar.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/a' } })
+
+      await vi.waitFor(() => expect(fake.hostSandboxState).toHaveBeenCalledTimes(2))
+      expect(fake.hostSandboxState.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/a' } })
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('waits for a session to hydrate before following its directory', async () => {
+    const projects: Record<string, string> = { '/work/a': 'proj-a', '/work/b': 'proj-b' }
+    const fake = createFakeV2TuiContext({
+      location: { directory: '/work/a' },
+      route: { type: 'session', sessionID: 'ses_b' },
+    })
+    fake.locationGet.mockImplementation(async (input) => ({
+      project: { id: projects[input?.location?.directory ?? ''] ?? 'unknown' },
+    }))
+
+    const cleanup = setupForgeTuiV2(fake.ctx)
+    try {
+      await vi.waitFor(() => expect(fake.loopSidebar).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() => expect(fake.hostSandboxState).toHaveBeenCalledTimes(1))
+      expect(fake.loopSidebar.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/a' } })
+
+      fake.setSessions([{ id: 'ses_b', location: { directory: '/work/b' } }])
+
+      await vi.waitFor(() => expect(fake.loopSidebar).toHaveBeenCalledTimes(2))
+      expect(fake.loopSidebar.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/b' } })
+
+      await vi.waitFor(() => expect(fake.hostSandboxState).toHaveBeenCalledTimes(2))
+      expect(fake.hostSandboxState.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/b' } })
+
+      await vi.waitFor(() => expect(fake.autoApproveState).toHaveBeenCalled())
+      expect(fake.autoApproveState.mock.calls.at(-1)?.[1]).toEqual({ location: { directory: '/work/b' } })
     } finally {
       cleanup()
     }

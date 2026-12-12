@@ -18,6 +18,7 @@ import {
 import type { LoopRow } from '../../src/storage/repos/loops-repo'
 import type { SessionSandboxDesiredState } from '../../src/storage'
 import type { Session } from '../../src/client/port'
+import { ForgeClientError } from '../../src/client/port'
 import type { AutoApproveDenyRule, PluginConfig } from '../../src/types'
 import { resolveSessionAutoApproveFlag } from '../../src/utils/session-auto-approve-flag'
 import { createFakeForgeClient, type RecordedCall } from '../helpers/fake-client'
@@ -244,7 +245,7 @@ describe('createForgeCore', () => {
 
   test('a new top-level session pins a stored default that differs from the config default and notifies the TUI', async () => {
     const events: ForgeTuiEvent[] = []
-    const built = await buildCore({ sandbox: { hostSessions: false } }, undefined, {
+    const built = await buildCore({ sandbox: { enabled: false, hostSessions: false } }, undefined, {
       publishTuiEvent: (event) => events.push(event),
     })
     seedHostSandboxDesired(built.projectId, {
@@ -439,6 +440,245 @@ describe('createForgeCore', () => {
     expect(desired?.revision).toBe('rev-seed')
   })
 
+  test('a session whose creation event never arrived is pinned to a stored default off on its first sandbox resolution', async () => {
+    const defaultSetAt = 1_700_000_000_000
+    const originalPath = process.env.PATH
+    process.env.PATH = join(testDir, 'no-such-bin')
+    try {
+      let projectId = ''
+      const built = await buildCore(
+        { sandbox: { hostSessions: true } },
+        {
+          session: {
+            get: async (input: { sessionID: string }) => createdSessionInfo(projectId, input.sessionID, {
+              time: input.sessionID === 'ses_old'
+                ? { created: defaultSetAt - 1, updated: defaultSetAt - 1 }
+                : { created: defaultSetAt + 1, updated: defaultSetAt + 1 },
+            }),
+          },
+        },
+      )
+      projectId = built.projectId
+      seedHostSandboxDesired(built.projectId, {
+        version: 2,
+        revision: 'rev-default-off',
+        sessions: {},
+        defaultEnabled: false,
+        defaultSetAt,
+        requestedAt: defaultSetAt,
+      })
+
+      await expect(built.core.resolveShellSandbox('ses_new')).resolves.toBeNull()
+      await expect(built.core.autoApprovesPermissions('ses_new')).resolves.toBe(false)
+      expect(readHostSandboxDesired(built.projectId)?.sessions).toEqual({ ses_new: false })
+
+      await expect(built.core.resolveShellSandbox('ses_new')).resolves.toBeNull()
+
+      await expect(built.core.resolveShellSandbox('ses_old')).rejects.toThrow()
+      expect(readHostSandboxDesired(built.projectId)?.sessions).toEqual({ ses_new: false })
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    }
+  })
+
+  test('an unpinnable session is not re-checked until the stored default changes', async () => {
+    const defaultSetAt = 1_700_000_000_000
+    const originalPath = process.env.PATH
+    process.env.PATH = join(testDir, 'no-such-bin')
+    try {
+      let projectId = ''
+      const built = await buildCore(
+        { sandbox: { hostSessions: false } },
+        {
+          session: {
+            get: async (input: { sessionID: string }) => createdSessionInfo(projectId, input.sessionID, {
+              time: { created: defaultSetAt - 1, updated: defaultSetAt - 1 },
+            }),
+          },
+        },
+      )
+      projectId = built.projectId
+      seedHostSandboxDesired(built.projectId, {
+        version: 2,
+        revision: 'rev-default-on',
+        sessions: {},
+        defaultEnabled: true,
+        defaultSetAt,
+        requestedAt: defaultSetAt,
+      })
+
+      const sessionGetCalls = () => built.calls.filter((call) => call.method === 'session.get').length
+
+      await expect(built.core.resolveShellSandbox('ses_old')).resolves.toBeNull()
+      const afterFirstResolution = sessionGetCalls()
+
+      await expect(built.core.autoApprovesPermissions('ses_old')).resolves.toBe(false)
+      await expect(built.core.resolveShellSandbox('ses_old')).resolves.toBeNull()
+      expect(sessionGetCalls()).toBe(afterFirstResolution)
+
+      seedHostSandboxDesired(built.projectId, {
+        version: 2,
+        revision: 'rev-default-on-2',
+        sessions: {},
+        defaultEnabled: true,
+        defaultSetAt: defaultSetAt + 1,
+        requestedAt: defaultSetAt + 1,
+      })
+
+      await expect(built.core.resolveShellSandbox('ses_old')).resolves.toBeNull()
+      expect(sessionGetCalls()).toBe(afterFirstResolution + 1)
+      expect(readHostSandboxDesired(built.projectId)?.sessions).toEqual({})
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    }
+  })
+
+  test('a transient session lookup failure is retried instead of negatively cached', async () => {
+    const defaultSetAt = 1_700_000_000_000
+    const originalPath = process.env.PATH
+    process.env.PATH = join(testDir, 'no-such-bin')
+    try {
+      let projectId = ''
+      let lookups = 0
+      const built = await buildCore(
+        { sandbox: { hostSessions: false } },
+        {
+          session: {
+            get: async (input: { sessionID: string }) => {
+              lookups += 1
+              if (lookups === 2) throw new Error('transient lookup failure')
+              return createdSessionInfo(projectId, input.sessionID, {
+                time: { created: defaultSetAt + 1, updated: defaultSetAt + 1 },
+              })
+            },
+          },
+        },
+      )
+      projectId = built.projectId
+      seedHostSandboxDesired(built.projectId, {
+        version: 2,
+        revision: 'rev-default-on',
+        sessions: {},
+        defaultEnabled: true,
+        defaultSetAt,
+        requestedAt: defaultSetAt,
+      })
+
+      await expect(built.core.resolveShellSandbox('ses_new')).resolves.toBeNull()
+      expect(readHostSandboxDesired(built.projectId)?.sessions).toEqual({})
+
+      await expect(built.core.autoApprovesPermissions('ses_new')).resolves.toBe(false)
+      expect(lookups).toBe(4)
+      expect(readHostSandboxDesired(built.projectId)?.sessions).toEqual({ ses_new: true })
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    }
+  })
+
+  test('a not-found session lookup is negatively cached instead of retried', async () => {
+    const defaultSetAt = 1_700_000_000_000
+    const originalPath = process.env.PATH
+    process.env.PATH = join(testDir, 'no-such-bin')
+    try {
+      let projectId = ''
+      let lookups = 0
+      const built = await buildCore(
+        { sandbox: { hostSessions: false } },
+        {
+          session: {
+            get: async (input: { sessionID: string }) => {
+              lookups += 1
+              if (lookups > 1) {
+                throw new ForgeClientError({ kind: 'not-found', method: 'session.get', message: 'not found' })
+              }
+              return createdSessionInfo(projectId, input.sessionID, {
+                time: { created: defaultSetAt + 1, updated: defaultSetAt + 1 },
+              })
+            },
+          },
+        },
+      )
+      projectId = built.projectId
+      seedHostSandboxDesired(built.projectId, {
+        version: 2,
+        revision: 'rev-default-on',
+        sessions: {},
+        defaultEnabled: true,
+        defaultSetAt,
+        requestedAt: defaultSetAt,
+      })
+
+      await expect(built.core.resolveShellSandbox('ses_gone')).resolves.toBeNull()
+      const afterFirstResolution = lookups
+
+      await expect(built.core.autoApprovesPermissions('ses_gone')).resolves.toBe(false)
+      await expect(built.core.resolveShellSandbox('ses_gone')).resolves.toBeNull()
+      expect(lookups).toBe(afterFirstResolution)
+      expect(readHostSandboxDesired(built.projectId)?.sessions).toEqual({})
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    }
+  })
+
+  test('a subagent of an unpinned session created after the default was set pins its root session off', async () => {
+    const defaultSetAt = 1_700_000_000_000
+    const originalPath = process.env.PATH
+    process.env.PATH = join(testDir, 'no-such-bin')
+    try {
+      let projectId = ''
+      const built = await buildCore(
+        { sandbox: { hostSessions: true } },
+        {
+          session: {
+            get: async (input: { sessionID: string }) => {
+              const info = createdSessionInfo(projectId, input.sessionID, {
+                time: { created: defaultSetAt + 1, updated: defaultSetAt + 1 },
+              })
+              return input.sessionID === 'ses_child' ? { ...info, parentID: 'ses_root' } : info
+            },
+          },
+        },
+      )
+      projectId = built.projectId
+      seedHostSandboxDesired(built.projectId, {
+        version: 2,
+        revision: 'rev-default-off',
+        sessions: {},
+        defaultEnabled: false,
+        defaultSetAt,
+        requestedAt: defaultSetAt,
+      })
+
+      await expect(built.core.resolveShellSandbox('ses_child')).resolves.toBeNull()
+
+      expect(readHostSandboxDesired(built.projectId)?.sessions).toEqual({ ses_root: false })
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    }
+  })
+
+  test('turning the host sandbox on through the TUI stops resolveShellSandbox from short-circuiting as idle', async () => {
+    const originalPath = process.env.PATH
+    process.env.PATH = join(testDir, 'no-such-bin')
+    try {
+      const built = await buildCore({ sandbox: { hostSessions: false } })
+      await expect(built.core.resolveShellSandbox('ses_host_1')).resolves.toBeNull()
+
+      const result = built.core.tui.requestHostSandbox({ sessionId: 'ses_host_1', enabled: true })
+      expect('revision' in result).toBe(true)
+
+      await expect(built.core.resolveShellSandbox('ses_host_1')).rejects.toThrow()
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    }
+  })
+
   test('autoApprovesPermissions honors the per-session auto-approve flag', async () => {
     const built = await buildCore()
 
@@ -562,12 +802,21 @@ describe('createForgeCore', () => {
 
   test('emits hostSandboxChanged when the desired host sandbox revision is written', async () => {
     const events: ForgeTuiEvent[] = []
-    const built = await buildCore({}, undefined, { publishTuiEvent: (event) => events.push(event) })
+    const originalPath = process.env.PATH
+    process.env.PATH = join(testDir, 'no-such-bin')
+    try {
+      const built = await buildCore({}, undefined, { publishTuiEvent: (event) => events.push(event) })
 
-    const result = built.core.tui.requestHostSandbox({ sessionId: 'ses_host_1', enabled: true })
-    expect('revision' in result).toBe(true)
-    expect(events.filter((event) => event.type === 'hostSandboxChanged').at(-1))
-      .toEqual({ type: 'hostSandboxChanged', projectId: built.projectId })
+      const result = built.core.tui.requestHostSandbox({ sessionId: 'ses_host_1', enabled: true })
+      expect('revision' in result).toBe(true)
+      expect(events.filter((event) => event.type === 'hostSandboxChanged').at(-1))
+        .toEqual({ type: 'hostSandboxChanged', projectId: built.projectId })
+
+      await expect(built.core.resolveShellSandbox('ses_host_1')).rejects.toThrow()
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    }
   })
 
   test('emits a coalesced loopsChanged for the restart and its first prompt', async () => {
