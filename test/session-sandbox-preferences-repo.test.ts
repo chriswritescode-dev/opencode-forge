@@ -33,7 +33,7 @@ describe('withoutSandboxSession', () => {
   })
 
   test('drops the entry with a new revision and preserves overrides without mutating the input', () => {
-    const desired = makeDesired({ sessions: { 'sess-1': true, 'sess-2': false }, overrides: { allowLan: true } })
+    const desired = makeDesired({ sessions: { 'sess-1': true, 'sess-2': false }, defaultEnabled: false, defaultSetAt: 555, overrides: { allowLan: true } })
     const before = Date.now()
     const next = withoutSandboxSession(desired, 'sess-1', 'rev-2')
 
@@ -41,6 +41,8 @@ describe('withoutSandboxSession', () => {
       version: 2,
       revision: 'rev-2',
       sessions: { 'sess-2': false },
+      defaultEnabled: false,
+      defaultSetAt: 555,
       requestedAt: expect.any(Number),
       overrides: { allowLan: true },
     })
@@ -55,7 +57,7 @@ describe('withPinnedSandboxSession', () => {
   })
 
   test('pins the stored default with the new revision and preserves other entries and overrides', () => {
-    const desired = makeDesired({ sessions: { 'sess-1': true }, defaultEnabled: false, overrides: { allowLan: true } })
+    const desired = makeDesired({ sessions: { 'sess-1': true }, defaultEnabled: false, defaultSetAt: 555, overrides: { allowLan: true } })
     const before = Date.now()
     const next = withPinnedSandboxSession(desired, 'sess-2', 'rev-2')
 
@@ -64,6 +66,7 @@ describe('withPinnedSandboxSession', () => {
       revision: 'rev-2',
       sessions: { 'sess-1': true, 'sess-2': false },
       defaultEnabled: false,
+      defaultSetAt: 555,
       requestedAt: expect.any(Number),
       overrides: { allowLan: true },
     })
@@ -112,6 +115,7 @@ describe('SessionSandboxPreferencesRepo', () => {
         revision: 'abc',
         sessions: { 'sess-2': false, 'sess-3': true },
         defaultEnabled: false,
+        defaultSetAt: 1234,
         requestedAt: 999,
       })
       repo.setDesired(PROJECT_A, state)

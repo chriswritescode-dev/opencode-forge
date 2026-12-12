@@ -8,7 +8,7 @@ import { buildAgents, type AgentDefinitionsByRole } from '../agents'
 import { createConfigHandler } from '../config'
 import type { ChatMessageOutput } from '../hooks/session'
 import { createSessionHooks, createLoopEventHandler } from '../hooks'
-import { initializeDatabase, resolveOpencodeToolOutputDir, closeDatabase, createLoopsRepo, createPlansRepo, createReviewFindingsRepo, createSectionPlansRepo, createLoopSessionUsageRepo, createLoopTransitionsRepo, createPlanAmendmentsRepo, createLoopAttemptsRepo, createSessionSandboxPreferencesRepo, createSessionAutoApproveRepo } from '../storage'
+import { initializeDatabase, resolveOpencodeToolOutputDir, closeDatabase, createLoopsRepo, createPlansRepo, createReviewFindingsRepo, createSectionPlansRepo, createLoopSessionUsageRepo, createLoopTransitionsRepo, createPlanAmendmentsRepo, createLoopAttemptsRepo, createSessionSandboxPreferencesRepo, createSessionAutoApproveRepo, type SessionSandboxDesiredState } from '../storage'
 import type { LoopChangeNotifier } from '../loop'
 import { resolveBundledContainerDir, resolvePromptsDir } from '../setup'
 import { resolveSkillsDir } from '../install/paths'
@@ -47,7 +47,7 @@ import { ensureShellShim } from '../sandbox/shell-shim'
 import type { ToolContext } from '../tools'
 
 import { LRUCache } from '../utils/lru-cache'
-import { ParentLookupUndeterminedError } from '../utils/session-ancestry'
+import { ParentLookupUndeterminedError, MAX_SESSION_ANCESTOR_DEPTH } from '../utils/session-ancestry'
 import { resolveSessionAutoApproveFlag } from '../utils/session-auto-approve-flag'
 import { createSessionLoopResolver } from '../services/session-loop-resolver'
 import { createUnifiedSandboxResolver } from '../services/unified-sandbox-resolver'
@@ -322,6 +322,7 @@ type SessionSandboxProvider = {
   worktree: boolean
   getParentSessionId: (sessionId: string) => Promise<string | null>
   getSessionIdentity: (sessionId: string) => Promise<SessionSandboxIdentity | null>
+  pinSessionIfNew: (sessionId: string, desired: SessionSandboxDesiredState) => Promise<boolean | undefined>
 }
 
 export type SharedSessionSandboxController = {
@@ -342,10 +343,11 @@ function preferredSessionSandboxProvider(providers: Set<SessionSandboxProvider>)
 
 function sessionSandboxProviderForwarding(
   getCurrent: () => SessionSandboxProvider,
-): Pick<SessionSandboxProvider, 'getParentSessionId' | 'getSessionIdentity'> {
+): Pick<SessionSandboxProvider, 'getParentSessionId' | 'getSessionIdentity' | 'pinSessionIfNew'> {
   return {
     getParentSessionId: (sessionId) => getCurrent().getParentSessionId(sessionId),
     getSessionIdentity: (sessionId) => getCurrent().getSessionIdentity(sessionId),
+    pinSessionIfNew: (sessionId, desired) => getCurrent().pinSessionIfNew(sessionId, desired),
   }
 }
 
@@ -838,6 +840,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     worktree: isForgeWorktreeDir(dataDir, directory),
     getParentSessionId: parentSessionLookup,
     getSessionIdentity: hostSessionIdentityLookup,
+    pinSessionIfNew: (sessionId, desired) => pinSessionIfNew(sessionId, desired),
   }
   const sharedSessionSandbox = acquireSessionSandboxController(projectId, hostSessionProvider, (getCurrent) => {
     const forwarding = sessionSandboxProviderForwarding(getCurrent)
@@ -852,6 +855,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
         hostSessionsDefault: isHostSessionsDefaultEnabled(config),
         getParentSessionId: forwarding.getParentSessionId,
         getSessionIdentity: forwarding.getSessionIdentity,
+        pinSessionIfNew: forwarding.pinSessionIfNew,
         onChange: () => emitTuiEvent(projectId, { type: 'hostSandboxChanged', projectId }),
         logger,
       }),
@@ -860,6 +864,52 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
   sessionSandboxProjectId = projectId
   sessionSandboxProvider = hostSessionProvider
   void sharedSessionSandbox.started.catch((err) => logger.error('Session sandbox controller failed to start', err))
+
+  const wakeSessionSandbox = (): void => {
+    void sharedSessionSandbox.controller.reconcileNow().catch((err) => {
+      logger.log(`[sandbox] immediate reconcile failed: ${errorMessage(err)}`)
+    })
+  }
+
+  const pinSessionIfNew = async (
+    sessionId: string,
+    desired: SessionSandboxDesiredState,
+  ): Promise<boolean | undefined> => {
+    if (desired.defaultEnabled === undefined || desired.defaultEnabled === isHostSessionsDefaultEnabled(config)) {
+      return undefined
+    }
+    try {
+      const visited = new Set<string>()
+      let rootInfo: Session | null = null
+      let currentId: string | null = sessionId
+      for (let depth = 0; currentId !== null && depth <= MAX_SESSION_ANCESTOR_DEPTH; depth++) {
+        if (visited.has(currentId)) return undefined
+        visited.add(currentId)
+        const info = await forgeClient.session.get({ sessionID: currentId, directory })
+        rootInfo = info
+        currentId = info.parentID ?? null
+      }
+      if (!rootInfo || rootInfo.parentID || rootInfo.workspaceID) return undefined
+      if (rootInfo.projectID && rootInfo.projectID !== projectId) return undefined
+      if (isForgeWorktreeDir(dataDir, rootInfo.directory)) return undefined
+      if (loopsRepo.getBySessionId(projectId, rootInfo.id)) return undefined
+      if (Object.hasOwn(desired.sessions, rootInfo.id)) return desired.sessions[rootInfo.id]
+      const createdAt = rootInfo.time?.created
+      const threshold = desired.defaultSetAt ?? desired.requestedAt
+      if (!createdAt || createdAt < threshold) return undefined
+      const pinned = sandboxPreferences.pinDesiredSessionDefault(projectId, rootInfo.id)
+      if (!pinned) {
+        const latest = sandboxPreferences.getDesired(projectId)
+        return latest && Object.hasOwn(latest.sessions, rootInfo.id) ? latest.sessions[rootInfo.id] : undefined
+      }
+      emitTuiEvent(projectId, { type: 'hostSandboxChanged', projectId })
+      if (pinned.sessions[rootInfo.id] === true) wakeSessionSandbox()
+      return pinned.sessions[rootInfo.id]
+    } catch (err) {
+      logger.log(`[sandbox] failed to pin the host sandbox default for session ${sessionId}: ${errorMessage(err)}`)
+      return undefined
+    }
+  }
 
   const forgetHostSandboxSession = (sessionID: string | undefined): void => {
     if (!sessionID) return
@@ -870,6 +920,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       if (!next || next === desired) return
       sandboxPreferences.updateDesired(projectId, (current) => withoutSandboxSession(current, sessionID, revision) ?? next)
       emitTuiEvent(projectId, { type: 'hostSandboxChanged', projectId })
+      wakeSessionSandbox()
     } catch (err) {
       logger.log(`[sandbox] failed to drop sandbox preference for deleted session ${sessionID}: ${errorMessage(err)}`)
     }
@@ -882,6 +933,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       for (const affectedProjectId of affectedProjectIds) {
         emitTuiEvent(affectedProjectId, { type: 'hostSandboxChanged', projectId: affectedProjectId })
       }
+      if (affectedProjectIds.includes(projectId)) wakeSessionSandbox()
     } catch (err) {
       logger.log(`[sandbox] failed to move sandbox preference for session ${sessionID} to project ${projectID}: ${errorMessage(err)}`)
     }
@@ -895,8 +947,10 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       if (loopsRepo.getBySessionId(projectId, info.id)) return
       const desired = sandboxPreferences.getDesired(projectId)
       if (desired?.defaultEnabled === undefined || desired.defaultEnabled === isHostSessionsDefaultEnabled(config)) return
-      if (!sandboxPreferences.pinDesiredSessionDefault(projectId, info.id)) return
+      const pinned = sandboxPreferences.pinDesiredSessionDefault(projectId, info.id)
+      if (!pinned) return
       emitTuiEvent(projectId, { type: 'hostSandboxChanged', projectId })
+      if (pinned.sessions[info.id] === true) wakeSessionSandbox()
     } catch (err) {
       logger.log(`[sandbox] failed to pin the host sandbox default for session ${info.id}: ${errorMessage(err)}`)
     }
@@ -998,7 +1052,10 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
           }
         : { error: response.error.message }
     },
-    onHostSandboxChanged: () => emitTuiEvent(projectId, { type: 'hostSandboxChanged', projectId }),
+    onHostSandboxChanged: () => {
+      emitTuiEvent(projectId, { type: 'hostSandboxChanged', projectId })
+      wakeSessionSandbox()
+    },
     logger,
   })
 

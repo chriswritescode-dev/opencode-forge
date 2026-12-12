@@ -50,6 +50,7 @@ export interface SessionSandboxControllerDeps {
   hostSessionsDefault: boolean
   getParentSessionId(sessionId: string): Promise<string | null>
   getSessionIdentity(sessionId: string): Promise<{ projectId: string; directory: string } | null>
+  pinSessionIfNew?(sessionId: string, desired: SessionSandboxDesiredState): Promise<boolean | undefined>
   onChange?: () => void
   logger: Logger
   pollIntervalMs?: number
@@ -284,7 +285,16 @@ export function createSessionSandboxController(deps: SessionSandboxControllerDep
       const value = desired.sessions[ancestorId]
       return value === undefined ? null : value
     })
-    return inherited ?? deps.hostSessionsDefault
+    if (inherited !== null) return inherited
+    if (
+      desired.defaultEnabled !== undefined
+      && desired.defaultEnabled !== deps.hostSessionsDefault
+      && deps.pinSessionIfNew
+    ) {
+      const pinned = await deps.pinSessionIfNew(sessionId, desired)
+      if (pinned !== undefined) return pinned
+    }
+    return deps.hostSessionsDefault
   }
 
   async function reconcilePair(
@@ -547,7 +557,8 @@ export function createSessionSandboxController(deps: SessionSandboxControllerDep
     resolveSandboxForSession,
 
     isIdle(): boolean {
-      return !isHostSandboxWanted(cachedDesired, deps.hostSessionsDefault) && !sandboxActive() && recordedFailure === null
+      const desired = disposed ? cachedDesired : readDesired()
+      return !isHostSandboxWanted(desired, deps.hostSessionsDefault) && desired?.defaultEnabled !== true && !sandboxActive() && recordedFailure === null
     },
 
     async dispose(): Promise<void> {

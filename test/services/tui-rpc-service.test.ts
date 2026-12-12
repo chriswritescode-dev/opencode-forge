@@ -405,6 +405,30 @@ describe('createTuiRpcService', () => {
     test('an overrides-only change leaves an absent project default absent', () => {
       createService().requestHostSandbox({ sessionId: 'session-1', overrides: { resources: { cpus: '8' } } })
       expect(sandboxPreferences.getDesired(PROJECT)).not.toHaveProperty('defaultEnabled')
+      expect(sandboxPreferences.getDesired(PROJECT)).not.toHaveProperty('defaultSetAt')
+    })
+
+    test('an enabled change stamps the default timestamp and an overrides-only change preserves it', () => {
+      vi.useFakeTimers()
+      try {
+        const service = createService()
+
+        vi.setSystemTime(1_700_000_000_000)
+        service.requestHostSandbox({ sessionId: 'session-1', enabled: false })
+        expect(sandboxPreferences.getDesired(PROJECT)?.defaultSetAt).toBe(1_700_000_000_000)
+        expect(sandboxPreferences.getDesired(PROJECT)?.requestedAt).toBe(1_700_000_000_000)
+
+        vi.setSystemTime(1_700_000_001_000)
+        service.requestHostSandbox({ sessionId: 'session-2', overrides: { resources: { cpus: '8' } } })
+        expect(sandboxPreferences.getDesired(PROJECT)?.defaultSetAt).toBe(1_700_000_000_000)
+        expect(sandboxPreferences.getDesired(PROJECT)?.requestedAt).toBe(1_700_000_001_000)
+
+        vi.setSystemTime(1_700_000_002_000)
+        service.requestHostSandbox({ sessionId: 'session-3', enabled: true })
+        expect(sandboxPreferences.getDesired(PROJECT)?.defaultSetAt).toBe(1_700_000_002_000)
+      } finally {
+        vi.useRealTimers()
+      }
     })
 
     test('keeps other sessions entries when one session opts out', () => {

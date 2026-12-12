@@ -7,6 +7,7 @@ export interface SessionSandboxDesiredState {
   revision: string
   sessions: Record<string, boolean>
   defaultEnabled?: boolean
+  defaultSetAt?: number
   requestedAt: number
   overrides?: SandboxOverrides
 }
@@ -37,6 +38,7 @@ const desiredStateV2Schema = z.object({
   revision: nonBlankString,
   sessions: z.record(nonBlankString, z.boolean()),
   defaultEnabled: z.boolean().optional(),
+  defaultSetAt: z.number().optional(),
   requestedAt: z.number(),
   overrides: z.unknown().optional(),
 })

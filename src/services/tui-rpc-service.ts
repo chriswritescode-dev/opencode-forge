@@ -183,6 +183,7 @@ export function createTuiRpcService(deps: TuiRpcServiceDeps): TuiRpcService {
       let revision: string
       try {
         revision = randomUUID()
+        const now = Date.now()
         deps.sandboxPreferences.updateDesired(deps.projectId, (current) => {
           const sessions = { ...(current?.sessions ?? {}) }
           if (request.enabled !== undefined) sessions[request.sessionId] = request.enabled
@@ -191,10 +192,12 @@ export function createTuiRpcService(deps: TuiRpcServiceDeps): TuiRpcService {
             version: 2,
             revision,
             sessions,
-            requestedAt: Date.now(),
+            requestedAt: now,
           }
           const defaultEnabled = request.enabled !== undefined ? request.enabled : current?.defaultEnabled
           if (defaultEnabled !== undefined) desired.defaultEnabled = defaultEnabled
+          const defaultSetAt = request.enabled !== undefined ? now : current?.defaultSetAt
+          if (defaultSetAt !== undefined) desired.defaultSetAt = defaultSetAt
           if (overrides) desired.overrides = overrides
           return desired
         })
