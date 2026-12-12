@@ -196,7 +196,7 @@ export function createTuiRpcService(deps: TuiRpcServiceDeps): TuiRpcService {
           }
           const defaultEnabled = request.enabled !== undefined ? request.enabled : current?.defaultEnabled
           if (defaultEnabled !== undefined) desired.defaultEnabled = defaultEnabled
-          const defaultSetAt = request.enabled !== undefined ? now : current?.defaultSetAt
+          const defaultSetAt = request.enabled !== undefined ? now : (current?.defaultEnabled !== undefined ? (current.defaultSetAt ?? current.requestedAt) : undefined)
           if (defaultSetAt !== undefined) desired.defaultSetAt = defaultSetAt
           if (overrides) desired.overrides = overrides
           return desired

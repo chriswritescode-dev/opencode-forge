@@ -431,6 +431,27 @@ describe('createTuiRpcService', () => {
       }
     })
 
+    test('an overrides-only change on a legacy default backfills defaultSetAt to the previous requestedAt', () => {
+      vi.useFakeTimers()
+      try {
+        vi.setSystemTime(1_700_000_000_000)
+        sandboxPreferences.setDesired(PROJECT, {
+          version: 2,
+          revision: 'rev-legacy',
+          sessions: {},
+          defaultEnabled: true,
+          requestedAt: 1_600_000_000_000,
+        })
+
+        createService().requestHostSandbox({ sessionId: 'session-1', overrides: { resources: { cpus: '8' } } })
+
+        expect(sandboxPreferences.getDesired(PROJECT)?.defaultSetAt).toBe(1_600_000_000_000)
+        expect(sandboxPreferences.getDesired(PROJECT)?.requestedAt).toBe(1_700_000_000_000)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
     test('keeps other sessions entries when one session opts out', () => {
       const service = createService()
       service.requestHostSandbox({ sessionId: 'session-1', enabled: true })

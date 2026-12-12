@@ -28,7 +28,7 @@ export interface SessionSandboxPreferencesRepo {
     projectId: string,
     build: (current: SessionSandboxDesiredState | null) => SessionSandboxDesiredState,
   ): SessionSandboxDesiredState
-  pinDesiredSessionDefault(projectId: string, sessionId: string): SessionSandboxDesiredState | null
+  pinDesiredSessionDefault(projectId: string, sessionId: string, sessionCreatedAt?: number): SessionSandboxDesiredState | null
   moveDesiredSession(sessionId: string, toProjectId: string, revision: string): string[]
   getApplied(projectId: string): SessionSandboxAppliedState | null
   setApplied(projectId: string, state: SessionSandboxAppliedState): void
@@ -112,10 +112,13 @@ export function createSessionSandboxPreferencesRepo(db: Database): SessionSandbo
       })
     },
 
-    pinDesiredSessionDefault(projectId, sessionId) {
+    pinDesiredSessionDefault(projectId, sessionId, sessionCreatedAt) {
       return runImmediateTransaction(db, () => {
         const current = readDesired(projectId)
         if (!current) return null
+        if (sessionCreatedAt !== undefined && sessionCreatedAt < (current.defaultSetAt ?? current.requestedAt)) {
+          return null
+        }
         const next = withPinnedSandboxSession(current, sessionId, current.revision)
         if (!next) return null
         upsertStmt.run(projectId, SESSION_SANDBOX_DESIRED_KEY, JSON.stringify(next), now())
@@ -151,6 +154,8 @@ export function createSessionSandboxPreferencesRepo(db: Database): SessionSandbo
           sessions: { ...current?.sessions, [sessionId]: newest.state.sessions[sessionId] },
           requestedAt: ts,
         }
+        if (current?.defaultEnabled !== undefined) target.defaultSetAt = current.defaultSetAt ?? current.requestedAt
+        else delete target.defaultSetAt
         upsertStmt.run(toProjectId, SESSION_SANDBOX_DESIRED_KEY, JSON.stringify(target), ts)
 
         return [...sources.map((source) => source.projectId), toProjectId]

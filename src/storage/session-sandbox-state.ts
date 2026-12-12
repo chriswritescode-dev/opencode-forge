@@ -98,7 +98,10 @@ export function withoutSandboxSession(
   if (!desired || !Object.hasOwn(desired.sessions, sessionId)) return desired
   const sessions = { ...desired.sessions }
   delete sessions[sessionId]
-  return { ...desired, revision, sessions, requestedAt: Date.now() }
+  const next: SessionSandboxDesiredState = { ...desired, revision, sessions, requestedAt: Date.now() }
+  if (desired.defaultEnabled !== undefined) next.defaultSetAt = desired.defaultSetAt ?? desired.requestedAt
+  else delete next.defaultSetAt
+  return next
 }
 
 export function withPinnedSandboxSession(
@@ -113,5 +116,6 @@ export function withPinnedSandboxSession(
     revision,
     sessions: { ...desired.sessions, [sessionId]: desired.defaultEnabled },
     requestedAt: Date.now(),
+    defaultSetAt: desired.defaultSetAt ?? desired.requestedAt,
   }
 }

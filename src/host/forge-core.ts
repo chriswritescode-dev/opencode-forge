@@ -919,7 +919,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
         pinNegativeCache.set(negativeKey, true)
         return undefined
       }
-      const pinned = sandboxPreferences.pinDesiredSessionDefault(projectId, rootInfo.id)
+      const pinned = sandboxPreferences.pinDesiredSessionDefault(projectId, rootInfo.id, createdAt)
       if (!pinned) {
         const latest = sandboxPreferences.getDesired(projectId)
         return latest && Object.hasOwn(latest.sessions, rootInfo.id) ? latest.sessions[rootInfo.id] : undefined
@@ -928,6 +928,9 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       if (pinned.sessions[rootInfo.id] === true) wakeSessionSandbox()
       return pinned.sessions[rootInfo.id]
     } catch (err) {
+      if (err instanceof ForgeClientError && err.kind === 'not-found') {
+        pinNegativeCache.set(negativeKey, true)
+      }
       logger.log(`[sandbox] failed to pin the host sandbox default for session ${sessionId}: ${errorMessage(err)}`)
       return undefined
     }

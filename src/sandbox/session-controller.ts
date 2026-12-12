@@ -557,16 +557,15 @@ export function createSessionSandboxController(deps: SessionSandboxControllerDep
     resolveSandboxForSession,
 
     isIdle(): boolean {
-      let desired = cachedDesired
-      if (!disposed) {
-        try {
-          desired = readDesired()
-        } catch (err) {
-          logger.log(`[session-sandbox] failed to read desired state in isIdle: ${errorMessage(err)}`)
-          desired = cachedDesired
-        }
+      const idleFor = (desired: SessionSandboxDesiredState | null): boolean =>
+        !isHostSandboxWanted(desired, deps.hostSessionsDefault) && desired?.defaultEnabled !== true && !sandboxActive() && recordedFailure === null
+      if (disposed) return idleFor(cachedDesired)
+      try {
+        return idleFor(readDesired())
+      } catch (err) {
+        logger.log(`[session-sandbox] failed to read desired state in isIdle: ${errorMessage(err)}`)
+        return idleFor(cachedDesired)
       }
-      return !isHostSandboxWanted(desired, deps.hostSessionsDefault) && desired?.defaultEnabled !== true && !sandboxActive() && recordedFailure === null
     },
 
     async dispose(): Promise<void> {

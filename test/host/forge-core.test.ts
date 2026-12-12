@@ -18,6 +18,7 @@ import {
 import type { LoopRow } from '../../src/storage/repos/loops-repo'
 import type { SessionSandboxDesiredState } from '../../src/storage'
 import type { Session } from '../../src/client/port'
+import { ForgeClientError } from '../../src/client/port'
 import type { AutoApproveDenyRule, PluginConfig } from '../../src/types'
 import { resolveSessionAutoApproveFlag } from '../../src/utils/session-auto-approve-flag'
 import { createFakeForgeClient, type RecordedCall } from '../helpers/fake-client'
@@ -571,6 +572,52 @@ describe('createForgeCore', () => {
       await expect(built.core.autoApprovesPermissions('ses_new')).resolves.toBe(false)
       expect(lookups).toBe(4)
       expect(readHostSandboxDesired(built.projectId)?.sessions).toEqual({ ses_new: true })
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    }
+  })
+
+  test('a not-found session lookup is negatively cached instead of retried', async () => {
+    const defaultSetAt = 1_700_000_000_000
+    const originalPath = process.env.PATH
+    process.env.PATH = join(testDir, 'no-such-bin')
+    try {
+      let projectId = ''
+      let lookups = 0
+      const built = await buildCore(
+        { sandbox: { hostSessions: false } },
+        {
+          session: {
+            get: async (input: { sessionID: string }) => {
+              lookups += 1
+              if (lookups > 1) {
+                throw new ForgeClientError({ kind: 'not-found', method: 'session.get', message: 'not found' })
+              }
+              return createdSessionInfo(projectId, input.sessionID, {
+                time: { created: defaultSetAt + 1, updated: defaultSetAt + 1 },
+              })
+            },
+          },
+        },
+      )
+      projectId = built.projectId
+      seedHostSandboxDesired(built.projectId, {
+        version: 2,
+        revision: 'rev-default-on',
+        sessions: {},
+        defaultEnabled: true,
+        defaultSetAt,
+        requestedAt: defaultSetAt,
+      })
+
+      await expect(built.core.resolveShellSandbox('ses_gone')).resolves.toBeNull()
+      const afterFirstResolution = lookups
+
+      await expect(built.core.autoApprovesPermissions('ses_gone')).resolves.toBe(false)
+      await expect(built.core.resolveShellSandbox('ses_gone')).resolves.toBeNull()
+      expect(lookups).toBe(afterFirstResolution)
+      expect(readHostSandboxDesired(built.projectId)?.sessions).toEqual({})
     } finally {
       if (originalPath === undefined) delete process.env.PATH
       else process.env.PATH = originalPath
