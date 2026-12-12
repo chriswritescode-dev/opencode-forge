@@ -18,6 +18,16 @@
   <a href="https://github.com/chriswritescode-dev/opencode-forge/blob/main/LICENSE"><img src="https://img.shields.io/github/license/chriswritescode-dev/opencode-forge" alt="License" /></a>
 </p>
 
+Forge is built for plan-driven implementation with lower token cost: plan with a strong model (`architect`), then run a controlled coding/auditing loop in an isolated git worktree (with optional sandboxing) where a faster, cheaper model implements each section directly (`code-loop`) while an auditor (`auditor-loop`) reviews the work and feeds findings back until clean. In interactive sessions, the `code` agent also delegates scoped edits to `minion` subagents.
+
+Configure default models in `~/.config/opencode/forge-config.jsonc` (or override execution and auditor models per loop in the TUI execution dialog):
+
+- `executionModel` / `executionVariant` — default model for plan execution (including loop coding turns) and fallback for `minion` subagents.
+- `auditorModel` / `auditorVariant` — model for loop audit turns.
+- `agents.minion.model` / `agents.minion.variant` — override for `minion` subagents (falls back to `executionModel` / `executionVariant`, or OpenCode's default model when both are unset).
+
+See [Configuration Reference](_media/configuration.md) and [Agents and Slash Commands](_media/agents-and-commands.md) for full details.
+
 ## Quick Start
 
 ```bash
@@ -91,7 +101,7 @@ The server side — loops, plans, review findings, tools, agents, commands, perm
 
 ## Documentation
 
-- [Agents and Slash Commands](_media/agents-and-commands.md) — the bundled `code`, `architect`, and `auditor` agents, hidden loop agents, and every slash command.
+- [Agents and Slash Commands](_media/agents-and-commands.md) — the bundled `code`, `architect`, `auditor`, and `minion` agents, hidden loop agents, and every slash command.
 - [Planning and Execution Workflow](_media/workflow.md) — how the architect authors plans, the three execution modes, and variants.
 - [Tools Reference](_media/tools.md) — full arguments, section-scoping behavior, restart options, and sandbox shell details.
 - [Loop System](_media/loop-system.md) — phases, section lifecycle, review findings, session rotation, stall detection, model configuration, and termination.
