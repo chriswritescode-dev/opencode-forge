@@ -522,14 +522,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends ugrep bfs \
     && tar -xzf "$tmp_dir/bjq.tar.gz" -C "$tmp_dir/bjq" \
     && install -m 0755 "$(find "$tmp_dir/bjq" -type f -name bjq | head -n 1)" /usr/local/bin/bjq \
     && rm -rf "$tmp_dir" \
-    && for name in grep egrep fgrep zgrep zegrep zfgrep; do ln -sf /usr/bin/ugrep "/usr/local/bin/$name"; done \
-    && ln -sf /usr/bin/bfs /usr/local/bin/find \
-    && ln -sf /usr/local/bin/bawk /usr/local/bin/awk \
-    && ln -sf /usr/local/bin/bjq /usr/local/bin/jq \
+    && mkdir -p /opt/forge/shims \
+    && for name in grep egrep fgrep zgrep zegrep zfgrep; do ln -sf /usr/bin/ugrep "/opt/forge/shims/$name"; done \
+    && ln -sf /usr/bin/bfs /opt/forge/shims/find \
+    && ln -sf /usr/local/bin/bawk /opt/forge/shims/awk \
+    && ln -sf /usr/local/bin/bjq /opt/forge/shims/jq \
+    && chmod -R a+rX /opt/forge/shims \
+    && export PATH="/opt/forge/shims:$PATH" \
     && grep --version | grep -q ugrep \
     && find --version | grep -q bfs \
     && awk --version | grep -q bawk \
-    && jq --version | grep -q bjq
+    && jq --version | grep -q bjq \
+    && test "$(echo 'a b' | awk '{print $2}')" = b \
+    && test "$(echo '{"a":1}' | jq -c .a)" = 1 \
+    && test "$(printf 'x\n' | grep -c x)" = 1 \
+    && test "$(find / -maxdepth 0 -print)" = /
+ENV PATH=/opt/forge/shims:$PATH
 
 # Return to the image's default user. `msb exec` (without `-u`) runs commands as
 # this user, so agent commands are unprivileged by default.
