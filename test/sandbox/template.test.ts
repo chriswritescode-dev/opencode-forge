@@ -186,6 +186,33 @@ test('the image ships the Playwright Chromium headless shell', () => {
   expect(dockerfile.indexOf('ARG PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION=')).toBeLessThan(dockerfile.lastIndexOf('USER agent'))
 })
 
+test('the image installs ugrep, bfs, bawk, and bjq and fronts the stock tools with /usr/local/bin symlinks', () => {
+  const dockerfile = readFileSync(new URL('../../container/Dockerfile', import.meta.url), 'utf-8')
+  const installStart = dockerfile.indexOf('ARG BAWK_VERSION=')
+  expect(installStart).toBeGreaterThan(dockerfile.indexOf('ARG PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION='))
+  expect(installStart).toBeLessThan(dockerfile.lastIndexOf('USER agent'))
+  const block = dockerfile.slice(installStart, dockerfile.lastIndexOf('USER agent'))
+
+  expect(block).toContain('apt-get install -y --no-install-recommends ugrep bfs')
+  expect(block).toContain('ARG BAWK_VERSION=0.1.1')
+  expect(block).toContain('ARG BAWK_SHA256_AMD64=d811d127d51830664fe3a366c9a8943dde49625a77b6d51809f9168343b9a0a4')
+  expect(block).toContain('ARG BAWK_SHA256_ARM64=0901611f1458dee32495c1066779bf5f1b74588948dfce0a4f5b94f6519cfc8d')
+  expect(block).toContain('ARG BJQ_VERSION=0.1.1')
+  expect(block).toContain('ARG BJQ_SHA256_AMD64=d1e54ee9a7af3a09183441ece842d0d402009f4b74042980a74ee575477f2852')
+  expect(block).toContain('ARG BJQ_SHA256_ARM64=0cdde2d0d8165cd9e4465078700ba9a6cd37ab0f255ae63d45ad14d11d9be26d')
+  expect(block.match(/sha256sum -c -/g)).toHaveLength(2)
+  expect(block).toContain('-name bawk | head -n 1)" /usr/local/bin/bawk')
+  expect(block).toContain('-name bjq | head -n 1)" /usr/local/bin/bjq')
+  expect(block).toContain('for name in grep egrep fgrep zgrep zegrep zfgrep; do ln -sf /usr/bin/ugrep "/usr/local/bin/$name"; done')
+  expect(block).toContain('ln -sf /usr/bin/bfs /usr/local/bin/find')
+  expect(block).toContain('ln -sf /usr/local/bin/bawk /usr/local/bin/awk')
+  expect(block).toContain('ln -sf /usr/local/bin/bjq /usr/local/bin/jq')
+  expect(block).toContain('grep --version | grep -q ugrep')
+  expect(block).toContain('find --version | grep -q bfs')
+  expect(block).toContain('awk --version | grep -q bawk')
+  expect(block).toContain('jq --version | grep -q bjq')
+})
+
 test('globally installed CLIs are built against a store the cache-disk mount cannot shadow', () => {
   const dockerfile = readFileSync(new URL('../../container/Dockerfile', import.meta.url), 'utf-8')
   const globalInstalls = dockerfile.split('\n').filter((line) => line.includes('pnpm add -g'))

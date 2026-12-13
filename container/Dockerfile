@@ -497,6 +497,40 @@ RUN pnpm dlx "playwright-core@${PLAYWRIGHT_LEGACY_HEADLESS_SHELL_VERSION}" insta
     && rm -rf /opt/forge/cache/* /opt/forge/cache/.[!.]* /opt/forge/cache/..?* \
     && chmod -R 0777 /opt/forge
 
+ARG BAWK_VERSION=0.1.1
+ARG BAWK_SHA256_AMD64=d811d127d51830664fe3a366c9a8943dde49625a77b6d51809f9168343b9a0a4
+ARG BAWK_SHA256_ARM64=0901611f1458dee32495c1066779bf5f1b74588948dfce0a4f5b94f6519cfc8d
+ARG BJQ_VERSION=0.1.1
+ARG BJQ_SHA256_AMD64=d1e54ee9a7af3a09183441ece842d0d402009f4b74042980a74ee575477f2852
+ARG BJQ_SHA256_ARM64=0cdde2d0d8165cd9e4465078700ba9a6cd37ab0f255ae63d45ad14d11d9be26d
+RUN apt-get update && apt-get install -y --no-install-recommends ugrep bfs \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "$(dpkg --print-architecture)" in \
+         amd64) blood_arch=linux-x86_64-baseline; bawk_sha256="$BAWK_SHA256_AMD64"; bjq_sha256="$BJQ_SHA256_AMD64" ;; \
+         arm64) blood_arch=linux-arm64; bawk_sha256="$BAWK_SHA256_ARM64"; bjq_sha256="$BJQ_SHA256_ARM64" ;; \
+         *) echo "unsupported architecture for Blood CLI tools: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+       esac \
+    && tmp_dir="$(mktemp -d)" \
+    && curl -fsSL -o "$tmp_dir/bawk.tar.gz" "https://blood-lang.org/releases/bawk/v${BAWK_VERSION}/bawk-${BAWK_VERSION}-${blood_arch}.tar.gz" \
+    && echo "${bawk_sha256}  $tmp_dir/bawk.tar.gz" | sha256sum -c - \
+    && mkdir -p "$tmp_dir/bawk" \
+    && tar -xzf "$tmp_dir/bawk.tar.gz" -C "$tmp_dir/bawk" \
+    && install -m 0755 "$(find "$tmp_dir/bawk" -type f -name bawk | head -n 1)" /usr/local/bin/bawk \
+    && curl -fsSL -o "$tmp_dir/bjq.tar.gz" "https://blood-lang.org/releases/bjq/v${BJQ_VERSION}/bjq-${BJQ_VERSION}-${blood_arch}.tar.gz" \
+    && echo "${bjq_sha256}  $tmp_dir/bjq.tar.gz" | sha256sum -c - \
+    && mkdir -p "$tmp_dir/bjq" \
+    && tar -xzf "$tmp_dir/bjq.tar.gz" -C "$tmp_dir/bjq" \
+    && install -m 0755 "$(find "$tmp_dir/bjq" -type f -name bjq | head -n 1)" /usr/local/bin/bjq \
+    && rm -rf "$tmp_dir" \
+    && for name in grep egrep fgrep zgrep zegrep zfgrep; do ln -sf /usr/bin/ugrep "/usr/local/bin/$name"; done \
+    && ln -sf /usr/bin/bfs /usr/local/bin/find \
+    && ln -sf /usr/local/bin/bawk /usr/local/bin/awk \
+    && ln -sf /usr/local/bin/bjq /usr/local/bin/jq \
+    && grep --version | grep -q ugrep \
+    && find --version | grep -q bfs \
+    && awk --version | grep -q bawk \
+    && jq --version | grep -q bjq
+
 # Return to the image's default user. `msb exec` (without `-u`) runs commands as
 # this user, so agent commands are unprivileged by default.
 USER agent
