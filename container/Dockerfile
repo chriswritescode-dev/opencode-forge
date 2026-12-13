@@ -515,12 +515,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ugrep bfs \
     && echo "${bawk_sha256}  $tmp_dir/bawk.tar.gz" | sha256sum -c - \
     && mkdir -p "$tmp_dir/bawk" \
     && tar -xzf "$tmp_dir/bawk.tar.gz" -C "$tmp_dir/bawk" \
-    && install -m 0755 "$(find "$tmp_dir/bawk" -type f -name bawk | head -n 1)" /usr/local/bin/bawk \
+    && install -m 0755 "$tmp_dir/bawk/bawk" /usr/local/bin/bawk \
     && curl -fsSL -o "$tmp_dir/bjq.tar.gz" "https://blood-lang.org/releases/bjq/v${BJQ_VERSION}/bjq-${BJQ_VERSION}-${blood_arch}.tar.gz" \
     && echo "${bjq_sha256}  $tmp_dir/bjq.tar.gz" | sha256sum -c - \
     && mkdir -p "$tmp_dir/bjq" \
     && tar -xzf "$tmp_dir/bjq.tar.gz" -C "$tmp_dir/bjq" \
-    && install -m 0755 "$(find "$tmp_dir/bjq" -type f -name bjq | head -n 1)" /usr/local/bin/bjq \
+    && install -m 0755 "$tmp_dir/bjq/bjq" /usr/local/bin/bjq \
     && rm -rf "$tmp_dir" \
     && mkdir -p /opt/forge/shims \
     && for name in grep egrep fgrep zgrep zegrep zfgrep; do ln -sf /usr/bin/ugrep "/opt/forge/shims/$name"; done \
