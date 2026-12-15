@@ -16,6 +16,8 @@ export const TEAM_TOOL_NAMES = ['team-note', 'team-read'] as const
 export const MAX_FILE_HISTORIES_PER_TEAM = 2000
 export const MAX_EDITS_PER_FILE = 30
 export const MAX_EDITED_FILES_PER_SESSION = 500
+export const MAX_DISPLAYED_EDITS_PER_SIBLING = 10
+export const MAX_DISPLAYED_EDITS_TOTAL = 40
 
 export interface TeamMember {
   sessionID: string
@@ -635,6 +637,44 @@ export function teamMemberLabel(
   return title === '' ? sessionID : title
 }
 
+function formatActiveEditsLines(input: {
+  teamID: string
+  edits: ReadonlyArray<ActiveSiblingEdit>
+  readerSessionID?: string
+  formatItem: (fileDisplay: string, label: string) => string
+  formatSiblingMore: (count: number, label: string) => string
+}): string[] {
+  const bySibling = new Map<string, TeamFile[]>()
+  for (const edit of input.edits) {
+    const files = bySibling.get(edit.editorSessionID)
+    if (files === undefined) bySibling.set(edit.editorSessionID, [edit.file])
+    else files.push(edit.file)
+  }
+  const lines: string[] = []
+  let shownFiles = 0
+  let hiddenOtherSiblings = 0
+  for (const [editorSessionID, files] of bySibling) {
+    const remaining = MAX_DISPLAYED_EDITS_TOTAL - shownFiles
+    if (remaining <= 0) {
+      hiddenOtherSiblings += files.length
+      continue
+    }
+    const limit = Math.min(MAX_DISPLAYED_EDITS_PER_SIBLING, remaining)
+    const shown = files.slice(-limit)
+    const omitted = files.length - shown.length
+    const label = teamMemberLabel(input.teamID, editorSessionID, input.readerSessionID)
+    for (const file of shown) lines.push(input.formatItem(file.display, label))
+    shownFiles += shown.length
+    if (omitted > 0) lines.push(input.formatSiblingMore(omitted, label))
+  }
+  if (hiddenOtherSiblings > 0) {
+    lines.push(
+      `- (+${hiddenOtherSiblings} more edited ${hiddenOtherSiblings === 1 ? 'file' : 'files'} from other active siblings)`,
+    )
+  }
+  return lines
+}
+
 function formatFilesTag(files: ReadonlyArray<string> | undefined): string {
   if (!files || files.length === 0) return ''
   const shown = files.slice(0, 3).join(', ')
@@ -809,10 +849,16 @@ export function readTeamBoard(input: ReadTeamBoardInput): string {
   const lines: string[] = []
   if (edits.length > 0) {
     lines.push('Recently edited files (active siblings):')
-    for (const edit of edits) {
-      const label = teamMemberLabel(input.teamID, edit.editorSessionID, input.readerSessionID)
-      lines.push(`- ${edit.file.display} (${label})`)
-    }
+    lines.push(
+      ...formatActiveEditsLines({
+        teamID: input.teamID,
+        edits,
+        readerSessionID: input.readerSessionID,
+        formatItem: (fileDisplay, label) => `- ${fileDisplay} (${label})`,
+        formatSiblingMore: (count, label) =>
+          `- +${count} more edited ${count === 1 ? 'file' : 'files'} (${label})`,
+      }),
+    )
   }
   if (shown.length > 0) {
     if (lines.length > 0) lines.push('')
@@ -866,10 +912,16 @@ export function formatTeamStartupContext(input: {
     const edits = listActiveEdits(input.teamID, input.isLive, input.sessionID)
     if (edits.length > 0) {
       lines.push('Files edited by active siblings:')
-      for (const edit of edits) {
-        const label = teamMemberLabel(input.teamID, edit.editorSessionID, input.sessionID)
-        lines.push(`- ${label}: edited ${edit.file.display}`)
-      }
+      lines.push(
+        ...formatActiveEditsLines({
+          teamID: input.teamID,
+          edits,
+          readerSessionID: input.sessionID,
+          formatItem: (fileDisplay, label) => `- ${label}: edited ${fileDisplay}`,
+          formatSiblingMore: (count, label) =>
+            `- ${label}: +${count} more edited ${count === 1 ? 'file' : 'files'}`,
+        }),
+      )
     }
     const recent = team.entries
       .filter((entry) => entry.sessionID !== input.sessionID)

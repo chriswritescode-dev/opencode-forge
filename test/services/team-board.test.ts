@@ -17,6 +17,7 @@ import {
   hasUnseenTeamEvents,
   listActiveEdits,
   markTeamContextSeeded,
+  MAX_DISPLAYED_EDITS_PER_SIBLING,
   MAX_EDITED_FILES_PER_SESSION,
   MAX_EDITS_PER_FILE,
   MAX_FILE_HISTORIES_PER_TEAM,
@@ -1079,6 +1080,52 @@ describe('team-board readTeamBoard', () => {
     expect(notLive).toContain('Team board entries:')
   })
 
+  test('caps active sibling edits per sibling and keeps the most recent files and board entries', () => {
+    for (let index = 0; index < MAX_DISPLAYED_EDITS_PER_SIBLING + 2; index += 1) {
+      recordFileEdits('root', 'b', [{ key: `b${index}`, display: `src/b-${index}.ts` }])
+    }
+    for (let index = 0; index < MAX_DISPLAYED_EDITS_PER_SIBLING + 1; index += 1) {
+      recordFileEdits('root', 'c', [{ key: `c${index}`, display: `src/c-${index}.ts` }])
+    }
+    postNote('root', 'a', 'hello')
+
+    const text = readTeamBoard({ teamID: 'root', isLive: liveAlways })
+
+    expect(text).toContain('Recently edited files (active siblings):')
+    expect(text).toContain('- src/b-2.ts (b)')
+    expect(text).toContain('- src/b-11.ts (b)')
+    expect(text).not.toContain('- src/b-1.ts (b)')
+    expect(text).not.toContain('- src/b-0.ts (b)')
+    expect(text).toContain('- +2 more edited files (b)')
+    expect(text).toContain('- src/c-1.ts (c)')
+    expect(text).toContain('- src/c-10.ts (c)')
+    expect(text).not.toContain('- src/c-0.ts (c)')
+    expect(text).toContain('- +1 more edited file (c)')
+    expect(text).toContain('Team board entries:')
+    expect(text).toContain('- #1 [note] a: hello')
+  })
+
+  test('caps total displayed active sibling edits across siblings', () => {
+    for (let sibling = 0; sibling < 6; sibling += 1) {
+      for (let index = 0; index < MAX_DISPLAYED_EDITS_PER_SIBLING; index += 1) {
+        recordFileEdits('root', `s${sibling}`, [
+          { key: `s${sibling}-${index}`, display: `src/s${sibling}-${index}.ts` },
+        ])
+      }
+    }
+    postNote('root', 'a', 'hello')
+
+    const text = readTeamBoard({ teamID: 'root', isLive: liveAlways })
+
+    expect(text).toContain('- src/s0-9.ts (s0)')
+    expect(text).toContain('- src/s3-9.ts (s3)')
+    expect(text).not.toContain('- src/s4-')
+    expect(text).not.toContain('- src/s5-')
+    expect(text).toContain('- (+20 more edited files from other active siblings)')
+    expect(text).toContain('Team board entries:')
+    expect(text).toContain('- #1 [note] a: hello')
+  })
+
   test('returns requested entries with details and reports missing ids', () => {
     const first = postNote('root', 'a', 'headline', {
       kind: 'interface',
@@ -1222,6 +1269,46 @@ describe('team-board startup context', () => {
     expect(text).not.toContain('own note')
     expect(text).not.toContain('more')
     expect(takeTeamEvents({ teamID: 'root', sessionID: 'a', isLive: liveAlways, since: 0 })).toEqual([])
+  })
+
+  test('caps active sibling edits per sibling and keeps the most recent files', () => {
+    for (let index = 0; index < MAX_DISPLAYED_EDITS_PER_SIBLING + 2; index += 1) {
+      recordFileEdits('root', 'b', [{ key: `b${index}`, display: `src/b-${index}.ts` }])
+    }
+    for (let index = 0; index < MAX_DISPLAYED_EDITS_PER_SIBLING + 1; index += 1) {
+      recordFileEdits('root', 'c', [{ key: `c${index}`, display: `src/c-${index}.ts` }])
+    }
+
+    const text = formatTeamStartupContext({ teamID: 'root', sessionID: 'a', isLive: liveAlways })
+
+    expect(text).toContain('Files edited by active siblings:')
+    expect(text).toContain('- b: edited src/b-2.ts')
+    expect(text).toContain('- b: edited src/b-11.ts')
+    expect(text).not.toContain('- b: edited src/b-1.ts')
+    expect(text).not.toContain('- b: edited src/b-0.ts')
+    expect(text).toContain('- b: +2 more edited files')
+    expect(text).toContain('- c: edited src/c-1.ts')
+    expect(text).toContain('- c: edited src/c-10.ts')
+    expect(text).not.toContain('- c: edited src/c-0.ts')
+    expect(text).toContain('- c: +1 more edited file')
+  })
+
+  test('caps total displayed active sibling edits across siblings', () => {
+    for (let sibling = 0; sibling < 4; sibling += 1) {
+      for (let index = 0; index < MAX_DISPLAYED_EDITS_PER_SIBLING; index += 1) {
+        recordFileEdits('root', `s${sibling}`, [
+          { key: `s${sibling}-${index}`, display: `src/s${sibling}-${index}.ts` },
+        ])
+      }
+    }
+    recordFileEdits('root', 's4', [{ key: 's4-0', display: 'src/s4-0.ts' }])
+
+    const text = formatTeamStartupContext({ teamID: 'root', sessionID: 'a', isLive: liveAlways })
+
+    expect(text).toContain('- s0: edited src/s0-9.ts')
+    expect(text).toContain('- s3: edited src/s3-9.ts')
+    expect(text).not.toContain('- s4: edited')
+    expect(text).toContain('- (+1 more edited file from other active siblings)')
   })
 
   test('omits active edits when siblings are not live', () => {
