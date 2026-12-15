@@ -1574,6 +1574,44 @@ describe('team-board persistence resilience', () => {
     }
   })
 
+  test('hydration preserves saved ids and merges pre-repo local notes without id or key collisions', () => {
+    const { db, cleanup } = createTestDb()
+    try {
+      const repo = createTeamBoardRepo(db)
+      repo.upsertEntry(
+        'root',
+        { id: 1, at: 100, sessionID: 'root', kind: 'interface', text: 'saved one' },
+        100,
+      )
+      repo.upsertEntry(
+        'root',
+        { id: 2, at: 200, sessionID: 'root', kind: 'fact', key: 'shared', text: 'saved keyed' },
+        100,
+      )
+
+      postNote('root', 'a', 'local unkeyed')
+      postNote('root', 'a', 'local updated keyed', { kind: 'fact', key: 'shared' })
+
+      const dispose = registerTeamBoardRepo(repo)
+      try {
+        const posted = postNote('root', 'b', 'after attach')
+        expect(posted.id).toBe(4)
+
+        const persisted = repo.listEntries('root')
+        expect(persisted.map((entry) => [entry.id, entry.key ?? null, entry.text])).toEqual([
+          [1, null, 'saved one'],
+          [2, 'shared', 'local updated keyed'],
+          [3, null, 'local unkeyed'],
+          [4, null, 'after attach'],
+        ])
+      } finally {
+        dispose()
+      }
+    } finally {
+      cleanup()
+    }
+  })
+
   test('logs repo failures instead of swallowing them', () => {
     const listLogger = createMockLogger()
     const disposeList = registerTeamBoardRepo(

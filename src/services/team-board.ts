@@ -271,12 +271,14 @@ function createEmptyTeam(hydrated: boolean): Team {
 function populateTeamEntries(
   team: Team,
   records: ReturnType<TeamBoardRepo['listEntries']>,
-): void {
-  const existingIds = new Set(team.entries.map((entry) => entry.id))
-  let maxId = team.nextEntryId - 1
+): TeamEntry[] {
+  const localEntries = team.entries.slice()
+  team.entries = []
+  team.entriesByKey.clear()
+
+  let maxId = 0
   for (const record of records) {
     if (record.id > maxId) maxId = record.id
-    if (existingIds.has(record.id)) continue
     const entry: TeamEntry = {
       id: record.id,
       at: record.at,
@@ -289,13 +291,40 @@ function populateTeamEntries(
     if (record.key !== undefined) entry.key = record.key
     if (record.files !== undefined) entry.files = record.files
     team.entries.push(entry)
-    existingIds.add(entry.id)
-    if (entry.key !== undefined && !team.entriesByKey.has(entry.key)) {
-      team.entriesByKey.set(entry.key, entry.id)
+    if (entry.key !== undefined) team.entriesByKey.set(entry.key, entry.id)
+  }
+  team.nextEntryId = Math.max(maxId + 1, 1)
+
+  const toPersist: TeamEntry[] = []
+  for (const local of localEntries) {
+    const existingId = local.key !== undefined ? team.entriesByKey.get(local.key) : undefined
+    if (existingId !== undefined) {
+      const existingIndex = team.entries.findIndex((candidate) => candidate.id === existingId)
+      const existing = existingIndex === -1 ? undefined : team.entries[existingIndex]
+      if (existing !== undefined && local.at >= existing.at) {
+        const merged: TeamEntry = { ...local, id: existing.id }
+        team.entries.splice(existingIndex, 1)
+        team.entries.push(merged)
+        toPersist.push(merged)
+      }
+      continue
+    }
+    const assignedId = team.nextEntryId
+    team.nextEntryId += 1
+    const reassigned: TeamEntry = { ...local, id: assignedId }
+    team.entries.push(reassigned)
+    if (reassigned.key !== undefined) team.entriesByKey.set(reassigned.key, reassigned.id)
+    toPersist.push(reassigned)
+  }
+
+  while (team.entries.length > MAX_TEAM_ENTRIES) {
+    const evicted = team.entries.shift()
+    if (evicted === undefined) break
+    if (evicted.key !== undefined && team.entriesByKey.get(evicted.key) === evicted.id) {
+      team.entriesByKey.delete(evicted.key)
     }
   }
-  team.entries.sort((a, b) => (a.at !== b.at ? a.at - b.at : a.id - b.id))
-  team.nextEntryId = Math.max(maxId + 1, 1)
+  return toPersist
 }
 
 function tryHydrateTeamEntries(teamID: string, team: Team): boolean {
@@ -309,9 +338,16 @@ function tryHydrateTeamEntries(teamID: string, team: Team): boolean {
     logRepoError('listEntries', teamID, errorMessage(err), binding.logger)
     return false
   }
-  populateTeamEntries(team, records)
+  const toPersist = populateTeamEntries(team, records)
   team.hydrated = true
   store.emptyTeams.delete(teamID)
+  for (const entry of toPersist) {
+    try {
+      binding.repo.upsertEntry(teamID, entry, MAX_TEAM_ENTRIES)
+    } catch (err) {
+      logRepoError('upsertEntry', teamID, errorMessage(err), binding.logger)
+    }
+  }
   return true
 }
 
