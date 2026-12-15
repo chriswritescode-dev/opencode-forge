@@ -636,4 +636,11 @@ export const migrations: Migration[] = [
       db.run(loadSql('163_loops_start_tracking.sql'))
     },
   },
+  {
+    id: '164',
+    description: 'Create team_board_entries table for persistent team board entries',
+    apply: (db: Database) => {
+      db.run(loadSql('164_create_team_board_entries.sql'))
+    },
+  },
 ]

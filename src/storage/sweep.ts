@@ -1,6 +1,25 @@
 import type { Database } from 'bun:sqlite'
 import { statementChanges } from './sqlite-open'
 
+export function sweepExpiredTeamEntries(db: Database, ttlMs: number): number {
+  const table = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_board_entries'")
+    .get()
+  if (!table) return 0
+
+  const cutoff = Date.now() - ttlMs
+  const deleteTeams = db.prepare(`
+    DELETE FROM team_board_entries
+    WHERE team_id IN (
+      SELECT team_id FROM team_board_entries
+      GROUP BY team_id
+      HAVING MAX(at) < ?
+    )
+  `)
+
+  return statementChanges(deleteTeams.run(cutoff))
+}
+
 export function sweepExpiredLoops(db: Database, ttlMs: number): number {
   const cutoff = Date.now() - ttlMs
 

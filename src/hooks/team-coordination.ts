@@ -18,11 +18,11 @@ import {
   postNote,
   recordFileEdits,
   recordFileReads,
-  resolveTeamLiveness,
   resolveTeamMember,
   takeStaleReads,
   takeTeamEvents,
   teamIdFor,
+  truncateMemberLabel,
   type PostNoteOptions,
   type TeamFile,
 } from '../services/team-board'
@@ -44,17 +44,103 @@ interface TeamBeforeHookDeps extends TeamCoordinationDeps {
   getSessionDirectory: (sessionID: string) => Promise<string | null>
 }
 
-function fileDisplay(key: string, directory: string): string {
-  const rel = relative(canonicalizePath(directory), key)
-  if (rel.startsWith('..') || isAbsolute(rel)) return key
-  return rel
+function resolveFiles(targets: ReadonlyArray<string>, directory: string): TeamFile[] {
+  const canonicalDir = canonicalizePath(directory)
+  const files: TeamFile[] = []
+  for (const target of targets) {
+    const key = resolveToolPath(target, directory)
+    const rel = relative(canonicalDir, key)
+    if (
+      rel === '' ||
+      rel === '..' ||
+      rel.startsWith('../') ||
+      rel.startsWith('..\\') ||
+      isAbsolute(rel)
+    ) {
+      continue
+    }
+    files.push({ key, display: rel })
+  }
+  return files
 }
 
-function resolveFiles(targets: ReadonlyArray<string>, directory: string): TeamFile[] {
-  return targets.map((target) => {
-    const key = resolveToolPath(target, directory)
-    return { key, display: fileDisplay(key, directory) }
-  })
+const FILES_CHANGED_LABELS = new Set([
+  'files changed',
+  'changed files',
+  'files modified',
+  'modified files',
+  'files changed this pass',
+  'files touched',
+  'files updated',
+])
+
+const BOILERPLATE_LABELS = new Set([
+  ...FILES_CHANGED_LABELS,
+  'behavior implemented',
+  'changes',
+  'what changed',
+  'summary',
+  'implemented',
+  'done',
+  'complete',
+  'completed',
+  'follow-up complete',
+  'follow up complete',
+  'validation',
+  'validation run',
+  'validation run and results',
+  'results',
+  'blockers',
+  'notes',
+  'report',
+  'overview',
+])
+
+function cleanHeadlineLine(line: string): string {
+  return line
+    .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)+/, '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/__(.+?)__/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[*_#]+|[*_#]+$/g, '')
+    .trim()
+}
+
+export function extractCompletedHeadline(
+  reportText: string,
+  editedFiles: ReadonlyArray<string>,
+): string {
+  let inFilesSection = false
+  let firstFallbackLine = ''
+  for (const rawLine of reportText.split('\n')) {
+    if (rawLine.trim() === '') continue
+    const isListItem = /^\s*(?:[-*+]|\d+[.)])\s+/.test(rawLine)
+    const cleaned = cleanHeadlineLine(rawLine)
+    if (cleaned === '') continue
+    const normalized = cleaned.toLowerCase().replace(/[.!:]+$/, '').trim()
+    if (FILES_CHANGED_LABELS.has(normalized)) {
+      inFilesSection = true
+      continue
+    }
+    if (
+      (/^[^:]+:$/.test(cleaned) && cleaned.length <= 40) ||
+      BOILERPLATE_LABELS.has(normalized)
+    ) {
+      inFilesSection = false
+      continue
+    }
+    if (inFilesSection && isListItem) {
+      if (firstFallbackLine === '') firstFallbackLine = cleaned
+      continue
+    }
+    return truncateMemberLabel(cleaned, 160)
+  }
+  if (editedFiles.length > 0) {
+    return truncateMemberLabel(`Edited ${editedFiles.slice(0, 5).join(', ')}`, 160)
+  }
+  if (firstFallbackLine !== '') return truncateMemberLabel(firstFallbackLine, 160)
+  return 'Completed'
 }
 
 export function createTeamToolBeforeHook(deps: TeamBeforeHookDeps): ToolBeforeHook {
@@ -62,10 +148,9 @@ export function createTeamToolBeforeHook(deps: TeamBeforeHookDeps): ToolBeforeHo
     if (input.tool === 'read') {
       try {
         const member = await resolveTeamMember(deps.client, input.sessionID)
-        if (!member) return
+        if (!member || member.parentID === null) return
 
         const teamID = teamIdFor(member)
-        if (member.parentID === null && !hasTeam(teamID)) return
 
         const targets = fileToolTargets(input.tool, output.args)
         if (targets.length === 0) return
@@ -74,6 +159,7 @@ export function createTeamToolBeforeHook(deps: TeamBeforeHookDeps): ToolBeforeHo
         if (directory === null) return
 
         const files = resolveFiles(targets, directory)
+        if (files.length === 0) return
         captureFileReadRevisions(
           teamID,
           input.callID,
@@ -104,6 +190,7 @@ export function createTeamToolBeforeHook(deps: TeamBeforeHookDeps): ToolBeforeHo
     }
 
     const files = resolveFiles(targets, directory)
+    if (files.length === 0) return
     const staleFiles = findStaleFilesForWrite({
       teamID,
       sessionID: input.sessionID,
@@ -132,7 +219,9 @@ export function createTeamToolAfterHook(
       const member = await resolveTeamMember(deps.client, input.sessionID)
       if (!member) return
       const teamID = teamIdFor(member)
-      if (member.parentID === null && !hasTeam(teamID)) return
+      if (member.parentID === null) {
+        if (input.tool === 'read' || !hasTeam(teamID)) return
+      }
 
       const targets = fileToolTargets(input.tool, input.args)
       if (targets.length === 0) return
@@ -141,6 +230,7 @@ export function createTeamToolAfterHook(
       if (directory === null) return
 
       const files = resolveFiles(targets, directory)
+      if (files.length === 0) return
       if (input.tool === 'read') {
         recordFileReads(teamID, input.sessionID, files, input.callID)
       } else {
@@ -229,19 +319,7 @@ export function createTeamEventHook(
       const editedFiles = getSessionEditedFiles(teamID, sessionID)
       if (reportText === '' && editedFiles.length === 0) return
 
-      let headline: string
-      if (reportText !== '') {
-        const firstLine =
-          reportText.split('\n').find((line) => line.replace(/^[\s#*-]+/, '').trim() !== '') ??
-          reportText.split('\n').find((line) => line.trim() !== '') ??
-          ''
-        headline = firstLine.replace(/^[\s#*-]+/, '').replace(/\s+/g, ' ').trim().slice(0, 160)
-      } else {
-        headline = ''
-      }
-      if (headline === '') {
-        headline = editedFiles.length > 0 ? `Edited ${editedFiles.slice(0, 5).join(', ')}` : 'Completed'
-      }
+      const headline = extractCompletedHeadline(reportText, editedFiles)
 
       const noteOptions: PostNoteOptions = {
         kind: 'completed',
@@ -276,10 +354,7 @@ export function createTeamInstructionsSync(
       }
 
       const teamID = teamIdFor(member)
-      const isLive = hasTeam(teamID)
-        ? await resolveTeamLiveness(deps.client).catch(() => () => false)
-        : () => false
-      const value = formatTeamStartupContext({ teamID, sessionID, isLive })
+      const value = formatTeamStartupContext({ teamID, sessionID })
       await entries.put({ sessionID, key: TEAM_INSTRUCTION_KEY, value })
       markTeamContextSeeded(sessionID)
     } catch (err) {

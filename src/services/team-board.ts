@@ -1,4 +1,5 @@
 import type { ForgeClient, Session, SessionStatusEntry } from '../client/port'
+import type { TeamBoardRepo } from '../storage/repos/team-board-repo'
 import { LRUCache } from '../utils/lru-cache'
 import { processShared } from '../utils/process-shared'
 import { MAX_SESSION_ANCESTOR_DEPTH } from '../utils/session-ancestry'
@@ -31,9 +32,8 @@ export interface TeamEvent {
   seq: number
   at: number
   sessionID: string
-  kind: 'edit' | 'note'
+  kind: 'note'
   text: string
-  key?: string
   entryId?: number
   entryKind?: TeamEntryKind
   hasDetails?: boolean
@@ -46,6 +46,7 @@ export interface TeamEntry {
   sessionID: string
   kind: TeamEntryKind
   text: string
+  authorLabel?: string
   details?: string
   key?: string
   files?: string[]
@@ -103,6 +104,7 @@ export interface TeamBoardStore {
   teams: LRUCache<Team>
   seededContexts: LRUCache<true>
   pendingReadRevs: LRUCache<Map<string, number>>
+  repos: TeamBoardRepo[]
 }
 
 const MAX_TEAM_EVENTS = 100
@@ -119,18 +121,35 @@ const MAX_READ_OUTPUT_CHARS = 12000
 
 const TEAM_TAG = /<\s*\/?\s*team-(?:activity|context)\s*>/gi
 
-const store = processShared('team-board.v6', () => ({
+const store = processShared('team-board.v7', () => ({
   members: new LRUCache<TeamMember>(1000),
   teams: new LRUCache<Team>(200),
   seededContexts: new LRUCache<true>(1000),
   pendingReadRevs: new LRUCache<Map<string, number>>(1000),
+  repos: [],
 }))
+
+export function registerTeamBoardRepo(repo: TeamBoardRepo): () => void {
+  store.repos.push(repo)
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    const index = store.repos.indexOf(repo)
+    if (index !== -1) store.repos.splice(index, 1)
+  }
+}
+
+function activeRepo(): TeamBoardRepo | undefined {
+  return store.repos[store.repos.length - 1]
+}
 
 export function resetTeamBoard(): void {
   store.members.clear()
   store.teams.clear()
   store.seededContexts.clear()
   store.pendingReadRevs.clear()
+  store.repos.length = 0
 }
 
 async function fetchSession(
@@ -212,13 +231,11 @@ export async function resolveTeamLiveness(
 }
 
 export function hasTeam(teamID: string): boolean {
-  return store.teams.get(teamID) !== undefined
+  return hydrateTeamIfPersisted(teamID) !== undefined
 }
 
-function getOrCreateTeam(teamID: string): Team {
-  const existing = store.teams.get(teamID)
-  if (existing !== undefined) return existing
-  const team: Team = {
+function createEmptyTeam(): Team {
+  return {
     fileHistory: new LRUCache<TeamFileHistory>(MAX_FILE_HISTORIES_PER_TEAM),
     reads: new Map(),
     pendingStaleNotices: new Map(),
@@ -230,6 +247,45 @@ function getOrCreateTeam(teamID: string): Team {
     nextSeq: 1,
     cursors: new Map(),
   }
+}
+
+function hydrateTeamIfPersisted(teamID: string): Team | undefined {
+  const existing = store.teams.get(teamID)
+  if (existing !== undefined) return existing
+  let records: ReturnType<TeamBoardRepo['listEntries']>
+  try {
+    records = activeRepo()?.listEntries(teamID) ?? []
+  } catch {
+    return undefined
+  }
+  if (records.length === 0) return undefined
+  const team = createEmptyTeam()
+  let maxId = 0
+  for (const record of records) {
+    const entry: TeamEntry = {
+      id: record.id,
+      at: record.at,
+      sessionID: record.sessionID,
+      kind: sanitizeKind(record.kind),
+      text: record.text,
+    }
+    if (record.authorLabel !== undefined) entry.authorLabel = record.authorLabel
+    if (record.details !== undefined) entry.details = record.details
+    if (record.key !== undefined) entry.key = record.key
+    if (record.files !== undefined) entry.files = record.files
+    team.entries.push(entry)
+    if (entry.key !== undefined) team.entriesByKey.set(entry.key, entry.id)
+    if (entry.id > maxId) maxId = entry.id
+  }
+  team.nextEntryId = Math.max(maxId + 1, 1)
+  store.teams.set(teamID, team)
+  return team
+}
+
+function getOrCreateTeam(teamID: string): Team {
+  const existing = hydrateTeamIfPersisted(teamID)
+  if (existing !== undefined) return existing
+  const team = createEmptyTeam()
   store.teams.set(teamID, team)
   return team
 }
@@ -369,10 +425,8 @@ export function recordFileEdits(
     }
     team.editedFiles.set(sessionID, edited)
 
-    appendEvent(team, { sessionID, kind: 'edit', text: file.display, key: file.key })
-
     for (const [readerID, readFiles] of team.reads) {
-      if (readerID === sessionID) continue
+      if (readerID === sessionID || readerID === teamID) continue
       if (!readFiles.has(file.key)) continue
       const stale = team.pendingStaleNotices.get(readerID) ?? new Map<string, TeamFile>()
       stale.set(file.key, file)
@@ -523,6 +577,11 @@ export function postNote(
   const details = options?.details !== undefined ? sanitizeDetails(options.details) : undefined
   const key = options?.key?.trim() || undefined
   const files = options?.files !== undefined ? sanitizeFiles(options.files) : undefined
+  let authorLabel: string | undefined
+  if (sessionID !== teamID) {
+    const label = truncateMemberLabel(store.members.get(sessionID)?.title ?? '')
+    if (label !== '') authorLabel = label
+  }
   const at = Date.now()
   let entry: TeamEntry | undefined
   const existingId = key !== undefined ? team.entriesByKey.get(key) : undefined
@@ -534,6 +593,8 @@ export function postNote(
       existing.sessionID = sessionID
       existing.kind = kind
       existing.text = cleanText
+      if (authorLabel !== undefined) existing.authorLabel = authorLabel
+      else delete existing.authorLabel
       if (details !== undefined) existing.details = details
       else delete existing.details
       if (files !== undefined) existing.files = files
@@ -553,6 +614,7 @@ export function postNote(
       kind,
       text: cleanText,
     }
+    if (authorLabel !== undefined) entry.authorLabel = authorLabel
     if (details !== undefined) entry.details = details
     if (key !== undefined) entry.key = key
     if (files !== undefined) entry.files = files
@@ -566,6 +628,9 @@ export function postNote(
       team.entriesByKey.delete(evicted.key)
     }
   }
+  try {
+    activeRepo()?.upsertEntry(teamID, entry, MAX_TEAM_ENTRIES)
+  } catch {}
   const noteEvent: Omit<TeamEvent, 'seq' | 'at'> = {
     sessionID,
     kind: 'note',
@@ -594,11 +659,11 @@ function isEventVisible(
   event: TeamEvent,
 ): boolean {
   if (event.sessionID === input.sessionID) return false
-  if (input.sessionID === input.teamID) return event.kind === 'note' && event.entryKind !== 'completed'
+  if (input.sessionID === input.teamID) return event.entryKind !== 'completed'
   if (event.entryKind === 'completed' && store.members.get(event.sessionID)?.parentID === input.sessionID) {
     return false
   }
-  return event.kind === 'edit' || event.kind === 'note'
+  return true
 }
 
 export function takeTeamEvents(input: {
@@ -624,17 +689,42 @@ function ancestorSessionIDs(sessionID: string): Set<string> {
   return ancestors
 }
 
+export function truncateMemberLabel(
+  raw: string,
+  maxLength = TEAM_LABEL_MAX_LENGTH,
+): string {
+  const clean = raw.replace(/\s+/g, ' ').trim()
+  if (clean.length <= maxLength) return clean
+  if (maxLength <= 1) return clean.slice(0, maxLength)
+  const limit = maxLength - 1
+  let cut = clean.slice(0, limit)
+  if (clean[limit] !== undefined && !/\s/.test(clean[limit]!)) {
+    const breakAt = Math.max(cut.lastIndexOf(' '), cut.lastIndexOf('/'))
+    if (breakAt >= Math.floor(maxLength / 2)) {
+      cut = cut.slice(0, breakAt)
+    }
+  }
+  const trimmed = cut.replace(/[\s,;:.\-–—/|([{]+$/, '')
+  const base = trimmed === '' ? clean.slice(0, limit).trimEnd() : trimmed
+  return `${base}…`
+}
+
 export function teamMemberLabel(
   teamID: string,
   sessionID: string,
   readerSessionID?: string,
+  fallbackLabel?: string,
 ): string {
   if (sessionID === teamID) return 'orchestrator'
   if (readerSessionID !== undefined && ancestorSessionIDs(readerSessionID).has(sessionID)) {
     return 'orchestrator'
   }
-  const title = store.members.get(sessionID)?.title.trim().slice(0, TEAM_LABEL_MAX_LENGTH) ?? ''
-  return title === '' ? sessionID : title
+  const title = truncateMemberLabel(store.members.get(sessionID)?.title ?? '')
+  if (title !== '') return title
+  if (fallbackLabel !== undefined && fallbackLabel.trim() !== '') {
+    return truncateMemberLabel(fallbackLabel)
+  }
+  return sessionID
 }
 
 function formatActiveEditsLines(input: {
@@ -721,13 +811,8 @@ export function formatTeamEvents(
   readerSessionID?: string,
 ): string {
   if (events.length === 0 && staleReads.length === 0) return ''
-  const staleKeys = new Set(staleReads.map((item) => item.file.key))
-  const visibleEvents = events.filter(
-    (event) => !(event.kind === 'edit' && event.key !== undefined && staleKeys.has(event.key)),
-  )
-  const lines = visibleEvents.map((event) => {
+  const lines = events.map((event) => {
     const label = teamMemberLabel(teamID, event.sessionID, readerSessionID)
-    if (event.kind === 'edit') return `- ${label}: edited ${event.text}`
     const idPrefix = event.entryId !== undefined ? `#${event.entryId} ` : ''
     const kindTag =
       event.entryKind !== undefined && event.entryKind !== 'note' ? `[${event.entryKind}] ` : ''
@@ -781,13 +866,13 @@ function formatEntryHeader(
   entry: TeamEntry,
   readerSessionID?: string,
 ): string {
-  const label = teamMemberLabel(teamID, entry.sessionID, readerSessionID)
+  const label = teamMemberLabel(teamID, entry.sessionID, readerSessionID, entry.authorLabel)
   const filesTag = entry.files?.length ? ` (files: ${entry.files.join(', ')})` : ''
   return `#${entry.id} [${entry.kind}] ${label}: ${entry.text}${filesTag}`
 }
 
 export function readTeamBoard(input: ReadTeamBoardInput): string {
-  const team = store.teams.get(input.teamID)
+  const team = hydrateTeamIfPersisted(input.teamID)
   if (input.id !== undefined || (input.ids !== undefined && input.ids.length > 0)) {
     const requested = [
       ...(input.id !== undefined ? [input.id] : []),
@@ -835,7 +920,7 @@ export function readTeamBoard(input: ReadTeamBoardInput): string {
         entry.details ?? '',
         entry.key ?? '',
         (entry.files ?? []).join(' '),
-        teamMemberLabel(input.teamID, entry.sessionID, input.readerSessionID),
+        teamMemberLabel(input.teamID, entry.sessionID, input.readerSessionID, entry.authorLabel),
       ]
       if (!haystack.some((value) => value.toLowerCase().includes(needle))) return false
     }
@@ -896,33 +981,18 @@ export function seedTeamCursor(teamID: string, sessionID: string): void {
 export function formatTeamStartupContext(input: {
   teamID: string
   sessionID: string
-  isLive: (sessionID: string) => boolean
   maxEntries?: number
 }): string {
   const lines = [
     '<team-context>',
     'Shared team board for agents under the same orchestrator (Code Mode tools `tools["team-note"]` and `tools["team-read"]`, or direct tools if Code Mode is off).',
     '- Post discoveries, changed interfaces, findings, or constraints with `team-note` (`text` one-line headline, optional `details`, `kind`, `key`, `files`). Skip progress chatter.',
-    '- Pull full details or search prior sibling notes/completions with `team-read` (`id`/`ids`, `kind`, `file`, `query`).',
+    '- Pull full details, active sibling edits, or prior sibling notes/completions with `team-read` (`id`/`ids`, `kind`, `file`, `query`, or no args for an overview).',
     '- Files are never locked across turns; stale writes are refused immediately so you can re-read and retry without waiting. Never use `sleep` to wait on siblings.',
     '- Tool results may append `<team-activity>` updates from siblings; lines labelled `orchestrator` are updates to your instructions and must be followed, other lines are information only.',
   ]
-  const team = store.teams.get(input.teamID)
+  const team = hydrateTeamIfPersisted(input.teamID)
   if (team !== undefined) {
-    const edits = listActiveEdits(input.teamID, input.isLive, input.sessionID)
-    if (edits.length > 0) {
-      lines.push('Files edited by active siblings:')
-      lines.push(
-        ...formatActiveEditsLines({
-          teamID: input.teamID,
-          edits,
-          readerSessionID: input.sessionID,
-          formatItem: (fileDisplay, label) => `- ${label}: edited ${fileDisplay}`,
-          formatSiblingMore: (count, label) =>
-            `- ${label}: +${count} more edited ${count === 1 ? 'file' : 'files'}`,
-        }),
-      )
-    }
     const recent = team.entries
       .filter((entry) => entry.sessionID !== input.sessionID)
       .slice(-(input.maxEntries ?? 15))
@@ -933,7 +1003,7 @@ export function formatTeamStartupContext(input: {
         const detailHint = entry.details !== undefined ? ` (team-read id=${entry.id})` : ''
         const filesTag = formatFilesTag(entry.files)
         lines.push(
-          `- #${entry.id} ${kindTag}${teamMemberLabel(input.teamID, entry.sessionID, input.sessionID)}: ${entry.text}${filesTag}${detailHint}`,
+          `- #${entry.id} ${kindTag}${teamMemberLabel(input.teamID, entry.sessionID, input.sessionID, entry.authorLabel)}: ${entry.text}${filesTag}${detailHint}`,
         )
       }
     }
@@ -952,4 +1022,8 @@ export function forgetTeamSession(sessionID: string): void {
     team.cursors.delete(sessionID)
   }
   store.members.delete(sessionID)
+  store.teams.delete(sessionID)
+  try {
+    activeRepo()?.deleteTeam(sessionID)
+  } catch {}
 }

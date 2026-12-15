@@ -10,6 +10,7 @@ import {
   createTeamNoticeProvider,
   createTeamToolAfterHook,
   createTeamToolBeforeHook,
+  extractCompletedHeadline,
   TEAM_INSTRUCTION_KEY,
 } from '../../src/hooks/team-coordination'
 import type { ToolArgs } from '../../src/hooks/tool-hook-types'
@@ -257,19 +258,18 @@ describe('team coordination', () => {
     ).resolves.toBeUndefined()
   })
 
-  test('the notice provider reports a sibling edit once', async () => {
+  test('the notice provider does not push sibling edits into team-activity', async () => {
     const { deps } = createDeps()
     const beforeHook = createTeamToolBeforeHook(deps)
     const afterHook = createTeamToolAfterHook(deps)
     await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
     await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
 
-    const provider = createTeamNoticeProvider(deps)
-    const notice = await provider(B)
+    expect(await createTeamNoticeProvider(deps)(B)).toBeNull()
 
-    expect(notice).toContain('<team-activity>')
-    expect(notice).toContain('Alice: edited src/a.ts')
-    expect(await provider(B)).toBeNull()
+    const board = readTeamBoard({ teamID: ROOT, isLive: () => true })
+    expect(board).toContain('Recently edited files (active siblings):')
+    expect(board).toContain('src/a.ts (Alice)')
   })
 
   test('the parent sees notes but not sibling edits', async () => {
@@ -302,20 +302,17 @@ describe('team coordination', () => {
     expect(await provider(A)).toBeNull()
   })
 
-  test('the notice provider delivers updates without querying session status', async () => {
+  test('the notice provider delivers note updates without querying session status', async () => {
     const { deps, status } = createDeps({
       statusImpl: async () => {
         throw new Error('status boom')
       },
     })
-    const beforeHook = createTeamToolBeforeHook(deps)
-    const afterHook = createTeamToolAfterHook(deps)
-    await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
+    postNote(ROOT, ROOT, 'update for the team')
 
     const notice = await createTeamNoticeProvider(deps)(B)
 
-    expect(notice).toContain('Alice: edited src/a.ts')
+    expect(notice).toContain('update for the team')
     expect(status).not.toHaveBeenCalled()
   })
 
@@ -501,7 +498,11 @@ describe('team coordination', () => {
   })
 
   test('a child session gets one startup team-context entry and the cursor advances', async () => {
-    const { deps } = createDeps({ statuses: { [A]: { type: 'busy' } } })
+    const { deps, status } = createDeps({
+      statusImpl: async () => {
+        throw new Error('status boom')
+      },
+    })
     const beforeHook = createTeamToolBeforeHook(deps)
     const afterHook = createTeamToolAfterHook(deps)
     await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
@@ -523,10 +524,11 @@ describe('team coordination', () => {
     expect(puts).toHaveLength(1)
     expect(puts[0]!.key).toBe(TEAM_INSTRUCTION_KEY)
     expect(puts[0]!.value).toContain('<team-context>')
-    expect(puts[0]!.value).toContain('Files edited by active siblings:')
-    expect(puts[0]!.value).toContain('- Alice: edited src/a.ts')
+    expect(puts[0]!.value).not.toContain('Files edited by active siblings:')
+    expect(puts[0]!.value).not.toContain('- Alice: edited src/a.ts')
     expect(puts[0]!.value).toContain('shared finding')
     expect(hasUnseenTeamEvents(ROOT, B)).toBe(false)
+    expect(status).not.toHaveBeenCalled()
 
     await sync(B, entries)
 
@@ -565,5 +567,146 @@ describe('team coordination', () => {
 
     expect(puts).toHaveLength(0)
     expect(hasTeamContextSeeded(B)).toBe(true)
+  })
+
+  test('a root session read before a child edit produces no stale-read notice for root', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    postNote(ROOT, ROOT, 'seed the team')
+
+    await beforeHook(
+      input('read', ROOT, { path: 'src/a.ts' }, 'read_root'),
+      { args: { path: 'src/a.ts' } },
+    )
+    await afterHook(afterInput('read', ROOT, { path: 'src/a.ts' }, 'read_root'))
+    await beforeHook(
+      input('edit', A, { path: 'src/a.ts' }, 'edit_a'),
+      { args: { path: 'src/a.ts' } },
+    )
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'edit_a'))
+
+    expect(await createTeamNoticeProvider(deps)(ROOT)).toBeNull()
+    await expect(
+      beforeHook(
+        input('edit', ROOT, { path: 'src/a.ts' }, 'edit_root'),
+        { args: { path: 'src/a.ts' } },
+      ),
+    ).resolves.toBeUndefined()
+  })
+
+  test('files outside the workspace are ignored while files inside are tracked', async () => {
+    const outsideDir = mkdtempSync(join(tmpdir(), 'forge-team-outside-'))
+    try {
+      const { deps } = createDeps()
+      const beforeHook = createTeamToolBeforeHook(deps)
+      const afterHook = createTeamToolAfterHook(deps)
+      const outsideFile = join(outsideDir, 'outside.ts')
+
+      await afterHook(afterInput('read', B, { path: outsideFile }, 'read_b_out'))
+      await afterHook(afterInput('read', B, { path: '../outside.ts' }, 'read_b_rel'))
+      await beforeHook(
+        input('edit', A, { path: outsideFile }, 'edit_a_out'),
+        { args: { path: outsideFile } },
+      )
+      await afterHook(afterInput('edit', A, { path: outsideFile }, 'edit_a_out'))
+      await beforeHook(
+        input('edit', A, { path: '../outside.ts' }, 'edit_a_rel'),
+        { args: { path: '../outside.ts' } },
+      )
+      await afterHook(afterInput('edit', A, { path: '../outside.ts' }, 'edit_a_rel'))
+
+      await expect(
+        beforeHook(
+          input('edit', B, { path: outsideFile }, 'edit_b_out'),
+          { args: { path: outsideFile } },
+        ),
+      ).resolves.toBeUndefined()
+      await expect(
+        beforeHook(
+          input('edit', B, { path: '../outside.ts' }, 'edit_b_rel'),
+          { args: { path: '../outside.ts' } },
+        ),
+      ).resolves.toBeUndefined()
+      expect(readTeamBoard({ teamID: ROOT, isLive: () => true })).not.toContain('outside.ts')
+      expect(await createTeamNoticeProvider(deps)(B)).toBeNull()
+
+      await beforeHook(
+        input('edit', A, { path: 'src/a.ts' }, 'edit_a_in'),
+        { args: { path: 'src/a.ts' } },
+      )
+      await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'edit_a_in'))
+      expect(readTeamBoard({ teamID: ROOT, isLive: () => true })).toContain('src/a.ts')
+
+      await createTeamEventHook(deps)({
+        event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } },
+      })
+      const board = readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })
+      expect(board).toContain('src/a.ts')
+      expect(board).not.toContain('outside.ts')
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true })
+    }
+  })
+
+  test('extractCompletedHeadline picks substantive lines over boilerplate headings', () => {
+    const files = ['src/a.ts']
+    expect(
+      extractCompletedHeadline(
+        'Files changed:\n- src/a.ts\n\nBehavior implemented:\nUpdated the parser.',
+        files,
+      ),
+    ).toBe('Updated the parser.')
+    expect(
+      extractCompletedHeadline(
+        '**Files changed**\n- src/a.ts\n\n**Behavior implemented**\nFixed the hook.',
+        files,
+      ),
+    ).toBe('Fixed the hook.')
+    expect(
+      extractCompletedHeadline('Implemented:\n\n- Added the workspace filter', files),
+    ).toBe('Added the workspace filter')
+    expect(
+      extractCompletedHeadline('Done.\n\n- **Changed:** removed the spam line', files),
+    ).toBe('Changed: removed the spam line')
+    expect(
+      extractCompletedHeadline('Follow-up complete.\n\nFix: corrected the headline', files),
+    ).toBe('Fix: corrected the headline')
+    expect(
+      extractCompletedHeadline(
+        'Files changed:\n- src/a.ts\n\nBehavior implemented:',
+        files,
+      ),
+    ).toBe('Edited src/a.ts')
+    expect(extractCompletedHeadline('Files changed:\n\nValidation:\n', [])).toBe('Completed')
+  })
+
+  test('the idle event hook posts the smart completed headline', async () => {
+    const messages: Record<string, SessionMessage[]> = {
+      [A]: [
+        {
+          info: { role: 'assistant', time: { created: 0 } },
+          parts: [
+            {
+              type: 'text',
+              text: 'Files changed:\n- src/a.ts\n\nBehavior implemented:\nAdded workspace filtering.',
+            },
+          ],
+        },
+      ],
+    }
+    const { deps } = createDeps({ messages })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
+
+    await createTeamEventHook(deps)({
+      event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } },
+    })
+
+    const board = readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })
+    expect(board).toContain('Added workspace filtering.')
+    expect(board).not.toContain('Files changed:')
   })
 })

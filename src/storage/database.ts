@@ -3,7 +3,7 @@ import { mkdirSync, existsSync } from 'fs'
 import { z } from 'zod'
 import { openSqliteWithIntegrityGuard } from './sqlite-open'
 import { migrations } from './migrations'
-import { sweepExpiredLoops } from './sweep'
+import { sweepExpiredLoops, sweepExpiredTeamEntries } from './sweep'
 import { resolveForgeDbPath } from '../utils/opencode-paths'
 
 export {
@@ -95,6 +95,7 @@ export function openForgeDatabase(dbPath: string, options?: ForgeDatabaseOptions
 
   const ttlMs = options?.completedLoopTtlMs ?? DEFAULT_COMPLETED_LOOP_TTL_MS
   sweepExpiredLoops(db, ttlMs)
+  sweepExpiredTeamEntries(db, ttlMs)
 
   return db
 }
