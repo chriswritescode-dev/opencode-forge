@@ -712,7 +712,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
   const planAmendmentsRepo = createPlanAmendmentsRepo(db)
   const loopAttemptsRepo = createLoopAttemptsRepo(db)
   const teamBoardRepo = createTeamBoardRepo(db)
-  const unregisterTeamBoardRepo = registerTeamBoardRepo(teamBoardRepo)
+  const unregisterTeamBoardRepo = registerTeamBoardRepo(teamBoardRepo, logger)
 
   const notifyLoopChange = createLoopChangeNotifier({
     directory,

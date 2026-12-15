@@ -1,5 +1,7 @@
 import type { ForgeClient, Session, SessionStatusEntry } from '../client/port'
 import type { TeamBoardRepo } from '../storage/repos/team-board-repo'
+import type { Logger } from '../types'
+import { errorMessage } from '../utils/error-message'
 import { LRUCache } from '../utils/lru-cache'
 import { processShared } from '../utils/process-shared'
 import { MAX_SESSION_ANCESTOR_DEPTH } from '../utils/session-ancestry'
@@ -97,6 +99,12 @@ export interface Team {
   nextEntryId: number
   nextSeq: number
   cursors: Map<string, number>
+  hydrated: boolean
+}
+
+export interface TeamBoardRepoBinding {
+  repo: TeamBoardRepo
+  logger?: Logger
 }
 
 export interface TeamBoardStore {
@@ -104,7 +112,8 @@ export interface TeamBoardStore {
   teams: LRUCache<Team>
   seededContexts: LRUCache<true>
   pendingReadRevs: LRUCache<Map<string, number>>
-  repos: TeamBoardRepo[]
+  emptyTeams: LRUCache<true>
+  repos: TeamBoardRepoBinding[]
 }
 
 const MAX_TEAM_EVENTS = 100
@@ -126,22 +135,30 @@ const store = processShared('team-board.v7', () => ({
   teams: new LRUCache<Team>(200),
   seededContexts: new LRUCache<true>(1000),
   pendingReadRevs: new LRUCache<Map<string, number>>(1000),
+  emptyTeams: new LRUCache<true>(1000),
   repos: [],
 }))
 
-export function registerTeamBoardRepo(repo: TeamBoardRepo): () => void {
-  store.repos.push(repo)
+export function registerTeamBoardRepo(repo: TeamBoardRepo, logger?: Logger): () => void {
+  const binding: TeamBoardRepoBinding = { repo, logger }
+  store.repos.push(binding)
+  store.emptyTeams.clear()
   let disposed = false
   return () => {
     if (disposed) return
     disposed = true
-    const index = store.repos.indexOf(repo)
+    const index = store.repos.indexOf(binding)
     if (index !== -1) store.repos.splice(index, 1)
+    store.emptyTeams.clear()
   }
 }
 
-function activeRepo(): TeamBoardRepo | undefined {
+function activeRepoBinding(): TeamBoardRepoBinding | undefined {
   return store.repos[store.repos.length - 1]
+}
+
+function logRepoError(operation: string, teamID: string, reason: string, logger?: Logger): void {
+  logger?.error(`[team] ${operation} failed for team ${teamID}: ${reason}`)
 }
 
 export function resetTeamBoard(): void {
@@ -149,6 +166,7 @@ export function resetTeamBoard(): void {
   store.teams.clear()
   store.seededContexts.clear()
   store.pendingReadRevs.clear()
+  store.emptyTeams.clear()
   store.repos.length = 0
 }
 
@@ -234,7 +252,7 @@ export function hasTeam(teamID: string): boolean {
   return hydrateTeamIfPersisted(teamID) !== undefined
 }
 
-function createEmptyTeam(): Team {
+function createEmptyTeam(hydrated: boolean): Team {
   return {
     fileHistory: new LRUCache<TeamFileHistory>(MAX_FILE_HISTORIES_PER_TEAM),
     reads: new Map(),
@@ -246,20 +264,14 @@ function createEmptyTeam(): Team {
     nextEntryId: 1,
     nextSeq: 1,
     cursors: new Map(),
+    hydrated,
   }
 }
 
-function hydrateTeamIfPersisted(teamID: string): Team | undefined {
-  const existing = store.teams.get(teamID)
-  if (existing !== undefined) return existing
-  let records: ReturnType<TeamBoardRepo['listEntries']>
-  try {
-    records = activeRepo()?.listEntries(teamID) ?? []
-  } catch {
-    return undefined
-  }
-  if (records.length === 0) return undefined
-  const team = createEmptyTeam()
+function populateTeamEntries(
+  team: Team,
+  records: ReturnType<TeamBoardRepo['listEntries']>,
+): void {
   let maxId = 0
   for (const record of records) {
     const entry: TeamEntry = {
@@ -278,14 +290,72 @@ function hydrateTeamIfPersisted(teamID: string): Team | undefined {
     if (entry.id > maxId) maxId = entry.id
   }
   team.nextEntryId = Math.max(maxId + 1, 1)
+}
+
+function tryHydrateTeamEntries(teamID: string, team: Team): boolean {
+  if (team.hydrated) return true
+  const binding = activeRepoBinding()
+  if (!binding) {
+    team.hydrated = true
+    return true
+  }
+  let records: ReturnType<TeamBoardRepo['listEntries']>
+  try {
+    records = binding.repo.listEntries(teamID)
+  } catch (err) {
+    logRepoError('listEntries', teamID, errorMessage(err), binding.logger)
+    return false
+  }
+  populateTeamEntries(team, records)
+  team.hydrated = true
+  store.emptyTeams.delete(teamID)
+  return true
+}
+
+function hydrateTeamIfPersisted(teamID: string): Team | undefined {
+  const existing = store.teams.get(teamID)
+  if (existing !== undefined) {
+    if (!existing.hydrated) tryHydrateTeamEntries(teamID, existing)
+    return existing
+  }
+  if (store.emptyTeams.get(teamID) === true) return undefined
+  const binding = activeRepoBinding()
+  if (!binding) return undefined
+  let records: ReturnType<TeamBoardRepo['listEntries']>
+  try {
+    records = binding.repo.listEntries(teamID)
+  } catch (err) {
+    logRepoError('listEntries', teamID, errorMessage(err), binding.logger)
+    return undefined
+  }
+  if (records.length === 0) {
+    store.emptyTeams.set(teamID, true)
+    return undefined
+  }
+  const team = createEmptyTeam(true)
+  populateTeamEntries(team, records)
   store.teams.set(teamID, team)
   return team
 }
 
 function getOrCreateTeam(teamID: string): Team {
-  const existing = hydrateTeamIfPersisted(teamID)
+  const existing = store.teams.get(teamID)
   if (existing !== undefined) return existing
-  const team = createEmptyTeam()
+  if (store.emptyTeams.get(teamID) === true || activeRepoBinding() === undefined) {
+    store.emptyTeams.delete(teamID)
+    const team = createEmptyTeam(true)
+    store.teams.set(teamID, team)
+    return team
+  }
+  const hydrated = hydrateTeamIfPersisted(teamID)
+  if (hydrated !== undefined) return hydrated
+  if (store.emptyTeams.get(teamID) === true) {
+    store.emptyTeams.delete(teamID)
+    const team = createEmptyTeam(true)
+    store.teams.set(teamID, team)
+    return team
+  }
+  const team = createEmptyTeam(false)
   store.teams.set(teamID, team)
   return team
 }
@@ -571,7 +641,13 @@ export function postNote(
   text: string,
   options?: PostNoteOptions,
 ): TeamEntry {
-  const team = getOrCreateTeam(teamID)
+  const existingTeam = store.teams.get(teamID)
+  const team = existingTeam ?? getOrCreateTeam(teamID)
+  if (!team.hydrated) {
+    if (existingTeam === undefined || !tryHydrateTeamEntries(teamID, team)) {
+      throw new Error(`Failed to load team board for ${teamID}`)
+    }
+  }
   const cleanText = toSingleLine(text).slice(0, TEAM_ENTRY_TEXT_MAX_LENGTH)
   const kind = sanitizeKind(options?.kind ?? 'note')
   const details = options?.details !== undefined ? sanitizeDetails(options.details) : undefined
@@ -628,9 +704,14 @@ export function postNote(
       team.entriesByKey.delete(evicted.key)
     }
   }
-  try {
-    activeRepo()?.upsertEntry(teamID, entry, MAX_TEAM_ENTRIES)
-  } catch {}
+  const binding = activeRepoBinding()
+  if (binding !== undefined) {
+    try {
+      binding.repo.upsertEntry(teamID, entry, MAX_TEAM_ENTRIES)
+    } catch (err) {
+      logRepoError('upsertEntry', teamID, errorMessage(err), binding.logger)
+    }
+  }
   const noteEvent: Omit<TeamEvent, 'seq' | 'at'> = {
     sessionID,
     kind: 'note',
@@ -1023,7 +1104,13 @@ export function forgetTeamSession(sessionID: string): void {
   }
   store.members.delete(sessionID)
   store.teams.delete(sessionID)
-  try {
-    activeRepo()?.deleteTeam(sessionID)
-  } catch {}
+  store.emptyTeams.delete(sessionID)
+  const binding = activeRepoBinding()
+  if (binding !== undefined) {
+    try {
+      binding.repo.deleteTeam(sessionID)
+    } catch (err) {
+      logRepoError('deleteTeam', sessionID, errorMessage(err), binding.logger)
+    }
+  }
 }

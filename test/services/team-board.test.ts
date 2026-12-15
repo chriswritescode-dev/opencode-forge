@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { Session } from '../../src/client/port'
-import { createTeamBoardRepo } from '../../src/storage/repos/team-board-repo'
+import {
+  createTeamBoardRepo,
+  type TeamBoardEntryRecord,
+} from '../../src/storage/repos/team-board-repo'
 import { createFakeForgeClient } from '../helpers/fake-client'
+import { createMockLogger } from '../helpers/logger'
 import { createTestDb } from '../helpers/test-db'
 import { processShared } from '../../src/utils/process-shared'
 import {
@@ -1450,6 +1454,158 @@ describe('team-board startup context', () => {
     } finally {
       dispose()
       testDb.cleanup()
+    }
+  })
+})
+
+describe('team-board persistence resilience', () => {
+  beforeEach(() => {
+    resetTeamBoard()
+  })
+
+  test('caches empty lookups and invalidates on team creation and repo registration', () => {
+    const listEntries = vi.fn((): TeamBoardEntryRecord[] => [])
+    const dispose = registerTeamBoardRepo({
+      listEntries,
+      upsertEntry: vi.fn(),
+      deleteTeam: vi.fn(),
+    })
+    try {
+      expect(hasTeam('solo')).toBe(false)
+      expect(hasTeam('solo')).toBe(false)
+      expect(listEntries).toHaveBeenCalledTimes(1)
+
+      const secondListEntries = vi.fn((): TeamBoardEntryRecord[] => [])
+      const disposeSecond = registerTeamBoardRepo({
+        listEntries: secondListEntries,
+        upsertEntry: vi.fn(),
+        deleteTeam: vi.fn(),
+      })
+      expect(hasTeam('solo')).toBe(false)
+      expect(secondListEntries).toHaveBeenCalledTimes(1)
+      disposeSecond()
+
+      expect(hasTeam('solo')).toBe(false)
+      expect(listEntries).toHaveBeenCalledTimes(2)
+      expect(boardStore().emptyTeams.has('solo')).toBe(true)
+
+      postNote('solo', 'a', 'hello')
+      expect(boardStore().emptyTeams.has('solo')).toBe(false)
+      boardStore().teams.clear()
+      expect(hasTeam('solo')).toBe(false)
+      expect(listEntries).toHaveBeenCalledTimes(3)
+    } finally {
+      dispose()
+    }
+  })
+
+  test('failed hydration keeps edits in memory and refuses to overwrite persisted entries', () => {
+    let failing = true
+    const persisted: TeamBoardEntryRecord[] = [
+      { id: 1, at: 1000, sessionID: 'a', kind: 'note', text: 'persisted' },
+    ]
+    const upsertEntry = vi.fn()
+    const listEntries = vi.fn((): TeamBoardEntryRecord[] => {
+      if (failing) throw new Error('database is locked')
+      return persisted.map((record) => ({ ...record }))
+    })
+    const dispose = registerTeamBoardRepo(
+      {
+        listEntries,
+        upsertEntry,
+        deleteTeam: vi.fn(),
+      },
+      createMockLogger(),
+    )
+    try {
+      expect(() => postNote('root', 'b', 'blocked')).toThrow('Failed to load team board for root')
+      expect(upsertEntry).not.toHaveBeenCalled()
+      expect(boardStore().emptyTeams.has('root')).toBe(false)
+
+      recordFileEdits('root', 'a', [fileA])
+      const team = boardStore().teams.get('root')!
+      expect(team.hydrated).toBe(false)
+      expect(team.fileHistory.get(fileA.key)?.rev).toBe(1)
+      expect(boardStore().emptyTeams.has('root')).toBe(false)
+
+      failing = false
+      const recovered = postNote('root', 'b', 'after recovery')
+      expect(recovered.id).toBe(2)
+      expect(team.hydrated).toBe(true)
+      expect(team.entries.map((entry) => [entry.id, entry.text])).toEqual([
+        [1, 'persisted'],
+        [2, 'after recovery'],
+      ])
+      expect(upsertEntry).toHaveBeenCalledTimes(1)
+      expect(upsertEntry).toHaveBeenCalledWith(
+        'root',
+        expect.objectContaining({ id: 2, text: 'after recovery' }),
+        expect.any(Number),
+      )
+    } finally {
+      dispose()
+    }
+  })
+
+  test('logs repo failures instead of swallowing them', () => {
+    const listLogger = createMockLogger()
+    const disposeList = registerTeamBoardRepo(
+      {
+        listEntries: vi.fn((): TeamBoardEntryRecord[] => {
+          throw new Error('locked')
+        }),
+        upsertEntry: vi.fn(),
+        deleteTeam: vi.fn(),
+      },
+      listLogger,
+    )
+    try {
+      expect(hasTeam('root')).toBe(false)
+      expect(listLogger.error).toHaveBeenCalledWith(
+        '[team] listEntries failed for team root: locked',
+      )
+    } finally {
+      disposeList()
+    }
+
+    const upsertLogger = createMockLogger()
+    const disposeUpsert = registerTeamBoardRepo(
+      {
+        listEntries: vi.fn((): TeamBoardEntryRecord[] => []),
+        upsertEntry: vi.fn(() => {
+          throw new Error('disk full')
+        }),
+        deleteTeam: vi.fn(),
+      },
+      upsertLogger,
+    )
+    try {
+      postNote('root', 'a', 'hello')
+      expect(upsertLogger.error).toHaveBeenCalledWith(
+        '[team] upsertEntry failed for team root: disk full',
+      )
+    } finally {
+      disposeUpsert()
+    }
+
+    const deleteLogger = createMockLogger()
+    const disposeDelete = registerTeamBoardRepo(
+      {
+        listEntries: vi.fn((): TeamBoardEntryRecord[] => []),
+        upsertEntry: vi.fn(),
+        deleteTeam: vi.fn(() => {
+          throw new Error('busy')
+        }),
+      },
+      deleteLogger,
+    )
+    try {
+      forgetTeamSession('root')
+      expect(deleteLogger.error).toHaveBeenCalledWith(
+        '[team] deleteTeam failed for team root: busy',
+      )
+    } finally {
+      disposeDelete()
     }
   })
 })
