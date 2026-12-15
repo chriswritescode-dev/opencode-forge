@@ -8,6 +8,7 @@
 - `tsc` is TypeScript 7 (native, devDependency alias `typescript-7`). The `typescript` package is an alias for `@typescript/typescript6` because typedoc needs the JavaScript compiler API, which TypeScript 7.0 does not ship; keep both aliases until typedoc supports 7.
 - `pnpm typecheck` covers `src/`, not tests or scripts. Oxlint also ignores tests.
 - Test fixtures come from `test/helpers/`: test databases from `createTestDb` in `test/helpers/test-db.ts` (real migrations; never hand-write `CREATE TABLE` outside `test/storage-migrations.test.ts` and `test/scripts/cleanup-loop.test.ts`), loggers from `test/helpers/logger.ts`, loop state/runtime/execution fixtures from `test/helpers/loop-fixtures.ts`, loop handoff payloads and recording from `test/helpers/loop-handoff.ts`, ForgeClients from `test/helpers/fake-client.ts`.
+- Never invoke `opencode service` (`start`, `stop`, `set`), `opencode serve --service`, or any `opencode` CLI subcommand without `--standalone` or `--server <url>` during tests or verification: they collide with the host's managed OpenCode server on default port 49374 and disrupt running sessions. Always run isolated multi-location tests against `opencode serve --hostname 127.0.0.1 --port <freePort>` with `--server http://127.0.0.1:<freePort>` (or `--standalone`).
 
 ## Package surfaces
 

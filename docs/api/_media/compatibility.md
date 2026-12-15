@@ -266,14 +266,14 @@ Two locations in one server:
 
 ```bash
 cd "$PROBE/ev/proj"
-$BIN service set port 49911     # non-default so no other service collides
-$BIN service start
+OPENCODE_PASSWORD=probe $BIN serve --hostname 127.0.0.1 --port 49911 >/dev/null 2>&1 &
+SERVE_PID=$!
 git worktree add ../wt -q
 : > "$PROBE/ev/events.log"      # analyse only the two-location run
-$BIN run --model stub/m "ping host"
+OPENCODE_PASSWORD=probe $BIN run --server http://127.0.0.1:49911 --model stub/m "ping host"
 cd "$PROBE/ev/wt"
-$BIN run --model stub/m "ping wt"
-$BIN service stop
+OPENCODE_PASSWORD=probe $BIN run --server http://127.0.0.1:49911 --model stub/m "ping wt"
+kill "$SERVE_PID"
 kill "$(cat "$PROBE/ev/stub.pid")"
 ```
 
