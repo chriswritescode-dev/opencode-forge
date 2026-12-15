@@ -1604,6 +1604,12 @@ describe('team-board persistence resilience', () => {
           [3, null, 'local unkeyed'],
           [4, null, 'after attach'],
         ])
+        const events = takeTeamEvents({ teamID: 'root', sessionID: 'c', isLive: () => true, since: 0 })
+        expect(events.map((event) => [event.entryId, event.text])).toEqual([
+          [3, 'local unkeyed'],
+          [2, 'local updated keyed'],
+          [4, 'after attach'],
+        ])
       } finally {
         dispose()
       }

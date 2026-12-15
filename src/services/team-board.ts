@@ -296,6 +296,7 @@ function populateTeamEntries(
   team.nextEntryId = Math.max(maxId + 1, 1)
 
   const toPersist: TeamEntry[] = []
+  const remappedIds = new Map<number, number>()
   for (const local of localEntries) {
     const existingId = local.key !== undefined ? team.entriesByKey.get(local.key) : undefined
     if (existingId !== undefined) {
@@ -306,6 +307,7 @@ function populateTeamEntries(
         team.entries.splice(existingIndex, 1)
         team.entries.push(merged)
         toPersist.push(merged)
+        if (local.id !== existing.id) remappedIds.set(local.id, existing.id)
       }
       continue
     }
@@ -315,7 +317,18 @@ function populateTeamEntries(
     team.entries.push(reassigned)
     if (reassigned.key !== undefined) team.entriesByKey.set(reassigned.key, reassigned.id)
     toPersist.push(reassigned)
+    if (local.id !== assignedId) remappedIds.set(local.id, assignedId)
   }
+
+  if (remappedIds.size > 0) {
+    for (const event of team.events) {
+      if (event.entryId === undefined) continue
+      const mapped = remappedIds.get(event.entryId)
+      if (mapped !== undefined) event.entryId = mapped
+    }
+  }
+
+  team.entries.sort((a, b) => (a.at !== b.at ? a.at - b.at : a.id - b.id))
 
   while (team.entries.length > MAX_TEAM_ENTRIES) {
     const evicted = team.entries.shift()
