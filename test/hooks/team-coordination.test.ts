@@ -4,7 +4,6 @@ import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { Session, SessionMessage, SessionStatus } from '../../src/client/port'
 import { FORGE_EVENT_TYPES } from '../../src/host/v2-events'
-import { resolveToolPath } from '../../src/hooks/sandbox-tools'
 import {
   createTeamEventHook,
   createTeamInstructionsSync,
@@ -15,14 +14,12 @@ import {
 } from '../../src/hooks/team-coordination'
 import type { ToolArgs } from '../../src/hooks/tool-hook-types'
 import {
-  foreignClaimOwners,
   hasTeam,
   hasTeamContextSeeded,
   hasUnseenTeamEvents,
   markTeamContextSeeded,
   postNote,
   readTeamBoard,
-  releaseFailedClaims,
   resetTeamBoard,
 } from '../../src/services/team-board'
 import { createFakeForgeClient } from '../helpers/fake-client'
@@ -91,142 +88,127 @@ describe('team coordination', () => {
     return { deps: { client, logger, getSessionDirectory }, get, status, messages, logger }
   }
 
-  function input(tool: string, sessionID: string, args: ToolArgs) {
-    return { tool, sessionID, callID: 'call_1' }
+  function input(tool: string, sessionID: string, args: ToolArgs, callID = 'call_1') {
+    return { tool, sessionID, callID }
   }
 
-  function afterInput(tool: string, sessionID: string, args: ToolArgs) {
-    return { tool, sessionID, callID: 'call_1', args }
+  function afterInput(tool: string, sessionID: string, args: ToolArgs, callID = 'call_1') {
+    return { tool, sessionID, callID, args }
   }
 
-  function key(path: string): string {
-    return resolveToolPath(path, directory)
-  }
-
-  test('a root session edit claims nothing and never throws', async () => {
+  test('a root session edit without a team does nothing', async () => {
     const { deps } = createDeps()
-    const hook = createTeamToolBeforeHook(deps)
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
 
     await expect(
-      hook(input('edit', ROOT, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
+      beforeHook(input('edit', ROOT, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
     ).resolves.toBeUndefined()
+    await afterHook(afterInput('edit', ROOT, { path: 'src/a.ts' }))
 
-    expect(foreignClaimOwners(ROOT, A, [key('src/a.ts')])).toEqual([])
+    expect(hasTeam(ROOT)).toBe(false)
   })
 
-  test('a non-edit tool is ignored', async () => {
+  test('a root session edit never throws a stale-read refusal', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    postNote(ROOT, A, 'seed the team')
+    await afterHook(afterInput('read', ROOT, { path: 'src/a.ts' }))
+    await afterHook(afterInput('edit', B, { path: 'src/a.ts' }))
+
+    await expect(
+      beforeHook(input('edit', ROOT, { path: 'src/a.ts' }, 'call_root'), { args: { path: 'src/a.ts' } }),
+    ).resolves.toBeUndefined()
+  })
+
+  test('a non-file tool is ignored by the before-hook', async () => {
     const { deps, get } = createDeps()
     const hook = createTeamToolBeforeHook(deps)
 
     await expect(
-      hook(input('read', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
+      hook(input('grep', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
     ).resolves.toBeUndefined()
 
     expect(get).not.toHaveBeenCalled()
   })
 
-  test('child B is refused when a live sibling already claimed the file', async () => {
+  test('a sibling edit during an in-flight read is detected as a stale read', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+
+    await beforeHook(
+      input('read', B, { path: 'src/a.ts' }, 'read_b'),
+      { args: { path: 'src/a.ts' } },
+    )
+    await beforeHook(
+      input('edit', A, { path: 'src/a.ts' }, 'edit_a'),
+      { args: { path: 'src/a.ts' } },
+    )
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'edit_a'))
+    await afterHook(afterInput('read', B, { path: 'src/a.ts' }, 'read_b'))
+
+    const notice = await createTeamNoticeProvider(deps)(B)
+
+    expect(notice).toContain('src/a.ts was edited by Alice since you read it')
+    await expect(
+      beforeHook(
+        input('edit', B, { path: 'src/a.ts' }, 'edit_b'),
+        { args: { path: 'src/a.ts' } },
+      ),
+    ).rejects.toThrow('Refusing to edit src/a.ts: edited by Alice since you last read it')
+  })
+
+  test('child B is not blocked while child A edits and gets a stale-read refusal after A completes', async () => {
     const { deps } = createDeps({ statuses: { [A]: { type: 'busy' } } })
-    const hook = createTeamToolBeforeHook(deps)
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
 
-    await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-
-    const refusal = hook(input('edit', B, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-    await expect(refusal).rejects.toThrow(/Alice is editing it/)
-    await expect(refusal).rejects.toThrow(/src\/a\.ts/)
-    await expect(refusal).rejects.toThrow(/a later <team-activity> block will say when it is free/)
-  })
-
-  test('the same conflict is detected for a relative and an absolute path', async () => {
-    const { deps } = createDeps({ statuses: { [A]: { type: 'busy' } } })
-    const hook = createTeamToolBeforeHook(deps)
-
-    await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-
-    const absolute = join(directory, 'src/a.ts')
+    await beforeHook(
+      input('edit', A, { path: 'src/a.ts' }, 'call_a'),
+      { args: { path: 'src/a.ts' } },
+    )
     await expect(
-      hook(input('edit', B, { path: absolute }), { args: { path: absolute } }),
-    ).rejects.toThrow(/Alice is editing it/)
-  })
-
-  test('child B succeeds when the sibling is idle or has no status entry', async () => {
-    for (const statuses of [{ [A]: { type: 'idle' as const } }, {}] as SessionStatus[]) {
-      resetTeamBoard()
-      const { deps } = createDeps({ statuses })
-      const hook = createTeamToolBeforeHook(deps)
-
-      await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-      await expect(
-        hook(input('edit', B, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
-      ).resolves.toBeUndefined()
-
-      expect(foreignClaimOwners(ROOT, A, [key('src/a.ts')])).toEqual([B])
-    }
-  })
-
-  test('session status is not fetched when there is no foreign claim', async () => {
-    const { deps, status } = createDeps()
-    const hook = createTeamToolBeforeHook(deps)
-
-    await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-
-    expect(status).not.toHaveBeenCalled()
-  })
-
-  test('a failing status lookup refuses the edit with the normal conflict message', async () => {
-    const { deps, logger } = createDeps({
-      statusImpl: async () => {
-        throw new Error('status boom')
-      },
-    })
-    const hook = createTeamToolBeforeHook(deps)
-
-    await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-
-    await expect(
-      hook(input('edit', B, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
-    ).rejects.toThrow(/Refusing to edit src\/a\.ts: Alice is editing it/)
-    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('[team] status lookup failed'))
-  })
-
-  test('a relative path resolves against the freshly returned session directory', async () => {
-    const moved = mkdtempSync(join(tmpdir(), 'forge-team-moved-'))
-    try {
-      let current = directory
-      const { deps } = createDeps({ getSessionDirectory: async () => current })
-      const hook = createTeamToolBeforeHook(deps)
-
-      await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-      expect(foreignClaimOwners(ROOT, B, [key('src/a.ts')])).toEqual([A])
-
-      current = moved
-      await hook(input('edit', B, { path: 'src/b.ts' }), { args: { path: 'src/b.ts' } })
-
-      expect(foreignClaimOwners(ROOT, A, [resolveToolPath('src/b.ts', moved)])).toEqual([B])
-      expect(foreignClaimOwners(ROOT, A, [key('src/b.ts')])).toEqual([])
-    } finally {
-      rmSync(moved, { recursive: true, force: true })
-    }
-  })
-
-  test('the hook claims nothing when the session directory cannot be resolved', async () => {
-    const { deps, logger } = createDeps({ getSessionDirectory: async () => null })
-    const hook = createTeamToolBeforeHook(deps)
-
-    await expect(
-      hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
+      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
     ).resolves.toBeUndefined()
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'call_a'))
 
-    expect(foreignClaimOwners(ROOT, B, [key('src/a.ts')])).toEqual([])
-    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining('[team]'))
+    await expect(
+      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
+    ).rejects.toThrow(
+      'Refusing to edit src/a.ts: edited by Alice since you last read it. Re-read the file (or the section you are editing) and retry — the file is not locked.',
+    )
+
+    await afterHook(afterInput('read', B, { path: 'src/a.ts' }, 'read_b'))
+    await expect(
+      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
+    ).resolves.toBeUndefined()
+    await afterHook(afterInput('edit', B, { path: 'src/a.ts' }, 'call_b'))
   })
 
-  test('a patch whose second file is claimed by a live sibling throws and claims neither', async () => {
-    const { deps } = createDeps({ statuses: { [A]: { type: 'busy' } } })
-    const hook = createTeamToolBeforeHook(deps)
+  test('relative and absolute paths resolve to the same file for stale reads', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    const absolute = join(directory, 'src/a.ts')
 
-    await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    await afterHook(afterInput('read', B, { path: 'src/a.ts' }))
+    await beforeHook(
+      input('edit', A, { path: absolute }, 'call_a'),
+      { args: { path: absolute } },
+    )
+    await afterHook(afterInput('edit', A, { path: absolute }, 'call_a'))
 
+    await expect(
+      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
+    ).rejects.toThrow('Refusing to edit src/a.ts: edited by Alice since you last read it')
+  })
+
+  test('a multi-file patch with a stale file throws without modifying state', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
     const patchText = [
       '*** Begin Patch',
       '*** Update File: src/b.ts',
@@ -235,44 +217,67 @@ describe('team coordination', () => {
       '*** End Patch',
     ].join('\n')
 
-    await expect(
-      hook(input('patch', B, { patchText }), { args: { patchText } }),
-    ).rejects.toThrow(/Refusing to patch src\/a\.ts: Alice is editing it/)
+    await afterHook(afterInput('read', B, { path: 'src/a.ts' }))
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
 
-    expect(foreignClaimOwners(ROOT, B, [key('src/b.ts')])).toEqual([])
-    expect(foreignClaimOwners(ROOT, A, [key('src/b.ts')])).toEqual([])
+    await expect(
+      beforeHook(input('patch', B, { patchText }, 'call_patch'), { args: { patchText } }),
+    ).rejects.toThrow(/Refusing to patch src\/a\.ts: edited by Alice/)
+
+    expect(readTeamBoard({ teamID: ROOT, isLive: () => true })).not.toContain('Bob')
+
+    await expect(
+      beforeHook(
+        input('edit', A, { path: 'src/b.ts' }, 'call_a_b'),
+        { args: { path: 'src/b.ts' } },
+      ),
+    ).resolves.toBeUndefined()
+    await afterHook(afterInput('edit', A, { path: 'src/b.ts' }, 'call_a_b'))
+    await expect(
+      beforeHook(
+        input('edit', A, { path: 'src/a.ts' }, 'call_a_a'),
+        { args: { path: 'src/a.ts' } },
+      ),
+    ).resolves.toBeUndefined()
   })
 
-  test('the hook records the claim under the tool call id so a failed call can release it', async () => {
-    const { deps } = createDeps()
-    const hook = createTeamToolBeforeHook(deps)
+  test('the before-hook performs no stale-read check when the session directory cannot be resolved', async () => {
+    let current: string | null = null
+    const { deps, logger } = createDeps({ getSessionDirectory: async () => current })
+    const beforeHook = createTeamToolBeforeHook(deps)
 
-    await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-    expect(foreignClaimOwners(ROOT, B, [key('src/a.ts')])).toEqual([A])
+    await expect(
+      beforeHook(input('edit', A, { path: 'src/a.ts' }, 'call_a'), { args: { path: 'src/a.ts' } }),
+    ).resolves.toBeUndefined()
+    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining('[team]'))
 
-    releaseFailedClaims('call_1')
-
-    expect(foreignClaimOwners(ROOT, B, [key('src/a.ts')])).toEqual([])
-    expect(await createTeamNoticeProvider(deps)(B)).toBeNull()
+    current = directory
+    await expect(
+      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
+    ).resolves.toBeUndefined()
   })
 
   test('the notice provider reports a sibling edit once', async () => {
-    const { deps } = createDeps({ statuses: { [A]: { type: 'busy' } } })
+    const { deps } = createDeps()
     const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
     await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
 
     const provider = createTeamNoticeProvider(deps)
     const notice = await provider(B)
 
     expect(notice).toContain('<team-activity>')
-    expect(notice).toContain('Alice: editing src/a.ts')
+    expect(notice).toContain('Alice: edited src/a.ts')
     expect(await provider(B)).toBeNull()
   })
 
   test('the parent sees notes but not sibling edits', async () => {
-    const { deps } = createDeps({ statuses: { [A]: { type: 'busy' } } })
+    const { deps } = createDeps()
     const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
     await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
     const provider = createTeamNoticeProvider(deps)
 
     expect(await provider(ROOT)).toBeNull()
@@ -281,7 +286,7 @@ describe('team coordination', () => {
     const notice = await provider(ROOT)
 
     expect(notice).toContain('note for the lead')
-    expect(notice).not.toContain('editing')
+    expect(notice).not.toContain('Alice: edited')
   })
 
   test('a child created after a note was posted does not see it, while a sibling created before it does', async () => {
@@ -297,82 +302,43 @@ describe('team coordination', () => {
     expect(await provider(A)).toBeNull()
   })
 
-  test('the notice provider returns null instead of throwing when status fails', async () => {
-    const { deps, logger } = createDeps({ statusImpl: async () => { throw new Error('status boom') } })
-    const beforeHook = createTeamToolBeforeHook(deps)
-    await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-
-    const provider = createTeamNoticeProvider(deps)
-
-    await expect(provider(B)).resolves.toBeNull()
-    expect(logger.debug).toHaveBeenCalled()
-  })
-
-  test('a refused sibling is told when the owner finishes and the owner is told it is waited on', async () => {
-    const busy = createDeps({ statuses: { [A]: { type: 'busy' }, [B]: { type: 'busy' } } })
-    const busyHook = createTeamToolBeforeHook(busy.deps)
-    await busyHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-    await expect(
-      busyHook(input('edit', B, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
-    ).rejects.toThrow(/Alice is editing it/)
-
-    const busyNotice = createTeamNoticeProvider(busy.deps)
-    expect(await busyNotice(A)).toContain('Bob: waiting for src/a.ts, which you are editing')
-    expect(await busyNotice(B)).not.toContain('is free now')
-
-    const idle = createDeps({ statuses: { [A]: { type: 'idle' }, [B]: { type: 'busy' } } })
-    const idleNotice = createTeamNoticeProvider(idle.deps)
-    const freed = await idleNotice(B)
-    expect(freed).toContain('src/a.ts is free now')
-    expect(await idleNotice(B)).toBeNull()
-  })
-
-  test('after the free notice the waiter edit succeeds', async () => {
-    const busy = createDeps({ statuses: { [A]: { type: 'busy' }, [B]: { type: 'busy' } } })
-    const busyHook = createTeamToolBeforeHook(busy.deps)
-    await busyHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
-    await expect(
-      busyHook(input('edit', B, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
-    ).rejects.toThrow(/Alice is editing it/)
-
-    const idle = createDeps({ statuses: { [A]: { type: 'idle' } } })
-    expect(await createTeamNoticeProvider(idle.deps)(B)).toContain('src/a.ts is free now')
-
-    const idleHook = createTeamToolBeforeHook(idle.deps)
-    await expect(
-      idleHook(input('edit', B, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
-    ).resolves.toBeUndefined()
-    expect(foreignClaimOwners(ROOT, A, [key('src/a.ts')])).toEqual([B])
-  })
-
-  test('a nested subagent shares the root team claims of its parent', async () => {
-    const C = 'ses_c'
-    const { deps } = createDeps({
-      statuses: { [A]: { type: 'busy' } },
-      extraSessions: [sessionInfo(directory, C, { title: 'Carol', parentID: A })],
+  test('the notice provider delivers updates without querying session status', async () => {
+    const { deps, status } = createDeps({
+      statusImpl: async () => {
+        throw new Error('status boom')
+      },
     })
-    const hook = createTeamToolBeforeHook(deps)
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
 
-    await hook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    const notice = await createTeamNoticeProvider(deps)(B)
 
-    await expect(
-      hook(input('edit', C, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
-    ).rejects.toThrow(/Alice is editing it/)
-    expect(foreignClaimOwners(ROOT, C, [key('src/a.ts')])).toEqual([A])
+    expect(notice).toContain('Alice: edited src/a.ts')
+    expect(status).not.toHaveBeenCalled()
   })
 
-  test('a sibling edit after a read produces a stale-read notice even when the editor is idle', async () => {
-    const { deps } = createDeps({ statuses: { [A]: { type: 'idle' } } })
+  test('the stale-read notice replaces the duplicate edit line and clears after read', async () => {
+    const { deps } = createDeps()
     const afterHook = createTeamToolAfterHook(deps)
+    const beforeHook = createTeamToolBeforeHook(deps)
     const provider = createTeamNoticeProvider(deps)
 
     await afterHook(afterInput('read', B, { path: 'src/a.ts' }))
     await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
 
     const notice = await provider(B)
+
+    expect(notice).toContain('<team-activity>')
     expect(notice).toContain('src/a.ts was edited by Alice since you read it')
+    expect(notice).not.toContain('Alice: edited src/a.ts')
+    expect(notice?.match(/src\/a\.ts/g)).toHaveLength(1)
 
     await afterHook(afterInput('read', B, { path: 'src/a.ts' }))
+    await expect(
+      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
+    ).resolves.toBeUndefined()
     expect(await provider(B)).toBeNull()
   })
 
@@ -383,6 +349,44 @@ describe('team coordination', () => {
     await afterHook(afterInput('read', ROOT, { path: 'src/a.ts' }))
 
     expect(hasTeam(ROOT)).toBe(false)
+  })
+
+  test('a nested subagent shares the root team and stale-read guard', async () => {
+    const C = 'ses_c'
+    const { deps } = createDeps({
+      extraSessions: [sessionInfo(directory, C, { title: 'Carol', parentID: A })],
+    })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+
+    await afterHook(afterInput('read', A, { path: 'src/a.ts' }))
+    await beforeHook(
+      input('edit', C, { path: 'src/a.ts' }, 'call_c'),
+      { args: { path: 'src/a.ts' } },
+    )
+    await afterHook(afterInput('edit', C, { path: 'src/a.ts' }, 'call_c'))
+
+    await expect(
+      beforeHook(input('edit', A, { path: 'src/a.ts' }, 'call_a'), { args: { path: 'src/a.ts' } }),
+    ).rejects.toThrow(
+      'Refusing to edit src/a.ts: edited by Carol since you last read it',
+    )
+  })
+
+  test('a child session idle posts a completed entry with its edited files', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    await beforeHook(input('edit', A, { path: 'src/a.ts' }, 'call_edit'), { args: { path: 'src/a.ts' } })
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'call_edit'))
+
+    await createTeamEventHook(deps)({
+      event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } },
+    })
+
+    const board = readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })
+    expect(board).toContain('Edited src/a.ts')
+    expect(board).toContain('(files: src/a.ts)')
   })
 
   test('a child session idle publishes a completed entry with headline, files, and details', async () => {
@@ -396,7 +400,9 @@ describe('team coordination', () => {
     }
     const { deps } = createDeps({ messages })
     const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
     await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
 
     const eventHook = createTeamEventHook(deps)
     await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } } })
@@ -431,7 +437,9 @@ describe('team coordination', () => {
     }
     const { deps } = createDeps({ messages })
     const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
     await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
 
     await createTeamEventHook(deps)({
       event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } },
@@ -444,15 +452,17 @@ describe('team coordination', () => {
     expect(board.match(/src\/a\.ts/g)).toHaveLength(1)
   })
 
-  test('a root session idle is ignored', async () => {
+  test('a root session idle posts nothing', async () => {
+    postNote(ROOT, ROOT, 'seed the team')
     const messages: Record<string, SessionMessage[]> = {
       [ROOT]: [{ info: { role: 'assistant', time: { created: 0 } }, parts: [{ type: 'text', text: 'done' }] }],
     }
-    const { deps } = createDeps({ messages })
-    const eventHook = createTeamEventHook(deps)
+    const { deps, messages: fetchMessages } = createDeps({ messages })
 
+    const eventHook = createTeamEventHook(deps)
     await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: ROOT } } })
 
+    expect(fetchMessages).not.toHaveBeenCalled()
     expect(readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })).toContain(
       'No matching team board entries',
     )
@@ -482,8 +492,8 @@ describe('team coordination', () => {
 
   test('session.deleted forgets the session team state', async () => {
     const { deps } = createDeps()
-    const eventHook = createTeamEventHook(deps)
 
+    const eventHook = createTeamEventHook(deps)
     markTeamContextSeeded(A)
     await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionDeleted, properties: { sessionID: A } } })
 
@@ -493,7 +503,9 @@ describe('team coordination', () => {
   test('a child session gets one startup team-context entry and the cursor advances', async () => {
     const { deps } = createDeps({ statuses: { [A]: { type: 'busy' } } })
     const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
     await beforeHook(input('edit', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } })
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
     postNote(ROOT, A, 'shared finding')
     expect(hasUnseenTeamEvents(ROOT, B)).toBe(true)
 
@@ -511,7 +523,8 @@ describe('team coordination', () => {
     expect(puts).toHaveLength(1)
     expect(puts[0]!.key).toBe(TEAM_INSTRUCTION_KEY)
     expect(puts[0]!.value).toContain('<team-context>')
-    expect(puts[0]!.value).toContain('editing src/a.ts')
+    expect(puts[0]!.value).toContain('Files edited by active siblings:')
+    expect(puts[0]!.value).toContain('- Alice: edited src/a.ts')
     expect(puts[0]!.value).toContain('shared finding')
     expect(hasUnseenTeamEvents(ROOT, B)).toBe(false)
 

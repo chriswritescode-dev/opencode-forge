@@ -2,29 +2,27 @@ import { isAbsolute, relative } from 'path'
 import type { ForgeClient, ForgeEvent } from '../client/port'
 import { canonicalizePath } from '../sandbox/path'
 import {
-  claimFiles,
-  foreignClaimOwners,
+  captureFileReadRevisions,
+  clearPendingReadRevisions,
+  findStaleFilesForWrite,
   forgetTeamSession,
+  formatStaleWriteError,
   formatTeamEvents,
   formatTeamStartupContext,
   getSessionEditedFiles,
-  hasStaleReads,
+  hasPendingStaleNotices,
   hasTeam,
   hasTeamContextSeeded,
-  hasTeamWaits,
   hasUnseenTeamEvents,
   markTeamContextSeeded,
   postNote,
   recordFileEdits,
   recordFileReads,
-  recordWait,
   resolveTeamLiveness,
   resolveTeamMember,
-  takeFreedFiles,
   takeStaleReads,
   takeTeamEvents,
   teamIdFor,
-  teamMemberLabel,
   type PostNoteOptions,
   type TeamFile,
 } from '../services/team-board'
@@ -61,39 +59,65 @@ function resolveFiles(targets: ReadonlyArray<string>, directory: string): TeamFi
 
 export function createTeamToolBeforeHook(deps: TeamBeforeHookDeps): ToolBeforeHook {
   return async (input, output) => {
+    if (input.tool === 'read') {
+      try {
+        const member = await resolveTeamMember(deps.client, input.sessionID)
+        if (!member) return
+
+        const teamID = teamIdFor(member)
+        if (member.parentID === null && !hasTeam(teamID)) return
+
+        const targets = fileToolTargets(input.tool, output.args)
+        if (targets.length === 0) return
+
+        const directory = await deps.getSessionDirectory(input.sessionID)
+        if (directory === null) return
+
+        const files = resolveFiles(targets, directory)
+        captureFileReadRevisions(
+          teamID,
+          input.callID,
+          files.map((file) => file.key),
+        )
+      } catch (err) {
+        deps.logger.debug(
+          `[team] failed to capture read revisions for session ${input.sessionID}: ${errorMessage(err)}`,
+        )
+      }
+      return
+    }
     if (!WRITE_FILE_TOOLS.has(input.tool)) return
 
     const member = await resolveTeamMember(deps.client, input.sessionID)
     if (!member || !member.parentID) return
-    const teamID = teamIdFor(member)
 
+    const teamID = teamIdFor(member)
     const targets = fileToolTargets(input.tool, output.args)
     if (targets.length === 0) return
 
     const directory = await deps.getSessionDirectory(input.sessionID)
     if (directory === null) {
       deps.logger.debug(
-        `[team] could not resolve the directory for session ${input.sessionID}, so no claim was made`,
+        `[team] could not resolve the directory for session ${input.sessionID}, so no stale-read check was performed`,
       )
       return
     }
 
     const files = resolveFiles(targets, directory)
-
-    const isLive = foreignClaimOwners(teamID, input.sessionID, files.map((file) => file.key)).length > 0
-      ? await resolveTeamLiveness(deps.client).catch((err) => {
-          deps.logger.error(
-            `[team] status lookup failed for session ${input.sessionID}: ${errorMessage(err)}`,
-          )
-          return () => true
-        })
-      : () => false
-
-    const conflict = claimFiles({ teamID, sessionID: input.sessionID, files, isLive, callID: input.callID })
-    if (conflict) {
-      recordWait(teamID, input.sessionID, conflict.file, conflict.ownerSessionID)
+    const staleFiles = findStaleFilesForWrite({
+      teamID,
+      sessionID: input.sessionID,
+      files,
+      memberCreatedAt: member.createdAt,
+    })
+    if (staleFiles.length > 0) {
       throw new Error(
-        `Refusing to ${input.tool} ${conflict.file.display}: ${teamMemberLabel(teamID, conflict.ownerSessionID)} is editing it. Continue with your other work; a later <team-activity> block will say when it is free. Then read it again and retry. Do not change it through the shell.`,
+        formatStaleWriteError({
+          teamID,
+          tool: input.tool,
+          staleFiles,
+          readerSessionID: input.sessionID,
+        }),
       )
     }
   }
@@ -118,12 +142,14 @@ export function createTeamToolAfterHook(
 
       const files = resolveFiles(targets, directory)
       if (input.tool === 'read') {
-        recordFileReads(teamID, input.sessionID, files)
+        recordFileReads(teamID, input.sessionID, files, input.callID)
       } else {
         recordFileEdits(teamID, input.sessionID, files)
       }
     } catch (err) {
       deps.logger.debug(`[team] tool-after failed for session ${input.sessionID}: ${errorMessage(err)}`)
+    } finally {
+      if (input.tool === 'read') clearPendingReadRevisions(input.callID)
     }
   }
 }
@@ -139,17 +165,14 @@ export function createTeamNoticeProvider(
       const teamID = teamIdFor(member)
       if (
         !hasUnseenTeamEvents(teamID, sessionID) &&
-        !hasTeamWaits(teamID, sessionID) &&
-        !hasStaleReads(teamID, sessionID)
+        !hasPendingStaleNotices(teamID, sessionID)
       ) {
         return null
       }
 
-      const isLive = await resolveTeamLiveness(deps.client)
       const notice = formatTeamEvents(
         teamID,
-        takeTeamEvents({ teamID, sessionID, isLive, since: member.createdAt }),
-        takeFreedFiles({ teamID, sessionID, isLive }),
+        takeTeamEvents({ teamID, sessionID, isLive: () => true, since: member.createdAt }),
         takeStaleReads(teamID, sessionID),
         sessionID,
       )

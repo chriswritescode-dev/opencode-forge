@@ -8,4 +8,4 @@
 
 > **default**: `Plugin`
 
-Defined in: [index.ts:9](https://github.com/chriswritescode-dev/opencode-forge/blob/c6ba98bb3f1091915ad4e78f705f2dc8e14be2e0/src/index.ts#L9)
+Defined in: [index.ts:9](https://github.com/chriswritescode-dev/opencode-forge/blob/0ed6dd4affe084a121ed865a4985293386db2b64/src/index.ts#L9)

@@ -716,6 +716,34 @@ describe('registerForgeHooksV2 tool hooks', () => {
     expect(teamToolFailed).not.toHaveBeenCalled()
   })
 
+  test('execute.after cleans up pending team call state when toolAfter throws', async () => {
+    const { ctx, hooks } = createFakeV2Context()
+    const teamToolFailed = vi.fn()
+    const { core, toolCompletions } = createStubCore({
+      teamToolFailed,
+      toolAfter: async () => {
+        throw new Error('after boom')
+      },
+    })
+    await registerHooks(ctx, core)
+
+    const event = {
+      tool: 'read',
+      sessionID: 'ses_1',
+      agent: 'code',
+      messageID: 'msg_1',
+      id: 'call_1',
+      codemode: false,
+      input: { path: 'src/a.ts' },
+      status: 'completed' as const,
+      result: { content: 'edited', metadata: {} },
+    }
+    await expect(invokeHook(hooks, 'tool', 'execute.after', event)).rejects.toThrow('after boom')
+
+    expect(teamToolFailed).toHaveBeenCalledWith('call_1')
+    expect(toolCompletions).toEqual([])
+  })
+
   test('execute.after tracks a completed file tool before the team notice', async () => {
     const { ctx, hooks } = createFakeV2Context()
     const { core, toolCompletions, sequence } = createStubCore({ teamNotices: async () => 'team notice' })

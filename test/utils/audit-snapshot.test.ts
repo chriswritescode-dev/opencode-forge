@@ -31,7 +31,7 @@ const tempDirs: string[] = []
 function initRepo(prefix: string, withCommit = true): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   tempDirs.push(dir)
-  execSync('git init && git config user.email t@t && git config user.name t', { cwd: dir, encoding: 'utf-8' })
+  execSync('git init && git config user.email t@t && git config user.name t && git config core.excludesFile /dev/null', { cwd: dir, encoding: 'utf-8' })
   if (withCommit) {
     writeFileSync(join(dir, 'base.txt'), 'base\n', 'utf-8')
     writeFileSync(join(dir, 'gone.txt'), 'gone\n', 'utf-8')

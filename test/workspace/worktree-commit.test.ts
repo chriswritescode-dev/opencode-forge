@@ -13,7 +13,7 @@ const tempDirs: string[] = []
 function initRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), 'worktree-commit-'))
   tempDirs.push(dir)
-  execSync('git init -q && git config user.email t@t && git config user.name t && git commit -q --allow-empty -m init', { cwd: dir })
+  execSync('git init -q && git config user.email t@t && git config user.name t && git config core.excludesFile /dev/null && git commit -q --allow-empty -m init', { cwd: dir })
   return dir
 }
 

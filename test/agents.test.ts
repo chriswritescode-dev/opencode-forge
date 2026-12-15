@@ -64,7 +64,7 @@ describe('Agent definitions', () => {
       expect(addendum).not.toContain('## Briefing')
       expect(addendum).not.toContain('## Reviewing')
       expect(addendum).not.toContain('## Fixing')
-      expect(addendum).not.toContain('up to eight minions concurrently')
+      expect(addendum).not.toContain('up to eight subagents concurrently')
       expect(addendum).not.toContain('Minions write the code')
       expect(addendum).toContain('# Project Plan and Review Tools')
       expect(addendum).toContain('Never attempt to remove, delete, or clear review findings')
@@ -121,8 +121,8 @@ describe('Agent definitions', () => {
       expect(prompt).toContain('Delegate a single task even when no parallel work exists')
       expect(prompt).toContain('Edit directly only when needed')
       expect(prompt).toContain('when minions are unavailable')
-      expect(prompt).toContain('up to eight minions concurrently')
-      expect(prompt).toContain('Plan their target files so they do not overlap')
+      expect(prompt).toContain('up to eight subagents concurrently')
+      expect(prompt).toContain('Prefer disjoint target files')
       expect(prompt).toContain('inspect and reconcile')
       expect(prompt).toContain('A minion report is a claim, not evidence')
       expect(prompt).toContain('Read the actual diff')
@@ -142,6 +142,7 @@ describe('Agent definitions', () => {
       expect(prompt).toContain('vertical phases')
       expect(prompt).toContain('targeted failing test')
       expect(prompt).toContain('Do not default to a separate horizontal test-only phase')
+      expect(prompt).toContain('Run independent tool calls in parallel')
     })
 
     test('auditor-loop agent has stable metadata and primary mode', () => {
@@ -277,7 +278,10 @@ describe('Agent definitions', () => {
       expect(minionAgent.systemAddendum).toBeUndefined()
       expect(prompt).toContain('You are Minion')
       expect(prompt).toContain('Preserve unrelated worktree changes: leave every file outside your scope')
+      expect(prompt).toContain('files are never locked across turns')
+      expect(prompt).toContain('never run `sleep` or poll')
       expect(prompt).not.toContain('Other work is in progress')
+      expect(prompt).toContain('Run independent tool calls in parallel')
     })
 
     test('minion agent excludes plan, loop, review, question, and nested subagent tools', () => {
