@@ -22,7 +22,7 @@ See also: [Agents and Slash Commands](agents-and-commands.md), [Configuration](c
 | `loop-handoff` | Record the coder or auditor handoff for the current loop phase, then end the turn. | [`src/tools/loop-handoff.ts`](../src/tools/loop-handoff.ts) |
 | `loop-complete` | Record the post-action report for the current loop phase, then end the turn. | [`src/tools/loop-handoff.ts`](../src/tools/loop-handoff.ts) |
 | `team-note` | Post one short note to the other agents working in parallel under the same orchestrator, and to the orchestrator. | [`src/tools/team-note.ts`](../src/tools/team-note.ts) |
-| `team-read` | Read active file claims and team board entries, or the full details of specific entries. | [`src/tools/team-note.ts`](../src/tools/team-note.ts) |
+| `team-read` | Read active sibling file edits and team board entries, or the full details of specific entries. | [`src/tools/team-note.ts`](../src/tools/team-note.ts) |
 
 ## Plan Tools
 
@@ -239,7 +239,7 @@ Available to every agent. Every finished subagent's report is recorded automatic
 
 ### `team-read`
 
-Reads the team board and active file claims for the caller's root-scoped team. With no arguments it returns a compact index: active file claims plus the most recent board entries, with a `team-read id=N` hint on entries that have details. Passing `id` or `ids` returns the full text of those entries, including their details. Filters narrow the index by kind, file, or free-text query.
+Reads the team board and active sibling file edits for the caller's root-scoped team. With no arguments it returns a compact index: recently edited files from active siblings plus the most recent board entries, with a `team-read id=N` hint on entries that have details. Passing `id` or `ids` returns the full text of those entries, including their details. Filters narrow the index by kind, file, or free-text query.
 
 Arguments:
 

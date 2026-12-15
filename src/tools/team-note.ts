@@ -43,7 +43,7 @@ export function createTeamNoteTool(ctx: ToolContext): ToolDefinition {
 
 export function createTeamReadTool(ctx: ToolContext): ToolDefinition {
   return tool({
-    description: 'Read entries and active file claims from the shared team board. Call with no arguments for active file claims and a compact index; pass id or ids to fetch full details for specific entries, or filter by kind, file, or query.',
+    description: 'Read entries and recently edited sibling files from the shared team board. Call with no arguments for active sibling edits and a compact index; pass id or ids to fetch full details for specific entries, or filter by kind, file, or query.',
     args: {
       id: z.number().int().positive().optional().describe('Fetch one entry by id (includes details)'),
       ids: z.array(z.number().int().positive()).min(1).max(20).optional().describe('Fetch multiple entries by id (includes details)'),

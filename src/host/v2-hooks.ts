@@ -297,8 +297,13 @@ export async function registerForgeHooksV2(
     const text = contentToText(event.result.content)
     const metadata = event.result.metadata ?? {}
     const output = { title: '', output: text, metadata }
-    await core.toolAfter(input, output)
-    await core.teamToolCompleted(input)
+    try {
+      await core.toolAfter(input, output)
+      await core.teamToolCompleted(input)
+    } catch (err) {
+      core.teamToolFailed(input.callID)
+      throw err
+    }
     if (output.output !== text || output.metadata !== metadata) {
       event.result = {
         ...event.result,

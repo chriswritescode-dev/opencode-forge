@@ -5,10 +5,10 @@ import type { Session, SessionStatus } from '../../src/client/port'
 import { createTeamNoteTool, createTeamReadTool } from '../../src/tools/team-note'
 import { createToolManifest } from '../../src/tools'
 import {
-  claimFiles,
   hasTeam,
   postNote,
   readTeamBoard,
+  recordFileEdits,
   resetTeamBoard,
   takeTeamEvents,
 } from '../../src/services/team-board'
@@ -291,13 +291,8 @@ describe('team-read tool', () => {
     expect(byQuery).not.toContain('alpha note')
   })
 
-  test('lists active file claims when called with no arguments', async () => {
-    claimFiles({
-      teamID: 'ses_root',
-      sessionID: 'ses_worker',
-      files: [{ key: 'f1', display: 'src/a.ts' }],
-      isLive: () => true,
-    })
+  test('lists recently edited files when called with no arguments', async () => {
+    recordFileEdits('ses_root', 'ses_worker', [{ key: 'f1', display: 'src/a.ts' }])
     const tool = readToolFor(
       async (sessionID) => sessionInfo(sessionID),
       async () => ({ ses_worker: { type: 'busy' } }),
@@ -305,7 +300,7 @@ describe('team-read tool', () => {
 
     const result = await tool.execute({}, callContext('ses_root'))
 
-    expect(result).toContain('Active file claims:')
+    expect(result).toContain('Recently edited files (active siblings):')
     expect(result).toContain('src/a.ts (ses_worker)')
   })
 
