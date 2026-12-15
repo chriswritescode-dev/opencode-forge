@@ -1523,16 +1523,16 @@ describe('team-board persistence resilience', () => {
       expect(boardStore().emptyTeams.has('root')).toBe(false)
 
       recordFileEdits('root', 'a', [fileA])
-      const team = boardStore().teams.get('root')!
-      expect(team.hydrated).toBe(false)
-      expect(team.fileHistory.get(fileA.key)?.rev).toBe(1)
+      const team = boardStore().teams.get('root')
+      expect(team?.hydrated).toBe(false)
+      expect(team?.fileHistory.get(fileA.key)?.rev).toBe(1)
       expect(boardStore().emptyTeams.has('root')).toBe(false)
 
       failing = false
       const recovered = postNote('root', 'b', 'after recovery')
       expect(recovered.id).toBe(2)
-      expect(team.hydrated).toBe(true)
-      expect(team.entries.map((entry) => [entry.id, entry.text])).toEqual([
+      expect(team?.hydrated).toBe(true)
+      expect(team?.entries.map((entry) => [entry.id, entry.text])).toEqual([
         [1, 'persisted'],
         [2, 'after recovery'],
       ])
@@ -1542,6 +1542,33 @@ describe('team-board persistence resilience', () => {
         expect.objectContaining({ id: 2, text: 'after recovery' }),
         expect.any(Number),
       )
+    } finally {
+      dispose()
+    }
+  })
+
+  test('hydrates persisted entries when a team is created before a repo is registered', () => {
+    recordFileEdits('root', 'a', [fileA])
+    expect(boardStore().teams.get('root')?.hydrated).toBe(false)
+
+    const upsertEntry = vi.fn()
+    const dispose = registerTeamBoardRepo({
+      listEntries: vi.fn((): TeamBoardEntryRecord[] => [
+        { id: 4, at: 100, sessionID: 'root', kind: 'interface', text: 'existing contract' },
+      ]),
+      upsertEntry,
+      deleteTeam: vi.fn(),
+    })
+    try {
+      const posted = postNote('root', 'b', 'follow-up')
+      expect(posted.id).toBe(5)
+      expect(boardStore().teams.get('root')?.hydrated).toBe(true)
+      expect(upsertEntry).toHaveBeenCalledWith(
+        'root',
+        expect.objectContaining({ id: 5, text: 'follow-up' }),
+        expect.any(Number),
+      )
+      expect(readTeamBoard({ teamID: 'root', isLive: () => false, id: 4 })).toContain('existing contract')
     } finally {
       dispose()
     }

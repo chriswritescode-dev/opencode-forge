@@ -522,11 +522,11 @@ describe('team coordination', () => {
     await sync(B, entries)
 
     expect(puts).toHaveLength(1)
-    expect(puts[0]!.key).toBe(TEAM_INSTRUCTION_KEY)
-    expect(puts[0]!.value).toContain('<team-context>')
-    expect(puts[0]!.value).not.toContain('Files edited by active siblings:')
-    expect(puts[0]!.value).not.toContain('- Alice: edited src/a.ts')
-    expect(puts[0]!.value).toContain('shared finding')
+    expect(puts[0]?.key).toBe(TEAM_INSTRUCTION_KEY)
+    expect(puts[0]?.value).toContain('<team-context>')
+    expect(puts[0]?.value).not.toContain('Files edited by active siblings:')
+    expect(puts[0]?.value).not.toContain('- Alice: edited src/a.ts')
+    expect(puts[0]?.value).toContain('shared finding')
     expect(hasUnseenTeamEvents(ROOT, B)).toBe(false)
     expect(status).not.toHaveBeenCalled()
 

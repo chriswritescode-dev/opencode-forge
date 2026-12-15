@@ -329,7 +329,7 @@ export function createTeamEventHook(
       if (editedFiles.length > 0) noteOptions.files = editedFiles
       postNote(teamID, sessionID, headline, noteOptions)
     } catch (err) {
-      deps.logger.debug(`[team] event hook failed for session ${sessionID}: ${errorMessage(err)}`)
+      deps.logger.error(`[team] event hook failed for session ${sessionID}: ${errorMessage(err)}`)
     }
   }
 }

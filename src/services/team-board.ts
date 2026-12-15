@@ -272,8 +272,11 @@ function populateTeamEntries(
   team: Team,
   records: ReturnType<TeamBoardRepo['listEntries']>,
 ): void {
-  let maxId = 0
+  const existingIds = new Set(team.entries.map((entry) => entry.id))
+  let maxId = team.nextEntryId - 1
   for (const record of records) {
+    if (record.id > maxId) maxId = record.id
+    if (existingIds.has(record.id)) continue
     const entry: TeamEntry = {
       id: record.id,
       at: record.at,
@@ -286,19 +289,19 @@ function populateTeamEntries(
     if (record.key !== undefined) entry.key = record.key
     if (record.files !== undefined) entry.files = record.files
     team.entries.push(entry)
-    if (entry.key !== undefined) team.entriesByKey.set(entry.key, entry.id)
-    if (entry.id > maxId) maxId = entry.id
+    existingIds.add(entry.id)
+    if (entry.key !== undefined && !team.entriesByKey.has(entry.key)) {
+      team.entriesByKey.set(entry.key, entry.id)
+    }
   }
+  team.entries.sort((a, b) => (a.at !== b.at ? a.at - b.at : a.id - b.id))
   team.nextEntryId = Math.max(maxId + 1, 1)
 }
 
 function tryHydrateTeamEntries(teamID: string, team: Team): boolean {
   if (team.hydrated) return true
   const binding = activeRepoBinding()
-  if (!binding) {
-    team.hydrated = true
-    return true
-  }
+  if (!binding) return true
   let records: ReturnType<TeamBoardRepo['listEntries']>
   try {
     records = binding.repo.listEntries(teamID)
@@ -341,9 +344,14 @@ function hydrateTeamIfPersisted(teamID: string): Team | undefined {
 function getOrCreateTeam(teamID: string): Team {
   const existing = store.teams.get(teamID)
   if (existing !== undefined) return existing
-  if (store.emptyTeams.get(teamID) === true || activeRepoBinding() === undefined) {
+  if (store.emptyTeams.get(teamID) === true) {
     store.emptyTeams.delete(teamID)
     const team = createEmptyTeam(true)
+    store.teams.set(teamID, team)
+    return team
+  }
+  if (activeRepoBinding() === undefined) {
+    const team = createEmptyTeam(false)
     store.teams.set(teamID, team)
     return team
   }
@@ -643,7 +651,7 @@ export function postNote(
 ): TeamEntry {
   const existingTeam = store.teams.get(teamID)
   const team = existingTeam ?? getOrCreateTeam(teamID)
-  if (!team.hydrated) {
+  if (activeRepoBinding() !== undefined && !team.hydrated) {
     if (existingTeam === undefined || !tryHydrateTeamEntries(teamID, team)) {
       throw new Error(`Failed to load team board for ${teamID}`)
     }
@@ -779,7 +787,8 @@ export function truncateMemberLabel(
   if (maxLength <= 1) return clean.slice(0, maxLength)
   const limit = maxLength - 1
   let cut = clean.slice(0, limit)
-  if (clean[limit] !== undefined && !/\s/.test(clean[limit]!)) {
+  const nextChar = clean[limit]
+  if (nextChar !== undefined && !/\s/.test(nextChar)) {
     const breakAt = Math.max(cut.lastIndexOf(' '), cut.lastIndexOf('/'))
     if (breakAt >= Math.floor(maxLength / 2)) {
       cut = cut.slice(0, breakAt)
