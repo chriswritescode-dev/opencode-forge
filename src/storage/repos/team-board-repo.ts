@@ -82,6 +82,10 @@ export function createTeamBoardRepo(db: Database): TeamBoardRepo {
       )
   `)
 
+  const stmtDeleteKeyConflict = db.prepare(
+    'DELETE FROM team_board_entries WHERE team_id = ? AND entry_key = ? AND id != ?',
+  )
+
   const stmtDeleteTeam = db.prepare('DELETE FROM team_board_entries WHERE team_id = ?')
 
   function mapRow(row: z.infer<typeof teamBoardEntryRowSchema>): TeamBoardEntryRecord {
@@ -108,6 +112,9 @@ export function createTeamBoardRepo(db: Database): TeamBoardRepo {
 
     upsertEntry(teamID, entry, maxEntries) {
       const run = db.transaction(() => {
+        if (entry.key !== undefined) {
+          stmtDeleteKeyConflict.run(teamID, entry.key, entry.id)
+        }
         stmtUpsert.run(
           teamID,
           entry.id,
