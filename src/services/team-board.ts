@@ -337,7 +337,8 @@ function populateTeamEntries(
       team.entriesByKey.delete(evicted.key)
     }
   }
-  return toPersist
+  const kept = new Set(team.entries)
+  return toPersist.filter((entry) => kept.has(entry))
 }
 
 function tryHydrateTeamEntries(teamID: string, team: Team): boolean {
