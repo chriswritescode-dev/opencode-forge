@@ -307,8 +307,8 @@ function populateTeamEntries(
         team.entries.splice(existingIndex, 1)
         team.entries.push(merged)
         toPersist.push(merged)
-        if (local.id !== existing.id) remappedIds.set(local.id, existing.id)
       }
+      if (local.id !== existingId) remappedIds.set(local.id, existingId)
       continue
     }
     const assignedId = team.nextEntryId
