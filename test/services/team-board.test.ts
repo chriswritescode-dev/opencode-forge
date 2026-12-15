@@ -1679,4 +1679,39 @@ describe('team-board persistence resilience', () => {
       disposeDelete()
     }
   })
+
+  test('keyed update preserves authorLabel for the same session when member title is uncached', () => {
+    const { db, cleanup } = createTestDb()
+    try {
+      const repo = createTeamBoardRepo(db)
+      repo.upsertEntry(
+        'root',
+        {
+          id: 1,
+          at: 100,
+          sessionID: 'child-1',
+          authorLabel: 'Saved Sibling',
+          kind: 'fact',
+          key: 'contract',
+          text: 'v1',
+        },
+        100,
+      )
+      const dispose = registerTeamBoardRepo(repo)
+      try {
+        postNote('root', 'child-1', 'v2', { kind: 'fact', key: 'contract' })
+        expect(readTeamBoard({ teamID: 'root', isLive: () => false, id: 1 })).toContain(
+          '#1 [fact] Saved Sibling: v2',
+        )
+        expect(repo.listEntries('root')[0]?.authorLabel).toBe('Saved Sibling')
+
+        postNote('root', 'child-2', 'v3', { kind: 'fact', key: 'contract' })
+        expect(repo.listEntries('root')[0]?.authorLabel).toBeUndefined()
+      } finally {
+        dispose()
+      }
+    } finally {
+      cleanup()
+    }
+  })
 })

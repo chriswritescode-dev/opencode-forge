@@ -73,6 +73,7 @@ export function createTeamBoardRepo(db: Database): TeamBoardRepo {
     DELETE FROM team_board_entries
     WHERE team_id = ?
       AND id != ?
+      AND id < (SELECT MAX(id) FROM team_board_entries WHERE team_id = ?)
       AND id NOT IN (
         SELECT id FROM team_board_entries
         WHERE team_id = ?
@@ -120,7 +121,7 @@ export function createTeamBoardRepo(db: Database): TeamBoardRepo {
           entry.files ? JSON.stringify(entry.files) : null,
         )
         if (maxEntries > 0) {
-          stmtPrune.run(teamID, entry.id, teamID, maxEntries)
+          stmtPrune.run(teamID, entry.id, teamID, teamID, maxEntries)
         }
       })
       run()

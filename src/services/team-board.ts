@@ -723,12 +723,13 @@ export function postNote(
     const existingIndex = team.entries.findIndex((candidate) => candidate.id === existingId)
     const existing = existingIndex === -1 ? undefined : team.entries[existingIndex]
     if (existing !== undefined) {
+      const previousSessionID = existing.sessionID
       existing.at = at
       existing.sessionID = sessionID
       existing.kind = kind
       existing.text = cleanText
       if (authorLabel !== undefined) existing.authorLabel = authorLabel
-      else delete existing.authorLabel
+      else if (previousSessionID !== sessionID || sessionID === teamID) delete existing.authorLabel
       if (details !== undefined) existing.details = details
       else delete existing.details
       if (files !== undefined) existing.files = files

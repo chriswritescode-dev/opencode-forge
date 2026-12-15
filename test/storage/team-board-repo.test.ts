@@ -160,4 +160,16 @@ describe('TeamBoardRepo', () => {
     expect(sweepExpiredTeamEntries(bareDb, 1000)).toBe(0)
     bareDb.close()
   })
+
+  test('pruning never deletes the team max-id row when older keyed rows get newer timestamps', () => {
+    repo.upsertEntry('team-a', entry({ id: 1, at: 100, key: 'k1', text: 'first' }), 2)
+    repo.upsertEntry('team-a', entry({ id: 2, at: 200, key: 'k2', text: 'second' }), 2)
+    repo.upsertEntry('team-a', entry({ id: 3, at: 300, text: 'highest id' }), 3)
+    repo.upsertEntry('team-a', entry({ id: 1, at: 400, key: 'k1', text: 'first updated' }), 2)
+    repo.upsertEntry('team-a', entry({ id: 2, at: 500, key: 'k2', text: 'second updated' }), 2)
+
+    const ids = repo.listEntries('team-a').map((row) => row.id)
+    expect(ids).toContain(3)
+    expect(Math.max(...ids)).toBe(3)
+  })
 })
