@@ -1,4 +1,7 @@
 import type { ForgeClient, Session, SessionStatusEntry } from '../client/port'
+import type { TeamBoardRepo } from '../storage/repos/team-board-repo'
+import type { Logger } from '../types'
+import { errorMessage } from '../utils/error-message'
 import { LRUCache } from '../utils/lru-cache'
 import { processShared } from '../utils/process-shared'
 import { MAX_SESSION_ANCESTOR_DEPTH } from '../utils/session-ancestry'
@@ -31,9 +34,8 @@ export interface TeamEvent {
   seq: number
   at: number
   sessionID: string
-  kind: 'edit' | 'note'
+  kind: 'note'
   text: string
-  key?: string
   entryId?: number
   entryKind?: TeamEntryKind
   hasDetails?: boolean
@@ -46,6 +48,7 @@ export interface TeamEntry {
   sessionID: string
   kind: TeamEntryKind
   text: string
+  authorLabel?: string
   details?: string
   key?: string
   files?: string[]
@@ -96,6 +99,12 @@ export interface Team {
   nextEntryId: number
   nextSeq: number
   cursors: Map<string, number>
+  hydrated: boolean
+}
+
+export interface TeamBoardRepoBinding {
+  repo: TeamBoardRepo
+  logger?: Logger
 }
 
 export interface TeamBoardStore {
@@ -103,6 +112,8 @@ export interface TeamBoardStore {
   teams: LRUCache<Team>
   seededContexts: LRUCache<true>
   pendingReadRevs: LRUCache<Map<string, number>>
+  emptyTeams: LRUCache<true>
+  repos: TeamBoardRepoBinding[]
 }
 
 const MAX_TEAM_EVENTS = 100
@@ -119,18 +130,44 @@ const MAX_READ_OUTPUT_CHARS = 12000
 
 const TEAM_TAG = /<\s*\/?\s*team-(?:activity|context)\s*>/gi
 
-const store = processShared('team-board.v6', () => ({
+const store = processShared('team-board.v7', () => ({
   members: new LRUCache<TeamMember>(1000),
   teams: new LRUCache<Team>(200),
   seededContexts: new LRUCache<true>(1000),
   pendingReadRevs: new LRUCache<Map<string, number>>(1000),
+  emptyTeams: new LRUCache<true>(1000),
+  repos: [],
 }))
+
+export function registerTeamBoardRepo(repo: TeamBoardRepo, logger?: Logger): () => void {
+  const binding: TeamBoardRepoBinding = { repo, logger }
+  store.repos.push(binding)
+  store.emptyTeams.clear()
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    const index = store.repos.indexOf(binding)
+    if (index !== -1) store.repos.splice(index, 1)
+    store.emptyTeams.clear()
+  }
+}
+
+function activeRepoBinding(): TeamBoardRepoBinding | undefined {
+  return store.repos[store.repos.length - 1]
+}
+
+function logRepoError(operation: string, teamID: string, reason: string, logger?: Logger): void {
+  logger?.error(`[team] ${operation} failed for team ${teamID}: ${reason}`)
+}
 
 export function resetTeamBoard(): void {
   store.members.clear()
   store.teams.clear()
   store.seededContexts.clear()
   store.pendingReadRevs.clear()
+  store.emptyTeams.clear()
+  store.repos.length = 0
 }
 
 async function fetchSession(
@@ -212,13 +249,11 @@ export async function resolveTeamLiveness(
 }
 
 export function hasTeam(teamID: string): boolean {
-  return store.teams.get(teamID) !== undefined
+  return hydrateTeamIfPersisted(teamID) !== undefined
 }
 
-function getOrCreateTeam(teamID: string): Team {
-  const existing = store.teams.get(teamID)
-  if (existing !== undefined) return existing
-  const team: Team = {
+function createEmptyTeam(hydrated: boolean): Team {
+  return {
     fileHistory: new LRUCache<TeamFileHistory>(MAX_FILE_HISTORIES_PER_TEAM),
     reads: new Map(),
     pendingStaleNotices: new Map(),
@@ -229,7 +264,156 @@ function getOrCreateTeam(teamID: string): Team {
     nextEntryId: 1,
     nextSeq: 1,
     cursors: new Map(),
+    hydrated,
   }
+}
+
+function populateTeamEntries(
+  team: Team,
+  records: ReturnType<TeamBoardRepo['listEntries']>,
+): TeamEntry[] {
+  const localEntries = team.entries.slice()
+  team.entries = []
+  team.entriesByKey.clear()
+
+  let maxId = 0
+  for (const record of records) {
+    if (record.id > maxId) maxId = record.id
+    const entry: TeamEntry = {
+      id: record.id,
+      at: record.at,
+      sessionID: record.sessionID,
+      kind: sanitizeKind(record.kind),
+      text: record.text,
+    }
+    if (record.authorLabel !== undefined) entry.authorLabel = record.authorLabel
+    if (record.details !== undefined) entry.details = record.details
+    if (record.key !== undefined) entry.key = record.key
+    if (record.files !== undefined) entry.files = record.files
+    team.entries.push(entry)
+    if (entry.key !== undefined) team.entriesByKey.set(entry.key, entry.id)
+  }
+  team.nextEntryId = Math.max(maxId + 1, 1)
+
+  const toPersist: TeamEntry[] = []
+  const remappedIds = new Map<number, number>()
+  for (const local of localEntries) {
+    const existingId = local.key !== undefined ? team.entriesByKey.get(local.key) : undefined
+    if (existingId !== undefined) {
+      const existingIndex = team.entries.findIndex((candidate) => candidate.id === existingId)
+      const existing = existingIndex === -1 ? undefined : team.entries[existingIndex]
+      if (existing !== undefined && local.at >= existing.at) {
+        const merged: TeamEntry = { ...local, id: existing.id }
+        team.entries.splice(existingIndex, 1)
+        team.entries.push(merged)
+        toPersist.push(merged)
+      }
+      if (local.id !== existingId) remappedIds.set(local.id, existingId)
+      continue
+    }
+    const assignedId = team.nextEntryId
+    team.nextEntryId += 1
+    const reassigned: TeamEntry = { ...local, id: assignedId }
+    team.entries.push(reassigned)
+    if (reassigned.key !== undefined) team.entriesByKey.set(reassigned.key, reassigned.id)
+    toPersist.push(reassigned)
+    if (local.id !== assignedId) remappedIds.set(local.id, assignedId)
+  }
+
+  if (remappedIds.size > 0) {
+    for (const event of team.events) {
+      if (event.entryId === undefined) continue
+      const mapped = remappedIds.get(event.entryId)
+      if (mapped !== undefined) event.entryId = mapped
+    }
+  }
+
+  team.entries.sort((a, b) => (a.at !== b.at ? a.at - b.at : a.id - b.id))
+
+  while (team.entries.length > MAX_TEAM_ENTRIES) {
+    const evicted = team.entries.shift()
+    if (evicted === undefined) break
+    if (evicted.key !== undefined && team.entriesByKey.get(evicted.key) === evicted.id) {
+      team.entriesByKey.delete(evicted.key)
+    }
+  }
+  const kept = new Set(team.entries)
+  return toPersist.filter((entry) => kept.has(entry))
+}
+
+function tryHydrateTeamEntries(teamID: string, team: Team): boolean {
+  if (team.hydrated) return true
+  const binding = activeRepoBinding()
+  if (!binding) return true
+  let records: ReturnType<TeamBoardRepo['listEntries']>
+  try {
+    records = binding.repo.listEntries(teamID)
+  } catch (err) {
+    logRepoError('listEntries', teamID, errorMessage(err), binding.logger)
+    return false
+  }
+  const toPersist = populateTeamEntries(team, records)
+  team.hydrated = true
+  store.emptyTeams.delete(teamID)
+  for (const entry of toPersist) {
+    try {
+      binding.repo.upsertEntry(teamID, entry, MAX_TEAM_ENTRIES)
+    } catch (err) {
+      logRepoError('upsertEntry', teamID, errorMessage(err), binding.logger)
+    }
+  }
+  return true
+}
+
+function hydrateTeamIfPersisted(teamID: string): Team | undefined {
+  const existing = store.teams.get(teamID)
+  if (existing !== undefined) {
+    if (!existing.hydrated) tryHydrateTeamEntries(teamID, existing)
+    return existing
+  }
+  if (store.emptyTeams.get(teamID) === true) return undefined
+  const binding = activeRepoBinding()
+  if (!binding) return undefined
+  let records: ReturnType<TeamBoardRepo['listEntries']>
+  try {
+    records = binding.repo.listEntries(teamID)
+  } catch (err) {
+    logRepoError('listEntries', teamID, errorMessage(err), binding.logger)
+    return undefined
+  }
+  if (records.length === 0) {
+    store.emptyTeams.set(teamID, true)
+    return undefined
+  }
+  const team = createEmptyTeam(true)
+  populateTeamEntries(team, records)
+  store.teams.set(teamID, team)
+  return team
+}
+
+function getOrCreateTeam(teamID: string): Team {
+  const existing = store.teams.get(teamID)
+  if (existing !== undefined) return existing
+  if (store.emptyTeams.get(teamID) === true) {
+    store.emptyTeams.delete(teamID)
+    const team = createEmptyTeam(true)
+    store.teams.set(teamID, team)
+    return team
+  }
+  if (activeRepoBinding() === undefined) {
+    const team = createEmptyTeam(false)
+    store.teams.set(teamID, team)
+    return team
+  }
+  const hydrated = hydrateTeamIfPersisted(teamID)
+  if (hydrated !== undefined) return hydrated
+  if (store.emptyTeams.get(teamID) === true) {
+    store.emptyTeams.delete(teamID)
+    const team = createEmptyTeam(true)
+    store.teams.set(teamID, team)
+    return team
+  }
+  const team = createEmptyTeam(false)
   store.teams.set(teamID, team)
   return team
 }
@@ -369,10 +553,8 @@ export function recordFileEdits(
     }
     team.editedFiles.set(sessionID, edited)
 
-    appendEvent(team, { sessionID, kind: 'edit', text: file.display, key: file.key })
-
     for (const [readerID, readFiles] of team.reads) {
-      if (readerID === sessionID) continue
+      if (readerID === sessionID || readerID === teamID) continue
       if (!readFiles.has(file.key)) continue
       const stale = team.pendingStaleNotices.get(readerID) ?? new Map<string, TeamFile>()
       stale.set(file.key, file)
@@ -517,12 +699,23 @@ export function postNote(
   text: string,
   options?: PostNoteOptions,
 ): TeamEntry {
-  const team = getOrCreateTeam(teamID)
+  const existingTeam = store.teams.get(teamID)
+  const team = existingTeam ?? getOrCreateTeam(teamID)
+  if (activeRepoBinding() !== undefined && !team.hydrated) {
+    if (existingTeam === undefined || !tryHydrateTeamEntries(teamID, team)) {
+      throw new Error(`Failed to load team board for ${teamID}`)
+    }
+  }
   const cleanText = toSingleLine(text).slice(0, TEAM_ENTRY_TEXT_MAX_LENGTH)
   const kind = sanitizeKind(options?.kind ?? 'note')
   const details = options?.details !== undefined ? sanitizeDetails(options.details) : undefined
   const key = options?.key?.trim() || undefined
   const files = options?.files !== undefined ? sanitizeFiles(options.files) : undefined
+  let authorLabel: string | undefined
+  if (sessionID !== teamID) {
+    const label = truncateMemberLabel(store.members.get(sessionID)?.title ?? '')
+    if (label !== '') authorLabel = label
+  }
   const at = Date.now()
   let entry: TeamEntry | undefined
   const existingId = key !== undefined ? team.entriesByKey.get(key) : undefined
@@ -530,10 +723,13 @@ export function postNote(
     const existingIndex = team.entries.findIndex((candidate) => candidate.id === existingId)
     const existing = existingIndex === -1 ? undefined : team.entries[existingIndex]
     if (existing !== undefined) {
+      const previousSessionID = existing.sessionID
       existing.at = at
       existing.sessionID = sessionID
       existing.kind = kind
       existing.text = cleanText
+      if (authorLabel !== undefined) existing.authorLabel = authorLabel
+      else if (previousSessionID !== sessionID || sessionID === teamID) delete existing.authorLabel
       if (details !== undefined) existing.details = details
       else delete existing.details
       if (files !== undefined) existing.files = files
@@ -553,6 +749,7 @@ export function postNote(
       kind,
       text: cleanText,
     }
+    if (authorLabel !== undefined) entry.authorLabel = authorLabel
     if (details !== undefined) entry.details = details
     if (key !== undefined) entry.key = key
     if (files !== undefined) entry.files = files
@@ -564,6 +761,14 @@ export function postNote(
     if (evicted === undefined) break
     if (evicted.key !== undefined && team.entriesByKey.get(evicted.key) === evicted.id) {
       team.entriesByKey.delete(evicted.key)
+    }
+  }
+  const binding = activeRepoBinding()
+  if (binding !== undefined) {
+    try {
+      binding.repo.upsertEntry(teamID, entry, MAX_TEAM_ENTRIES)
+    } catch (err) {
+      logRepoError('upsertEntry', teamID, errorMessage(err), binding.logger)
     }
   }
   const noteEvent: Omit<TeamEvent, 'seq' | 'at'> = {
@@ -594,11 +799,11 @@ function isEventVisible(
   event: TeamEvent,
 ): boolean {
   if (event.sessionID === input.sessionID) return false
-  if (input.sessionID === input.teamID) return event.kind === 'note' && event.entryKind !== 'completed'
+  if (input.sessionID === input.teamID) return event.entryKind !== 'completed'
   if (event.entryKind === 'completed' && store.members.get(event.sessionID)?.parentID === input.sessionID) {
     return false
   }
-  return event.kind === 'edit' || event.kind === 'note'
+  return true
 }
 
 export function takeTeamEvents(input: {
@@ -624,17 +829,43 @@ function ancestorSessionIDs(sessionID: string): Set<string> {
   return ancestors
 }
 
+export function truncateMemberLabel(
+  raw: string,
+  maxLength = TEAM_LABEL_MAX_LENGTH,
+): string {
+  const clean = raw.replace(/\s+/g, ' ').trim()
+  if (clean.length <= maxLength) return clean
+  if (maxLength <= 1) return clean.slice(0, maxLength)
+  const limit = maxLength - 1
+  let cut = clean.slice(0, limit)
+  const nextChar = clean[limit]
+  if (nextChar !== undefined && !/\s/.test(nextChar)) {
+    const breakAt = Math.max(cut.lastIndexOf(' '), cut.lastIndexOf('/'))
+    if (breakAt >= Math.floor(maxLength / 2)) {
+      cut = cut.slice(0, breakAt)
+    }
+  }
+  const trimmed = cut.replace(/[\s,;:.\-–—/|([{]+$/, '')
+  const base = trimmed === '' ? clean.slice(0, limit).trimEnd() : trimmed
+  return `${base}…`
+}
+
 export function teamMemberLabel(
   teamID: string,
   sessionID: string,
   readerSessionID?: string,
+  fallbackLabel?: string,
 ): string {
   if (sessionID === teamID) return 'orchestrator'
   if (readerSessionID !== undefined && ancestorSessionIDs(readerSessionID).has(sessionID)) {
     return 'orchestrator'
   }
-  const title = store.members.get(sessionID)?.title.trim().slice(0, TEAM_LABEL_MAX_LENGTH) ?? ''
-  return title === '' ? sessionID : title
+  const title = truncateMemberLabel(store.members.get(sessionID)?.title ?? '')
+  if (title !== '') return title
+  if (fallbackLabel !== undefined && fallbackLabel.trim() !== '') {
+    return truncateMemberLabel(fallbackLabel)
+  }
+  return sessionID
 }
 
 function formatActiveEditsLines(input: {
@@ -721,13 +952,8 @@ export function formatTeamEvents(
   readerSessionID?: string,
 ): string {
   if (events.length === 0 && staleReads.length === 0) return ''
-  const staleKeys = new Set(staleReads.map((item) => item.file.key))
-  const visibleEvents = events.filter(
-    (event) => !(event.kind === 'edit' && event.key !== undefined && staleKeys.has(event.key)),
-  )
-  const lines = visibleEvents.map((event) => {
+  const lines = events.map((event) => {
     const label = teamMemberLabel(teamID, event.sessionID, readerSessionID)
-    if (event.kind === 'edit') return `- ${label}: edited ${event.text}`
     const idPrefix = event.entryId !== undefined ? `#${event.entryId} ` : ''
     const kindTag =
       event.entryKind !== undefined && event.entryKind !== 'note' ? `[${event.entryKind}] ` : ''
@@ -781,13 +1007,13 @@ function formatEntryHeader(
   entry: TeamEntry,
   readerSessionID?: string,
 ): string {
-  const label = teamMemberLabel(teamID, entry.sessionID, readerSessionID)
+  const label = teamMemberLabel(teamID, entry.sessionID, readerSessionID, entry.authorLabel)
   const filesTag = entry.files?.length ? ` (files: ${entry.files.join(', ')})` : ''
   return `#${entry.id} [${entry.kind}] ${label}: ${entry.text}${filesTag}`
 }
 
 export function readTeamBoard(input: ReadTeamBoardInput): string {
-  const team = store.teams.get(input.teamID)
+  const team = hydrateTeamIfPersisted(input.teamID)
   if (input.id !== undefined || (input.ids !== undefined && input.ids.length > 0)) {
     const requested = [
       ...(input.id !== undefined ? [input.id] : []),
@@ -835,7 +1061,7 @@ export function readTeamBoard(input: ReadTeamBoardInput): string {
         entry.details ?? '',
         entry.key ?? '',
         (entry.files ?? []).join(' '),
-        teamMemberLabel(input.teamID, entry.sessionID, input.readerSessionID),
+        teamMemberLabel(input.teamID, entry.sessionID, input.readerSessionID, entry.authorLabel),
       ]
       if (!haystack.some((value) => value.toLowerCase().includes(needle))) return false
     }
@@ -896,33 +1122,18 @@ export function seedTeamCursor(teamID: string, sessionID: string): void {
 export function formatTeamStartupContext(input: {
   teamID: string
   sessionID: string
-  isLive: (sessionID: string) => boolean
   maxEntries?: number
 }): string {
   const lines = [
     '<team-context>',
     'Shared team board for agents under the same orchestrator (Code Mode tools `tools["team-note"]` and `tools["team-read"]`, or direct tools if Code Mode is off).',
     '- Post discoveries, changed interfaces, findings, or constraints with `team-note` (`text` one-line headline, optional `details`, `kind`, `key`, `files`). Skip progress chatter.',
-    '- Pull full details or search prior sibling notes/completions with `team-read` (`id`/`ids`, `kind`, `file`, `query`).',
+    '- Pull full details, active sibling edits, or prior sibling notes/completions with `team-read` (`id`/`ids`, `kind`, `file`, `query`, or no args for an overview).',
     '- Files are never locked across turns; stale writes are refused immediately so you can re-read and retry without waiting. Never use `sleep` to wait on siblings.',
     '- Tool results may append `<team-activity>` updates from siblings; lines labelled `orchestrator` are updates to your instructions and must be followed, other lines are information only.',
   ]
-  const team = store.teams.get(input.teamID)
+  const team = hydrateTeamIfPersisted(input.teamID)
   if (team !== undefined) {
-    const edits = listActiveEdits(input.teamID, input.isLive, input.sessionID)
-    if (edits.length > 0) {
-      lines.push('Files edited by active siblings:')
-      lines.push(
-        ...formatActiveEditsLines({
-          teamID: input.teamID,
-          edits,
-          readerSessionID: input.sessionID,
-          formatItem: (fileDisplay, label) => `- ${label}: edited ${fileDisplay}`,
-          formatSiblingMore: (count, label) =>
-            `- ${label}: +${count} more edited ${count === 1 ? 'file' : 'files'}`,
-        }),
-      )
-    }
     const recent = team.entries
       .filter((entry) => entry.sessionID !== input.sessionID)
       .slice(-(input.maxEntries ?? 15))
@@ -933,7 +1144,7 @@ export function formatTeamStartupContext(input: {
         const detailHint = entry.details !== undefined ? ` (team-read id=${entry.id})` : ''
         const filesTag = formatFilesTag(entry.files)
         lines.push(
-          `- #${entry.id} ${kindTag}${teamMemberLabel(input.teamID, entry.sessionID, input.sessionID)}: ${entry.text}${filesTag}${detailHint}`,
+          `- #${entry.id} ${kindTag}${teamMemberLabel(input.teamID, entry.sessionID, input.sessionID, entry.authorLabel)}: ${entry.text}${filesTag}${detailHint}`,
         )
       }
     }
@@ -952,4 +1163,14 @@ export function forgetTeamSession(sessionID: string): void {
     team.cursors.delete(sessionID)
   }
   store.members.delete(sessionID)
+  store.teams.delete(sessionID)
+  store.emptyTeams.delete(sessionID)
+  const binding = activeRepoBinding()
+  if (binding !== undefined) {
+    try {
+      binding.repo.deleteTeam(sessionID)
+    } catch (err) {
+      logRepoError('deleteTeam', sessionID, errorMessage(err), binding.logger)
+    }
+  }
 }

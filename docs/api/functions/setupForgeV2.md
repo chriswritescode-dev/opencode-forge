@@ -8,7 +8,7 @@
 
 > **setupForgeV2**(`ctx`): `Promise`\<() => `Promise`\<`void`\>\>
 
-Defined in: [host/v2.ts:206](https://github.com/chriswritescode-dev/opencode-forge/blob/aa736e091230470bf9a353507bd912bb82d9cac0/src/host/v2.ts#L206)
+Defined in: [host/v2.ts:206](https://github.com/chriswritescode-dev/opencode-forge/blob/937c0c699e3d070c134c638ee6ccc50439ab9298/src/host/v2.ts#L206)
 
 ## Parameters
 

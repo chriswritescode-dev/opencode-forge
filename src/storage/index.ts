@@ -27,5 +27,8 @@ export type { SessionSandboxDesiredState, SessionSandboxAppliedState, SessionSan
 export { createSessionAutoApproveRepo, SESSION_AUTO_APPROVE_KEY_PREFIX, SESSION_AUTO_APPROVE_TTL_MS } from './repos/session-auto-approve-repo'
 export type { SessionAutoApproveRepo } from './repos/session-auto-approve-repo'
 
+export { createTeamBoardRepo } from './repos/team-board-repo'
+export type { TeamBoardRepo, TeamBoardEntryRecord } from './repos/team-board-repo'
+
 export { createLoopAttemptsRepo } from './repos/loop-attempts-repo'
 export type { LoopAttemptRow, LoopAttemptRecordInput, LoopAttemptOutcome, LoopAttemptsRepo } from './repos/loop-attempts-repo'

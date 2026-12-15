@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
-import { spawn, spawnSync } from 'node:child_process'
-import { createServer } from 'node:net'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { createConnection, createServer } from 'node:net'
 import {
   chmodSync,
   cpSync,
@@ -579,7 +579,7 @@ function formatMs(ms: number): string {
 
 interface CleanupState {
   servers: StubServer[]
-  service?: { bin: string; cwd: string; env: NodeJS.ProcessEnv }
+  serveProcess?: ChildProcess
   tmuxSession?: string
   temp: string
   keepTemp: boolean
@@ -587,11 +587,116 @@ interface CleanupState {
   env: NodeJS.ProcessEnv
 }
 
-function stopService(state: CleanupState): void {
-  if (!state.service) return
-  const service = state.service
-  state.service = undefined
-  execSyncCommand(service.bin, ['service', 'stop'], { cwd: service.cwd, env: service.env, timeout: 60_000 })
+function stopServeProcess(state: CleanupState): void {
+  const child = state.serveProcess
+  if (!child) return
+  state.serveProcess = undefined
+  try {
+    child.kill('SIGTERM')
+  } catch {}
+}
+
+async function stopServeProcessAsync(state: CleanupState): Promise<void> {
+  const child = state.serveProcess
+  if (!child) return
+  state.serveProcess = undefined
+  if (child.exitCode !== null || child.signalCode !== null) return
+  await new Promise<void>(resolve => {
+    let settled = false
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(killTimer)
+      resolve()
+    }
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {}
+      finish()
+    }, 5000)
+    child.once('close', finish)
+    try {
+      child.kill('SIGTERM')
+    } catch {}
+    if (child.exitCode !== null || child.signalCode !== null) finish()
+  })
+}
+
+function waitForPort(port: number, child: ChildProcess, getStderr: () => string, timeoutMs = 30_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    const cleanupListeners = (): void => {
+      if (retryTimer) clearTimeout(retryTimer)
+      child.off('exit', onExit)
+      child.off('error', onError)
+    }
+    const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      cleanupListeners()
+      reject(new Error(`Server exited (${code ?? signal}) before port ${port} opened: ${getStderr().trim()}`))
+    }
+    const onError = (cause: Error): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      cleanupListeners()
+      reject(new Error(`Server failed to start: ${cause.message}: ${getStderr().trim()}`))
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      cleanupListeners()
+      reject(new Error(`Timed out waiting for port ${port}: ${getStderr().trim()}`))
+    }, timeoutMs)
+    child.once('exit', onExit)
+    child.once('error', onError)
+    const attempt = (): void => {
+      if (settled) return
+      const socket = createConnection({ host: '127.0.0.1', port })
+      socket.once('connect', () => {
+        socket.destroy()
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        cleanupListeners()
+        resolve()
+      })
+      socket.once('error', () => {
+        socket.destroy()
+        if (settled) return
+        retryTimer = setTimeout(attempt, 100)
+      })
+    }
+    attempt()
+  })
+}
+
+async function startIsolatedServer(
+  bin: string,
+  port: number,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<ChildProcess> {
+  const child = spawn(bin, ['serve', '--hostname', '127.0.0.1', '--port', String(port)], {
+    cwd,
+    env,
+    stdio: ['ignore', 'ignore', 'pipe'],
+  })
+  let stderr = ''
+  child.stderr?.on('data', chunk => {
+    stderr += chunk.toString()
+  })
+  try {
+    await waitForPort(port, child, () => stderr)
+    return child
+  } catch (cause) {
+    child.kill('SIGKILL')
+    throw cause
+  }
 }
 
 function cleanup(state: CleanupState): void {
@@ -602,7 +707,7 @@ function cleanup(state: CleanupState): void {
       server.stop(true)
     } catch {}
   }
-  stopService(state)
+  stopServeProcess(state)
   if (state.tmuxSession) {
     try {
       execSyncCommand('tmux', ['-L', state.tmuxSession, 'kill-server'], { env: state.env, timeout: 30_000 })
@@ -859,19 +964,27 @@ async function checkEvents(bin: string, temp: string, state: CleanupState): Prom
     if (!single.ok) throw new Error(`single-location event stream failed: ${describeEvents(single)}`)
 
     const port = await freePort()
-    await execChecked(bin, ['service', 'set', 'port', String(port)], { cwd: project, env })
-    state.service = { bin, cwd: project, env }
-    await execChecked(bin, ['service', 'start'], { cwd: project, env, timeout: 120_000 })
+    const serveEnv = { ...env, OPENCODE_PASSWORD: 'forge-verify-probe' }
+    const serveProcess = await startIsolatedServer(bin, port, project, serveEnv)
+    state.serveProcess = serveProcess
+    const serverUrl = `http://127.0.0.1:${port}`
     await execChecked('git', ['worktree', 'add', '../wt', '-q'], { cwd: project, env })
-    await Bun.sleep(1000)
     truncateSync(logPath, 0)
-    await execChecked(bin, ['run', '--model', 'stub/m', 'ping host'], { cwd: project, env, timeout: 300_000 })
-    await execChecked(bin, ['run', '--model', 'stub/m', 'ping wt'], { cwd: worktree, env, timeout: 300_000 })
+    await execChecked(bin, ['run', '--server', serverUrl, '--model', 'stub/m', 'ping host'], {
+      cwd: project,
+      env: serveEnv,
+      timeout: 300_000,
+    })
+    await execChecked(bin, ['run', '--server', serverUrl, '--model', 'stub/m', 'ping wt'], {
+      cwd: worktree,
+      env: serveEnv,
+      timeout: 300_000,
+    })
     const two = analyzeEventLog(readEventLines(logPath), project, worktree, 2)
     if (!two.ok) throw new Error(`two-location event stream failed: ${describeEvents(two)}`)
     return `single ok, two ok, cross-location=${two.hostSawWorktreeEvents ? 'yes' : 'no'}`
   } finally {
-    stopService(state)
+    await stopServeProcessAsync(state)
     stub.stop(true)
     state.servers = state.servers.filter(server => server !== stub)
   }

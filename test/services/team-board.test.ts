@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { Session } from '../../src/client/port'
+import {
+  createTeamBoardRepo,
+  type TeamBoardEntryRecord,
+} from '../../src/storage/repos/team-board-repo'
 import { createFakeForgeClient } from '../helpers/fake-client'
+import { createMockLogger } from '../helpers/logger'
+import { createTestDb } from '../helpers/test-db'
 import { processShared } from '../../src/utils/process-shared'
 import {
   captureFileReadRevisions,
@@ -25,6 +31,7 @@ import {
   readTeamBoard,
   recordFileEdits,
   recordFileReads,
+  registerTeamBoardRepo,
   resetTeamBoard,
   resolveTeamLiveness,
   resolveTeamMember,
@@ -33,6 +40,7 @@ import {
   teamIdFor,
   TEAM_ENTRY_DETAILS_MAX_LENGTH,
   TEAM_ENTRY_MAX_FILES,
+  truncateMemberLabel,
 } from '../../src/services/team-board'
 
 function sessionInfo(overrides: Partial<Session> & { id: string }): Session {
@@ -57,7 +65,7 @@ function sessionLookup(sessions: Record<string, Session | undefined>) {
 }
 
 function boardStore() {
-  return processShared('team-board.v6', () => {
+  return processShared('team-board.v7', () => {
     throw new Error('team board store missing')
   })
 }
@@ -313,7 +321,7 @@ describe('team-board nested orchestrators', () => {
     postNote('ses_root', 'ses_orch', 'brief update')
 
     expect(
-      formatTeamStartupContext({ teamID: 'ses_root', sessionID: 'ses_grand', isLive: liveAlways }),
+      formatTeamStartupContext({ teamID: 'ses_root', sessionID: 'ses_grand' }),
     ).toContain('- #1 orchestrator: brief update')
     expect(
       readTeamBoard({ teamID: 'ses_root', isLive: liveAlways, readerSessionID: 'ses_grand' }),
@@ -347,7 +355,7 @@ describe('team-board events', () => {
     vi.useRealTimers()
   })
 
-  test('takeTeamEvents shows siblings edits and notes but never its own events', () => {
+  test('takeTeamEvents shows sibling notes but never file edits or its own events', () => {
     recordFileEdits('root', 'a', [fileA])
     recordFileEdits('root', 'b', [fileB])
     postNote('root', 'a', 'note from a')
@@ -360,11 +368,7 @@ describe('team-board events', () => {
       since: 0,
     })
 
-    expect(events.map((event) => event.text)).toEqual([
-      'src/a.ts',
-      'src/b.ts',
-      'note from a',
-    ])
+    expect(events.map((event) => event.text)).toEqual(['note from a'])
   })
 
   test('takeTeamEvents shows the leader only notes', () => {
@@ -375,7 +379,7 @@ describe('team-board events', () => {
 
     expect(events).toEqual([
       {
-        seq: 2,
+        seq: 1,
         at: expect.any(Number),
         sessionID: 'a',
         kind: 'note',
@@ -421,7 +425,7 @@ describe('team-board events', () => {
     expect(all.map((event) => event.at)).toEqual([1000, 3000])
   })
 
-  test('takeTeamEvents hides pre-creation edits as well as pre-creation notes', () => {
+  test('takeTeamEvents hides pre-creation notes and ignores file edits', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date(1000))
     recordFileEdits('root', 'a', [fileA])
@@ -479,21 +483,22 @@ describe('team-board events', () => {
   test('formatTeamEvents labels the leader as orchestrator', () => {
     expect(
       formatTeamEvents('root', [
-        { seq: 1, at: 0, sessionID: 'root', kind: 'edit', text: 'src/a.ts' },
+        { seq: 1, at: 0, sessionID: 'root', kind: 'note', text: 'update' },
       ]),
     ).toBe(
       [
         '<team-activity>',
         'Activity from the other agents in this batch:',
-        '- orchestrator: edited src/a.ts',
+        '- orchestrator: update',
         '</team-activity>',
       ].join('\n'),
     )
   })
 
-  test('formatTeamEvents renders stale reads and suppresses duplicate edit events', () => {
+  test('formatTeamEvents renders stale reads alongside notes', () => {
     recordFileReads('root', 'a', [fileA, fileB])
     recordFileEdits('root', 'b', [fileA, fileB])
+    postNote('root', 'b', 'changed b')
     const events = takeTeamEvents({ teamID: 'root', sessionID: 'a', isLive: liveAlways, since: 0 })
     const stale = takeStaleReads('root', 'a').filter((item) => item.file.key === 'f1')
 
@@ -502,8 +507,8 @@ describe('team-board events', () => {
     expect(text).toContain(
       '- src/a.ts was edited by b since you read it: re-read before relying on or editing it',
     )
-    expect(text).not.toContain('- b: edited src/a.ts')
-    expect(text).toContain('- b: edited src/b.ts')
+    expect(text).toContain('- #1 b: changed b')
+    expect(text).not.toContain('- b: edited')
   })
 
   test('formatTeamEvents truncates a cached title to 60 characters', async () => {
@@ -516,8 +521,8 @@ describe('team-board events', () => {
       { seq: 1, at: 0, sessionID: 'ses_worker', kind: 'note', text: 'hello' },
     ])
 
-    expect(text).toContain(`- ${'x'.repeat(60)}: hello`)
-    expect(text).not.toContain('x'.repeat(61))
+    expect(text).toContain(`- ${'x'.repeat(59)}…: hello`)
+    expect(text).not.toContain('x'.repeat(60))
   })
 
   test('formatTeamEvents falls back to the session id when no member is cached', () => {
@@ -545,7 +550,7 @@ describe('team-board file edits and reads', () => {
     vi.useRealTimers()
   })
 
-  test('recordFileEdits bumps revision, records history, edited files, and edit events', () => {
+  test('recordFileEdits bumps revision, records history and edited files without pushing edit events', () => {
     recordFileEdits('root', 'a', [fileA])
 
     const team = boardStore().teams.get('root')!
@@ -567,16 +572,7 @@ describe('team-board file edits and reads', () => {
     expect(listActiveEdits('root', () => false)).toEqual([])
 
     const events = takeTeamEvents({ teamID: 'root', sessionID: 'b', isLive: liveAlways, since: 0 })
-    expect(events).toEqual([
-      {
-        seq: 1,
-        at: expect.any(Number),
-        sessionID: 'a',
-        kind: 'edit',
-        text: 'src/a.ts',
-        key: 'f1',
-      },
-    ])
+    expect(events).toEqual([])
   })
 
   test('recordFileEdits tracks the latest edited file per session and dedupes displays', () => {
@@ -946,7 +942,7 @@ describe('team-board entries', () => {
     expect(formatTeamEvents('root', events)).toContain(
       '- #1 [fact] b: sibling fact (files: src/a.ts, src/b.ts, src/c.ts, +1 more)',
     )
-    expect(formatTeamStartupContext({ teamID: 'root', sessionID: 'a', isLive: liveAlways })).toContain(
+    expect(formatTeamStartupContext({ teamID: 'root', sessionID: 'a' })).toContain(
       '- #1 [fact] b: sibling fact (files: src/a.ts, src/b.ts, src/c.ts, +1 more)',
     )
   })
@@ -1241,59 +1237,60 @@ describe('team-board startup context', () => {
   })
 
   test('renders guidance for an empty team without creating it', () => {
-    const text = formatTeamStartupContext({ teamID: 'ghost', sessionID: 'a', isLive: liveAlways })
+    const text = formatTeamStartupContext({ teamID: 'ghost', sessionID: 'a' })
 
     expect(text.startsWith('<team-context>')).toBe(true)
     expect(text.endsWith('</team-context>')).toBe(true)
     expect(text).toContain(
       '- Files are never locked across turns; stale writes are refused immediately so you can re-read and retry without waiting. Never use `sleep` to wait on siblings.',
     )
+    expect(text).toContain('team-read')
     expect(text).not.toContain('Files edited by active siblings:')
     expect(text).not.toContain('Current team board entries:')
     expect(hasTeam('ghost')).toBe(false)
   })
 
-  test('shows active sibling edits and entries and advances the cursor', () => {
+  test('shows entries without active sibling edits and advances the cursor', () => {
     recordFileEdits('root', 'b', [fileA])
     recordFileEdits('root', 'a', [fileB])
     postNote('root', 'b', 'sibling fact', { kind: 'fact', details: 'more' })
     postNote('root', 'a', 'own note')
 
-    const text = formatTeamStartupContext({ teamID: 'root', sessionID: 'a', isLive: liveAlways })
+    const text = formatTeamStartupContext({ teamID: 'root', sessionID: 'a' })
 
-    expect(text).toContain('Files edited by active siblings:')
-    expect(text).toContain('- b: edited src/a.ts')
-    expect(text).not.toContain('- a: edited src/b.ts')
+    expect(text).not.toContain('Files edited by active siblings:')
+    expect(text).not.toContain('edited src/a.ts')
+    expect(text).not.toContain('edited src/b.ts')
     expect(text).toContain('Current team board entries:')
     expect(text).toContain('- #1 [fact] b: sibling fact (team-read id=1)')
     expect(text).not.toContain('own note')
     expect(text).not.toContain('more')
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways })).toContain(
+      'Recently edited files (active siblings):',
+    )
+    expect(readTeamBoard({ teamID: 'root', isLive: liveAlways })).toContain('- src/a.ts (b)')
     expect(takeTeamEvents({ teamID: 'root', sessionID: 'a', isLive: liveAlways, since: 0 })).toEqual([])
   })
 
-  test('caps active sibling edits per sibling and keeps the most recent files', () => {
+  test('omits active sibling edits from startup context while team-read still lists them', () => {
     for (let index = 0; index < MAX_DISPLAYED_EDITS_PER_SIBLING + 2; index += 1) {
       recordFileEdits('root', 'b', [{ key: `b${index}`, display: `src/b-${index}.ts` }])
     }
-    for (let index = 0; index < MAX_DISPLAYED_EDITS_PER_SIBLING + 1; index += 1) {
-      recordFileEdits('root', 'c', [{ key: `c${index}`, display: `src/c-${index}.ts` }])
-    }
+    postNote('root', 'b', 'hello')
 
-    const text = formatTeamStartupContext({ teamID: 'root', sessionID: 'a', isLive: liveAlways })
+    const text = formatTeamStartupContext({ teamID: 'root', sessionID: 'a' })
 
-    expect(text).toContain('Files edited by active siblings:')
-    expect(text).toContain('- b: edited src/b-2.ts')
-    expect(text).toContain('- b: edited src/b-11.ts')
-    expect(text).not.toContain('- b: edited src/b-1.ts')
-    expect(text).not.toContain('- b: edited src/b-0.ts')
-    expect(text).toContain('- b: +2 more edited files')
-    expect(text).toContain('- c: edited src/c-1.ts')
-    expect(text).toContain('- c: edited src/c-10.ts')
-    expect(text).not.toContain('- c: edited src/c-0.ts')
-    expect(text).toContain('- c: +1 more edited file')
+    expect(text).not.toContain('Files edited by active siblings:')
+    expect(text).not.toContain('edited src/b-2.ts')
+    expect(text).toContain('active sibling edits')
+
+    const board = readTeamBoard({ teamID: 'root', isLive: liveAlways })
+    expect(board).toContain('Recently edited files (active siblings):')
+    expect(board).toContain('- src/b-2.ts (b)')
+    expect(board).toContain('- +2 more edited files (b)')
   })
 
-  test('caps total displayed active sibling edits across siblings', () => {
+  test('team-read caps total active sibling edits while startup context omits them', () => {
     for (let sibling = 0; sibling < 4; sibling += 1) {
       for (let index = 0; index < MAX_DISPLAYED_EDITS_PER_SIBLING; index += 1) {
         recordFileEdits('root', `s${sibling}`, [
@@ -1303,23 +1300,24 @@ describe('team-board startup context', () => {
     }
     recordFileEdits('root', 's4', [{ key: 's4-0', display: 'src/s4-0.ts' }])
 
-    const text = formatTeamStartupContext({ teamID: 'root', sessionID: 'a', isLive: liveAlways })
+    const text = formatTeamStartupContext({ teamID: 'root', sessionID: 'a' })
 
-    expect(text).toContain('- s0: edited src/s0-9.ts')
-    expect(text).toContain('- s3: edited src/s3-9.ts')
-    expect(text).not.toContain('- s4: edited')
-    expect(text).toContain('- (+1 more edited file from other active siblings)')
+    expect(text).not.toContain('Files edited by active siblings:')
+    expect(text).not.toContain('edited src/s0-9.ts')
+
+    const board = readTeamBoard({ teamID: 'root', isLive: liveAlways })
+    expect(board).toContain('- src/s0-9.ts (s0)')
+    expect(board).toContain('- src/s3-9.ts (s3)')
+    expect(board).not.toContain('- src/s4-')
+    expect(board).toContain('- (+1 more edited file from other active siblings)')
   })
 
-  test('omits active edits when siblings are not live', () => {
-    recordFileEdits('root', 'b', [fileA])
+  test('startup context guides readers to team-read for active sibling edits', () => {
+    const text = formatTeamStartupContext({ teamID: 'root', sessionID: 'a' })
 
-    const text = formatTeamStartupContext({
-      teamID: 'root',
-      sessionID: 'a',
-      isLive: () => false,
-    })
-
+    expect(text).toContain(
+      '- Pull full details, active sibling edits, or prior sibling notes/completions with `team-read` (`id`/`ids`, `kind`, `file`, `query`, or no args for an overview).',
+    )
     expect(text).not.toContain('Files edited by active siblings:')
   })
 
@@ -1329,7 +1327,6 @@ describe('team-board startup context', () => {
     const text = formatTeamStartupContext({
       teamID: 'root',
       sessionID: 'a',
-      isLive: liveAlways,
       maxEntries: 5,
     })
 
@@ -1370,5 +1367,351 @@ describe('team-board startup context', () => {
 
     const second = await resolveTeamMember(client, 'ses_child')
     expect(second).not.toBe(first)
+  })
+
+  test('root orchestrator never gets pending stale notices when a child edits a file', () => {
+    recordFileReads('ses_root', 'ses_root', [fileA])
+    recordFileEdits('ses_root', 'ses_child', [fileA])
+
+    expect(hasPendingStaleNotices('ses_root', 'ses_root')).toBe(false)
+    expect(takeStaleReads('ses_root', 'ses_root')).toEqual([])
+  })
+
+  test('truncateMemberLabel truncates cleanly at punctuation, words, paths, and long tokens', () => {
+    expect(truncateMemberLabel('short label')).toBe('short label')
+    expect(truncateMemberLabel('  spaced   out\tlabel  ')).toBe('spaced out label')
+    expect(truncateMemberLabel('x', 0)).toBe('')
+    expect(truncateMemberLabel('abcdef', 1)).toBe('a')
+
+    expect(truncateMemberLabel('investigate auth middleware regression, please', 34)).toBe(
+      'investigate auth middleware…',
+    )
+    expect(truncateMemberLabel('fix src/services/team-board persistence issue', 30)).toBe(
+      'fix src/services/team-board…',
+    )
+    expect(truncateMemberLabel('investigate long-word-description', 14)).toBe(
+      'investigate…',
+    )
+    expect(truncateMemberLabel('x'.repeat(70), 60)).toBe(`${'x'.repeat(59)}…`)
+  })
+
+  test('persists entries across a simulated restart and lazily hydrates them', async () => {
+    const testDb = createTestDb()
+    const repo = createTeamBoardRepo(testDb.db)
+    const dispose = registerTeamBoardRepo(repo)
+    try {
+      const get = sessionLookup({
+        ses_root: sessionInfo({ id: 'ses_root', title: 'Root' }),
+        ses_child: sessionInfo({ id: 'ses_child', parentID: 'ses_root', title: 'Backend Coder' }),
+      })
+      const { client } = createFakeForgeClient({ session: { get } })
+      await resolveTeamMember(client, 'ses_child')
+
+      const first = postNote('ses_root', 'ses_child', 'persisted headline', {
+        kind: 'interface',
+        details: 'important details',
+        key: 'api',
+        files: ['src/a.ts'],
+      })
+      expect(first).toMatchObject({ id: 1, authorLabel: 'Backend Coder' })
+
+      const updated = postNote('ses_root', 'ses_child', 'persisted updated', {
+        kind: 'interface',
+        details: 'updated details',
+        key: 'api',
+        files: ['src/a.ts'],
+      })
+      expect(updated.id).toBe(first.id)
+      expect(updated.authorLabel).toBe('Backend Coder')
+
+      boardStore().teams.clear()
+      boardStore().members.clear()
+
+      expect(boardStore().teams.has('ses_root')).toBe(false)
+      expect(hasTeam('ses_root')).toBe(true)
+
+      boardStore().teams.clear()
+      const read = readTeamBoard({ teamID: 'ses_root', isLive: liveAlways, id: first.id })
+      expect(read).toContain('#1 [interface] Backend Coder: persisted updated (files: src/a.ts)')
+      expect(read).toContain('updated details')
+
+      boardStore().teams.clear()
+      const context = formatTeamStartupContext({ teamID: 'ses_root', sessionID: 'ses_other' })
+      expect(context).toContain(
+        '- #1 [interface] Backend Coder: persisted updated (files: src/a.ts) (team-read id=1)',
+      )
+
+      const next = postNote('ses_root', 'ses_child', 'second note', { key: 'other' })
+      expect(next.id).toBe(2)
+
+      forgetTeamSession('ses_root')
+      expect(hasTeam('ses_root')).toBe(false)
+      expect(repo.listEntries('ses_root')).toEqual([])
+
+      dispose()
+      dispose()
+      expect(boardStore().repos).toEqual([])
+    } finally {
+      dispose()
+      testDb.cleanup()
+    }
+  })
+})
+
+describe('team-board persistence resilience', () => {
+  beforeEach(() => {
+    resetTeamBoard()
+  })
+
+  test('caches empty lookups and invalidates on team creation and repo registration', () => {
+    const listEntries = vi.fn((): TeamBoardEntryRecord[] => [])
+    const dispose = registerTeamBoardRepo({
+      listEntries,
+      upsertEntry: vi.fn(),
+      deleteTeam: vi.fn(),
+    })
+    try {
+      expect(hasTeam('solo')).toBe(false)
+      expect(hasTeam('solo')).toBe(false)
+      expect(listEntries).toHaveBeenCalledTimes(1)
+
+      const secondListEntries = vi.fn((): TeamBoardEntryRecord[] => [])
+      const disposeSecond = registerTeamBoardRepo({
+        listEntries: secondListEntries,
+        upsertEntry: vi.fn(),
+        deleteTeam: vi.fn(),
+      })
+      expect(hasTeam('solo')).toBe(false)
+      expect(secondListEntries).toHaveBeenCalledTimes(1)
+      disposeSecond()
+
+      expect(hasTeam('solo')).toBe(false)
+      expect(listEntries).toHaveBeenCalledTimes(2)
+      expect(boardStore().emptyTeams.has('solo')).toBe(true)
+
+      postNote('solo', 'a', 'hello')
+      expect(boardStore().emptyTeams.has('solo')).toBe(false)
+      boardStore().teams.clear()
+      expect(hasTeam('solo')).toBe(false)
+      expect(listEntries).toHaveBeenCalledTimes(3)
+    } finally {
+      dispose()
+    }
+  })
+
+  test('failed hydration keeps edits in memory and refuses to overwrite persisted entries', () => {
+    let failing = true
+    const persisted: TeamBoardEntryRecord[] = [
+      { id: 1, at: 1000, sessionID: 'a', kind: 'note', text: 'persisted' },
+    ]
+    const upsertEntry = vi.fn()
+    const listEntries = vi.fn((): TeamBoardEntryRecord[] => {
+      if (failing) throw new Error('database is locked')
+      return persisted.map((record) => ({ ...record }))
+    })
+    const dispose = registerTeamBoardRepo(
+      {
+        listEntries,
+        upsertEntry,
+        deleteTeam: vi.fn(),
+      },
+      createMockLogger(),
+    )
+    try {
+      expect(() => postNote('root', 'b', 'blocked')).toThrow('Failed to load team board for root')
+      expect(upsertEntry).not.toHaveBeenCalled()
+      expect(boardStore().emptyTeams.has('root')).toBe(false)
+
+      recordFileEdits('root', 'a', [fileA])
+      const team = boardStore().teams.get('root')
+      expect(team?.hydrated).toBe(false)
+      expect(team?.fileHistory.get(fileA.key)?.rev).toBe(1)
+      expect(boardStore().emptyTeams.has('root')).toBe(false)
+
+      failing = false
+      const recovered = postNote('root', 'b', 'after recovery')
+      expect(recovered.id).toBe(2)
+      expect(team?.hydrated).toBe(true)
+      expect(team?.entries.map((entry) => [entry.id, entry.text])).toEqual([
+        [1, 'persisted'],
+        [2, 'after recovery'],
+      ])
+      expect(upsertEntry).toHaveBeenCalledTimes(1)
+      expect(upsertEntry).toHaveBeenCalledWith(
+        'root',
+        expect.objectContaining({ id: 2, text: 'after recovery' }),
+        expect.any(Number),
+      )
+    } finally {
+      dispose()
+    }
+  })
+
+  test('hydrates persisted entries when a team is created before a repo is registered', () => {
+    recordFileEdits('root', 'a', [fileA])
+    expect(boardStore().teams.get('root')?.hydrated).toBe(false)
+
+    const upsertEntry = vi.fn()
+    const dispose = registerTeamBoardRepo({
+      listEntries: vi.fn((): TeamBoardEntryRecord[] => [
+        { id: 4, at: 100, sessionID: 'root', kind: 'interface', text: 'existing contract' },
+      ]),
+      upsertEntry,
+      deleteTeam: vi.fn(),
+    })
+    try {
+      const posted = postNote('root', 'b', 'follow-up')
+      expect(posted.id).toBe(5)
+      expect(boardStore().teams.get('root')?.hydrated).toBe(true)
+      expect(upsertEntry).toHaveBeenCalledWith(
+        'root',
+        expect.objectContaining({ id: 5, text: 'follow-up' }),
+        expect.any(Number),
+      )
+      expect(readTeamBoard({ teamID: 'root', isLive: () => false, id: 4 })).toContain('existing contract')
+    } finally {
+      dispose()
+    }
+  })
+
+  test('hydration preserves saved ids and merges pre-repo local notes without id or key collisions', () => {
+    const { db, cleanup } = createTestDb()
+    try {
+      const repo = createTeamBoardRepo(db)
+      repo.upsertEntry(
+        'root',
+        { id: 1, at: 100, sessionID: 'root', kind: 'interface', text: 'saved one' },
+        100,
+      )
+      repo.upsertEntry(
+        'root',
+        { id: 2, at: 200, sessionID: 'root', kind: 'fact', key: 'shared', text: 'saved keyed' },
+        100,
+      )
+
+      postNote('root', 'a', 'local unkeyed')
+      postNote('root', 'a', 'local updated keyed', { kind: 'fact', key: 'shared' })
+
+      const dispose = registerTeamBoardRepo(repo)
+      try {
+        const posted = postNote('root', 'b', 'after attach')
+        expect(posted.id).toBe(4)
+
+        const persisted = repo.listEntries('root')
+        expect(persisted.map((entry) => [entry.id, entry.key ?? null, entry.text])).toEqual([
+          [1, null, 'saved one'],
+          [2, 'shared', 'local updated keyed'],
+          [3, null, 'local unkeyed'],
+          [4, null, 'after attach'],
+        ])
+        const events = takeTeamEvents({ teamID: 'root', sessionID: 'c', isLive: () => true, since: 0 })
+        expect(events.map((event) => [event.entryId, event.text])).toEqual([
+          [3, 'local unkeyed'],
+          [2, 'local updated keyed'],
+          [4, 'after attach'],
+        ])
+      } finally {
+        dispose()
+      }
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('logs repo failures instead of swallowing them', () => {
+    const listLogger = createMockLogger()
+    const disposeList = registerTeamBoardRepo(
+      {
+        listEntries: vi.fn((): TeamBoardEntryRecord[] => {
+          throw new Error('locked')
+        }),
+        upsertEntry: vi.fn(),
+        deleteTeam: vi.fn(),
+      },
+      listLogger,
+    )
+    try {
+      expect(hasTeam('root')).toBe(false)
+      expect(listLogger.error).toHaveBeenCalledWith(
+        '[team] listEntries failed for team root: locked',
+      )
+    } finally {
+      disposeList()
+    }
+
+    const upsertLogger = createMockLogger()
+    const disposeUpsert = registerTeamBoardRepo(
+      {
+        listEntries: vi.fn((): TeamBoardEntryRecord[] => []),
+        upsertEntry: vi.fn(() => {
+          throw new Error('disk full')
+        }),
+        deleteTeam: vi.fn(),
+      },
+      upsertLogger,
+    )
+    try {
+      postNote('root', 'a', 'hello')
+      expect(upsertLogger.error).toHaveBeenCalledWith(
+        '[team] upsertEntry failed for team root: disk full',
+      )
+    } finally {
+      disposeUpsert()
+    }
+
+    const deleteLogger = createMockLogger()
+    const disposeDelete = registerTeamBoardRepo(
+      {
+        listEntries: vi.fn((): TeamBoardEntryRecord[] => []),
+        upsertEntry: vi.fn(),
+        deleteTeam: vi.fn(() => {
+          throw new Error('busy')
+        }),
+      },
+      deleteLogger,
+    )
+    try {
+      forgetTeamSession('root')
+      expect(deleteLogger.error).toHaveBeenCalledWith(
+        '[team] deleteTeam failed for team root: busy',
+      )
+    } finally {
+      disposeDelete()
+    }
+  })
+
+  test('keyed update preserves authorLabel for the same session when member title is uncached', () => {
+    const { db, cleanup } = createTestDb()
+    try {
+      const repo = createTeamBoardRepo(db)
+      repo.upsertEntry(
+        'root',
+        {
+          id: 1,
+          at: 100,
+          sessionID: 'child-1',
+          authorLabel: 'Saved Sibling',
+          kind: 'fact',
+          key: 'contract',
+          text: 'v1',
+        },
+        100,
+      )
+      const dispose = registerTeamBoardRepo(repo)
+      try {
+        postNote('root', 'child-1', 'v2', { kind: 'fact', key: 'contract' })
+        expect(readTeamBoard({ teamID: 'root', isLive: () => false, id: 1 })).toContain(
+          '#1 [fact] Saved Sibling: v2',
+        )
+        expect(repo.listEntries('root')[0]?.authorLabel).toBe('Saved Sibling')
+
+        postNote('root', 'child-2', 'v3', { kind: 'fact', key: 'contract' })
+        expect(repo.listEntries('root')[0]?.authorLabel).toBeUndefined()
+      } finally {
+        dispose()
+      }
+    } finally {
+      cleanup()
+    }
   })
 })

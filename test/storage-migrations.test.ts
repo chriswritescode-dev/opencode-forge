@@ -2311,6 +2311,74 @@ test('migration 163 is idempotent', () => {
   db.close()
 })
 
+test('migration 164 creates team_board_entries with key and age indexes', () => {
+  const dbPath = createTempDb()
+  const db = new Database(dbPath)
+  applyMigrationsThrough(db, '163')
+  applySingleMigration(db, '164')
+
+  const cols = loopTableColumns(db, 'team_board_entries')
+  expect(cols).toEqual([
+    'team_id',
+    'id',
+    'at',
+    'session_id',
+    'author_label',
+    'kind',
+    'text',
+    'details',
+    'entry_key',
+    'files',
+  ])
+  const pkInfo = db.prepare('PRAGMA table_info(team_board_entries)').all() as Array<{ name: string; pk: number }>
+  expect(pkInfo.find((c) => c.name === 'team_id')?.pk).toBe(1)
+  expect(pkInfo.find((c) => c.name === 'id')?.pk).toBe(2)
+
+  expect(indexExists(db, 'idx_team_board_entries_team_key')).toBe(true)
+  expect(indexExists(db, 'idx_team_board_entries_team_at')).toBe(true)
+  const keyIdx = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_team_board_entries_team_key'").get() as { sql: string }
+  expect(keyIdx.sql).toContain('entry_key IS NOT NULL')
+
+  const insert = db.prepare(`
+    INSERT INTO team_board_entries (
+      team_id, id, at, session_id, author_label, kind, text, details, entry_key, files
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+  insert.run('team-1', 1, 10, 'sess-1', 'coder', 'message', 'hello', null, 'key-1', '["src/a.ts"]')
+  expect(() =>
+    insert.run('team-1', 2, 11, 'sess-1', null, 'message', 'dup', null, 'key-1', null),
+  ).toThrow(/UNIQUE constraint failed/)
+  expect(() =>
+    insert.run('team-1', 1, 12, 'sess-1', null, 'message', 'dup-id', null, null, null),
+  ).toThrow(/UNIQUE constraint failed/)
+  insert.run('team-1', 2, 11, 'sess-1', null, 'message', 'null-key-1', null, null, null)
+  insert.run('team-1', 3, 12, 'sess-1', null, 'message', 'null-key-2', null, null, null)
+  insert.run('team-2', 1, 10, 'sess-2', null, 'message', 'other-team', null, 'key-1', null)
+
+  const count = db.prepare('SELECT COUNT(*) AS count FROM team_board_entries').get() as { count: number }
+  expect(count.count).toBe(4)
+
+  db.close()
+})
+
+test('migration 164 is idempotent', () => {
+  const dbPath = createTempDb()
+  const db = new Database(dbPath)
+  applyMigrationsThrough(db, '163')
+
+  applySingleMigration(db, '164')
+  expect(() => applySingleMigration(db, '164')).not.toThrow()
+
+  const cols = loopTableColumns(db, 'team_board_entries')
+  for (const name of ['team_id', 'id', 'entry_key', 'files']) {
+    expect(cols.filter((c) => c === name).length).toBe(1)
+  }
+  expect(indexExists(db, 'idx_team_board_entries_team_key')).toBe(true)
+  expect(indexExists(db, 'idx_team_board_entries_team_at')).toBe(true)
+
+  db.close()
+})
+
 test('deleting a loop cascades its section_dependencies rows away', () => {
   const dbPath = createTempDb()
   const db = openForgeDatabase(dbPath)

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
@@ -262,5 +262,31 @@ describe('readOpencodeConfig', () => {
     withConfigFile(JSON.stringify(['a']), path => {
       expect(() => readOpencodeConfig(path)).toThrow(/Invalid opencode config/)
     })
+  })
+})
+
+describe('verify-opencode host service isolation', () => {
+  const source = readFileSync(join(process.cwd(), 'scripts/verify-opencode.ts'), 'utf-8')
+
+  test('never invokes opencode service or --service', () => {
+    expect(source).not.toMatch(/\[\s*['"]service['"]/)
+    expect(source).not.toContain('--service')
+  })
+
+  test('every opencode run, debug, and session invocation passes --standalone or --server', () => {
+    const calls = [...source.matchAll(/\[\s*['"](?:run|debug|session)['"][^\]]*\]/g)]
+    expect(calls.length).toBeGreaterThan(0)
+    for (const match of calls) {
+      expect(match[0]).toMatch(/['"]--(?:standalone|server)['"]/)
+    }
+  })
+
+  test('isolated serve binds explicitly to 127.0.0.1 and an ephemeral --port', () => {
+    const calls = [...source.matchAll(/\[\s*['"]serve['"][^\]]*\]/g)]
+    expect(calls.length).toBeGreaterThan(0)
+    for (const match of calls) {
+      expect(match[0]).toContain("'--hostname', '127.0.0.1'")
+      expect(match[0]).toContain("'--port'")
+    }
   })
 })

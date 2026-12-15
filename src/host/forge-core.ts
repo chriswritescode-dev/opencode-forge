@@ -8,7 +8,7 @@ import { buildAgents, type AgentDefinitionsByRole } from '../agents'
 import { createConfigHandler } from '../config'
 import type { ChatMessageOutput } from '../hooks/session'
 import { createSessionHooks, createLoopEventHandler } from '../hooks'
-import { initializeDatabase, resolveOpencodeToolOutputDir, closeDatabase, createLoopsRepo, createPlansRepo, createReviewFindingsRepo, createSectionPlansRepo, createLoopSessionUsageRepo, createLoopTransitionsRepo, createPlanAmendmentsRepo, createLoopAttemptsRepo, createSessionSandboxPreferencesRepo, createSessionAutoApproveRepo, type SessionSandboxDesiredState } from '../storage'
+import { initializeDatabase, resolveOpencodeToolOutputDir, closeDatabase, createLoopsRepo, createPlansRepo, createReviewFindingsRepo, createSectionPlansRepo, createLoopSessionUsageRepo, createLoopTransitionsRepo, createPlanAmendmentsRepo, createLoopAttemptsRepo, createSessionSandboxPreferencesRepo, createSessionAutoApproveRepo, createTeamBoardRepo, type SessionSandboxDesiredState } from '../storage'
 import type { LoopChangeNotifier } from '../loop'
 import { resolveBundledContainerDir, resolvePromptsDir } from '../setup'
 import { resolveSkillsDir } from '../install/paths'
@@ -39,7 +39,7 @@ import { createLoopStatusRunner } from '../tools/loop'
 import { createToolExecuteBeforeHook, createToolExecuteAfterHook, createPlanApprovalEventHook } from '../hooks'
 import { createSandboxToolBeforeHook, createSandboxToolAfterHook } from '../hooks/sandbox-tools'
 import { createTeamEventHook, createTeamInstructionsSync, createTeamNoticeProvider, createTeamToolAfterHook, createTeamToolBeforeHook } from '../hooks/team-coordination'
-import { clearPendingReadRevisions } from '../services/team-board'
+import { clearPendingReadRevisions, registerTeamBoardRepo } from '../services/team-board'
 import type { ToolAfterInput, ToolAfterOutput, ToolBeforeInput, ToolBeforeOutput } from '../hooks/tool-hook-types'
 import type { ToolDefinition } from '../tools/tool'
 import type { ForgeWorkspaceAdapter } from '../workspace/forge-adapter'
@@ -711,6 +711,8 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
   const loopTransitionsRepo = createLoopTransitionsRepo(db)
   const planAmendmentsRepo = createPlanAmendmentsRepo(db)
   const loopAttemptsRepo = createLoopAttemptsRepo(db)
+  const teamBoardRepo = createTeamBoardRepo(db)
+  const unregisterTeamBoardRepo = registerTeamBoardRepo(teamBoardRepo, logger)
 
   const notifyLoopChange = createLoopChangeNotifier({
     directory,
@@ -755,6 +757,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       } catch (err) {
         logger.error('Error during session sandbox controller disposal', err)
       } finally {
+        unregisterTeamBoardRepo()
         closeDatabase(db)
         logger.log('Plugin cleanup complete')
       }
