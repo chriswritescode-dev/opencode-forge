@@ -3,7 +3,8 @@ import type { Session } from '../../src/client/port'
 import { createFakeForgeClient } from '../helpers/fake-client'
 import { processShared } from '../../src/utils/process-shared'
 import {
-  acquireFileWriteLocks,
+  captureFileReadRevisions,
+  clearPendingReadRevisions,
   findStaleFilesForWrite,
   forgetTeamSession,
   formatStaleWriteError,
@@ -14,17 +15,15 @@ import {
   hasTeam,
   hasTeamContextSeeded,
   hasUnseenTeamEvents,
-  IN_FLIGHT_LOCK_TIMEOUT_MS,
   listActiveEdits,
   markTeamContextSeeded,
+  MAX_EDITED_FILES_PER_SESSION,
   MAX_EDITS_PER_FILE,
   MAX_FILE_HISTORIES_PER_TEAM,
   postNote,
   readTeamBoard,
   recordFileEdits,
   recordFileReads,
-  releaseFileWriteLocks,
-  releaseSessionWriteLocks,
   resetTeamBoard,
   resolveTeamLiveness,
   resolveTeamMember,
@@ -57,7 +56,7 @@ function sessionLookup(sessions: Record<string, Session | undefined>) {
 }
 
 function boardStore() {
-  return processShared('team-board.v5', () => {
+  return processShared('team-board.v6', () => {
     throw new Error('team board store missing')
   })
 }
@@ -140,325 +139,23 @@ describe('team-board', () => {
   })
 })
 
-describe('team-board in-flight write locks', () => {
+describe('team-board pending read revisions', () => {
   beforeEach(() => {
     resetTeamBoard()
   })
 
-  afterEach(() => {
-    vi.useRealTimers()
-  })
+  test('clearPendingReadRevisions clears pending read revisions for a failed read call', () => {
+    captureFileReadRevisions('root', 'read_1', [fileA.key])
 
-  test('IN_FLIGHT_LOCK_TIMEOUT_MS is 10 seconds', () => {
-    expect(IN_FLIGHT_LOCK_TIMEOUT_MS).toBe(10_000)
-  })
+    expect(boardStore().pendingReadRevs.has('read_1')).toBe(true)
 
-  test('acquireFileWriteLocks returns immediately for an empty key list', async () => {
-    await acquireFileWriteLocks({ teamID: 'root', sessionID: 'a', callID: 'c1', keys: [] })
+    clearPendingReadRevisions('read_1')
 
-    expect(boardStore().inFlightCalls.size).toBe(0)
-    expect(boardStore().fileLocks.size).toBe(0)
-  })
+    expect(boardStore().pendingReadRevs.has('read_1')).toBe(false)
 
-  test('acquireFileWriteLocks serializes writes to the same file until release', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'a',
-      callID: 'c1',
-      keys: ['f1'],
-    })
-    let secondAcquired = false
-    const second = acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'b',
-      callID: 'c2',
-      keys: ['f1'],
-    }).then(() => {
-      secondAcquired = true
-    })
-
-    await Promise.resolve()
-    expect(secondAcquired).toBe(false)
-
-    releaseFileWriteLocks('c1')
-    await second
-
-    expect(secondAcquired).toBe(true)
-    releaseFileWriteLocks('c2')
-    expect(boardStore().fileLocks.size).toBe(0)
-  })
-
-  test('acquireFileWriteLocks deduplicates and sorts keys', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'a',
-      callID: 'c1',
-      keys: ['b', 'a', 'b'],
-    })
-
-    expect(boardStore().inFlightCalls.get('c1')?.keys).toEqual(['a', 'b'])
-    releaseFileWriteLocks('c1')
-  })
-
-  test('sorted sequential acquisition does not hold later keys while waiting and never deadlocks', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'holder',
-      callID: 'c0',
-      keys: ['a'],
-    })
-    let waitingDone = false
-    const waiting = acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'waiter',
-      callID: 'c1',
-      keys: ['b', 'a'],
-    }).then(() => {
-      waitingDone = true
-    })
-
-    await Promise.resolve()
-    expect(waitingDone).toBe(false)
-    expect(boardStore().fileLocks.has('root\u0000b')).toBe(false)
-
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'other',
-      callID: 'c2',
-      keys: ['b'],
-    })
-
-    releaseFileWriteLocks('c2')
-    releaseFileWriteLocks('c0')
-    await waiting
-
-    expect(waitingDone).toBe(true)
-    expect(boardStore().inFlightCalls.get('c1')?.keys).toEqual(['a', 'b'])
-    releaseFileWriteLocks('c1')
-  })
-
-  test('concurrent reverse-order multi-file calls both finish once the first releases', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'a',
-      callID: 'c1',
-      keys: ['a', 'b'],
-    })
-    let secondDone = false
-    const second = acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'b',
-      callID: 'c2',
-      keys: ['b', 'a'],
-    }).then(() => {
-      secondDone = true
-    })
-
-    await Promise.resolve()
-    expect(secondDone).toBe(false)
-
-    releaseFileWriteLocks('c1')
-    await second
-
-    expect(secondDone).toBe(true)
-    expect(boardStore().inFlightCalls.get('c2')?.keys).toEqual(['a', 'b'])
-    releaseFileWriteLocks('c2')
-  })
-
-  test('safety TTL auto-releases a leaked lock', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'a',
-      callID: 'c1',
-      keys: ['f1'],
-      timeoutMs: 20,
-    })
-    const timer = boardStore().inFlightCalls.get('c1')?.timer as { unref?: () => void } | null
-    expect(timer).not.toBeNull()
-    expect(typeof timer?.unref).toBe('function')
-
-    let secondAcquired = false
-    const second = acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'b',
-      callID: 'c2',
-      keys: ['f1'],
-    }).then(() => {
-      secondAcquired = true
-    })
-    await Promise.resolve()
-    expect(secondAcquired).toBe(false)
-
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    await second
-
-    expect(secondAcquired).toBe(true)
-    expect(boardStore().inFlightCalls.has('c1')).toBe(false)
-    releaseFileWriteLocks('c2')
-  })
-
-  test('a queued waiter timeout starts only after it acquires the lock', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'a',
-      callID: 'c1',
-      keys: ['f1'],
-    })
-    let waiterAcquired = false
-    const waiter = acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'b',
-      callID: 'c2',
-      keys: ['f1'],
-      timeoutMs: 20,
-    }).then(() => {
-      waiterAcquired = true
-    })
-
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    expect(waiterAcquired).toBe(false)
-    expect(boardStore().inFlightCalls.has('c2')).toBe(true)
-    expect(boardStore().inFlightCalls.get('c2')?.timer).toBeNull()
-
-    releaseFileWriteLocks('c1')
-    await waiter
-
-    expect(waiterAcquired).toBe(true)
-    expect(boardStore().inFlightCalls.has('c2')).toBe(true)
-
-    await new Promise((resolve) => setTimeout(resolve, 50))
-
-    expect(boardStore().inFlightCalls.has('c2')).toBe(false)
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'c',
-      callID: 'c3',
-      keys: ['f1'],
-    })
-    releaseFileWriteLocks('c3')
-  })
-
-  test('releaseFileWriteLocks is idempotent and unknown calls are ignored', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'a',
-      callID: 'c1',
-      keys: ['f1'],
-    })
-
-    releaseFileWriteLocks('c1')
-    releaseFileWriteLocks('c1')
-    releaseFileWriteLocks('unknown')
-
-    expect(boardStore().inFlightCalls.has('c1')).toBe(false)
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'b',
-      callID: 'c2',
-      keys: ['f1'],
-    })
-    releaseFileWriteLocks('c2')
-  })
-
-  test('acquireFileWriteLocks releases an existing call with the same callID first', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'a',
-      callID: 'c1',
-      keys: ['f1'],
-    })
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'a',
-      callID: 'c1',
-      keys: ['f2'],
-    })
-
-    expect(boardStore().inFlightCalls.get('c1')?.keys).toEqual(['f2'])
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'b',
-      callID: 'c2',
-      keys: ['f1'],
-    })
-    releaseFileWriteLocks('c2')
-    releaseFileWriteLocks('c1')
-  })
-
-  test('releaseSessionWriteLocks releases only that session calls', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'a',
-      callID: 'c1',
-      keys: ['f1'],
-    })
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'c',
-      callID: 'c3',
-      keys: ['f2'],
-    })
-    const waiting = acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'b',
-      callID: 'c2',
-      keys: ['f1'],
-    })
-
-    releaseSessionWriteLocks('a')
-    await waiting
-
-    expect(boardStore().inFlightCalls.has('c1')).toBe(false)
-    expect(boardStore().inFlightCalls.has('c3')).toBe(true)
-    expect(boardStore().inFlightCalls.has('c2')).toBe(true)
-
-    releaseSessionWriteLocks('c')
-    releaseFileWriteLocks('c2')
-    expect(boardStore().inFlightCalls.size).toBe(0)
-  })
-
-  test('releasing a call while it waits on a later key cleans up the already-acquired lock', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'holder',
-      callID: 'cHold',
-      keys: ['b'],
-    })
-    const waiting = acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'waiter',
-      callID: 'cWait',
-      keys: ['a', 'b'],
-    })
-
-    releaseFileWriteLocks('cWait')
-    await waiting
-
-    expect(boardStore().inFlightCalls.has('cWait')).toBe(false)
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'next',
-      callID: 'cNext',
-      keys: ['a'],
-    })
-    expect(boardStore().inFlightCalls.has('cNext')).toBe(true)
-    releaseFileWriteLocks('cNext')
-    releaseFileWriteLocks('cHold')
-    expect(boardStore().fileLocks.size).toBe(0)
-  })
-
-  test('resetTeamBoard clears in-flight calls and lock queues', async () => {
-    await acquireFileWriteLocks({
-      teamID: 'root',
-      sessionID: 'a',
-      callID: 'c1',
-      keys: ['f1'],
-    })
-
-    resetTeamBoard()
-
-    expect(boardStore().inFlightCalls.size).toBe(0)
-    expect(boardStore().fileLocks.size).toBe(0)
+    captureFileReadRevisions('root', 'read_2', [fileA.key])
+    clearPendingReadRevisions('read_2')
+    expect(boardStore().pendingReadRevs.has('read_2')).toBe(false)
   })
 })
 
@@ -939,6 +636,17 @@ describe('team-board file edits and reads', () => {
     expect(histories.has(`k${MAX_FILE_HISTORIES_PER_TEAM}`)).toBe(true)
   })
 
+  test('edited files are LRU-capped per session', () => {
+    for (let index = 0; index <= MAX_EDITED_FILES_PER_SESSION; index += 1) {
+      recordFileEdits('root', 'a', [{ key: `k${index}`, display: `src/f${index}.ts` }])
+    }
+
+    const edited = boardStore().teams.get('root')!.editedFiles.get('a')!
+    expect(edited.size).toBe(MAX_EDITED_FILES_PER_SESSION)
+    expect(edited.has('k0')).toBe(false)
+    expect(edited.has(`k${MAX_EDITED_FILES_PER_SESSION}`)).toBe(true)
+  })
+
   test('recordFileReads tracks current revisions and clears pending stale notices', () => {
     recordFileReads('root', 'a', [fileA])
     recordFileEdits('root', 'b', [fileA])
@@ -964,6 +672,28 @@ describe('team-board file edits and reads', () => {
         memberCreatedAt: 0,
       }),
     ).toEqual([])
+  })
+
+  test('recordFileReads with a captured revision catches an edit made while the read was in flight', () => {
+    recordFileEdits('root', 'a', [fileA])
+    captureFileReadRevisions('root', 'read_1', [fileA.key])
+    recordFileEdits('root', 'b', [fileA])
+
+    recordFileReads('root', 'a', [fileA], 'read_1')
+
+    const readState = boardStore().teams.get('root')!.reads.get('a')?.get('f1')
+    expect(readState?.readRev).toBe(1)
+    expect(boardStore().pendingReadRevs.has('read_1')).toBe(false)
+    expect(hasPendingStaleNotices('root', 'a')).toBe(true)
+    expect(takeStaleReads('root', 'a')).toEqual([{ file: fileA, editorSessionIDs: ['b'] }])
+    expect(
+      findStaleFilesForWrite({
+        teamID: 'root',
+        sessionID: 'a',
+        files: [fileA],
+        memberCreatedAt: 0,
+      }),
+    ).toEqual([{ file: fileA, editorSessionIDs: ['b'] }])
   })
 })
 
@@ -1469,7 +1199,7 @@ describe('team-board startup context', () => {
     expect(text.startsWith('<team-context>')).toBe(true)
     expect(text.endsWith('</team-context>')).toBe(true)
     expect(text).toContain(
-      '- File writes are serialized per file only for the duration of each tool call; stale writes are refused immediately so you can re-read and retry without waiting. Never use `sleep` to wait on siblings.',
+      '- Files are never locked across turns; stale writes are refused immediately so you can re-read and retry without waiting. Never use `sleep` to wait on siblings.',
     )
     expect(text).not.toContain('Files edited by active siblings:')
     expect(text).not.toContain('Current team board entries:')
@@ -1529,7 +1259,7 @@ describe('team-board startup context', () => {
     expect(hasTeamContextSeeded('b')).toBe(false)
   })
 
-  test('forgetTeamSession clears seeded markers, reads, edits, locks and the cached member', async () => {
+  test('forgetTeamSession clears seeded markers, reads, edits and the cached member', async () => {
     const get = sessionLookup({
       ses_root: sessionInfo({ id: 'ses_root' }),
       ses_child: sessionInfo({ id: 'ses_child', parentID: 'ses_root' }),
@@ -1538,12 +1268,6 @@ describe('team-board startup context', () => {
 
     markTeamContextSeeded('ses_child')
     const first = await resolveTeamMember(client, 'ses_child')
-    await acquireFileWriteLocks({
-      teamID: 'ses_root',
-      sessionID: 'ses_child',
-      callID: 'call_1',
-      keys: ['f1'],
-    })
     recordFileReads('ses_root', 'ses_child', [fileA])
     recordFileEdits('ses_root', 'ses_other', [fileA])
     expect(hasPendingStaleNotices('ses_root', 'ses_child')).toBe(true)
@@ -1551,20 +1275,11 @@ describe('team-board startup context', () => {
     forgetTeamSession('ses_child')
 
     expect(hasTeamContextSeeded('ses_child')).toBe(false)
-    expect(boardStore().inFlightCalls.has('call_1')).toBe(false)
     expect(hasPendingStaleNotices('ses_root', 'ses_child')).toBe(false)
     const team = boardStore().teams.get('ses_root')!
     expect(team.reads.has('ses_child')).toBe(false)
     expect(team.editedFiles.has('ses_child')).toBe(false)
     expect(team.cursors.has('ses_child')).toBe(false)
-
-    await acquireFileWriteLocks({
-      teamID: 'ses_root',
-      sessionID: 'ses_other',
-      callID: 'call_2',
-      keys: ['f1'],
-    })
-    releaseFileWriteLocks('call_2')
 
     const second = await resolveTeamMember(client, 'ses_child')
     expect(second).not.toBe(first)

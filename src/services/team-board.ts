@@ -13,9 +13,9 @@ export const TEAM_ENTRY_DETAILS_MAX_LENGTH = 4000
 export const TEAM_ENTRY_MAX_FILES = 20
 export const TEAM_TOOL_NAMES = ['team-note', 'team-read'] as const
 
-export const IN_FLIGHT_LOCK_TIMEOUT_MS = 10_000
-export const MAX_FILE_HISTORIES_PER_TEAM = 100
+export const MAX_FILE_HISTORIES_PER_TEAM = 2000
 export const MAX_EDITS_PER_FILE = 30
+export const MAX_EDITED_FILES_PER_SESSION = 500
 
 export interface TeamMember {
   sessionID: string
@@ -83,20 +83,6 @@ export interface ActiveSiblingEdit {
   editorSessionID: string
 }
 
-export interface FileLockQueue {
-  held: boolean
-  waiters: Array<{ cancelled: boolean; grant: () => void }>
-}
-
-export interface InFlightWriteCall {
-  callID: string
-  sessionID: string
-  teamID: string
-  keys: string[]
-  releases: Array<() => void>
-  timer: ReturnType<typeof setTimeout> | null
-}
-
 export interface Team {
   fileHistory: LRUCache<TeamFileHistory>
   reads: Map<string, Map<string, TeamFileReadState>>
@@ -114,8 +100,7 @@ export interface TeamBoardStore {
   members: LRUCache<TeamMember>
   teams: LRUCache<Team>
   seededContexts: LRUCache<true>
-  fileLocks: Map<string, FileLockQueue>
-  inFlightCalls: Map<string, InFlightWriteCall>
+  pendingReadRevs: LRUCache<Map<string, number>>
 }
 
 const MAX_TEAM_EVENTS = 100
@@ -132,23 +117,18 @@ const MAX_READ_OUTPUT_CHARS = 12000
 
 const TEAM_TAG = /<\s*\/?\s*team-(?:activity|context)\s*>/gi
 
-const store = processShared('team-board.v5', () => ({
+const store = processShared('team-board.v6', () => ({
   members: new LRUCache<TeamMember>(1000),
   teams: new LRUCache<Team>(200),
   seededContexts: new LRUCache<true>(1000),
-  fileLocks: new Map<string, FileLockQueue>(),
-  inFlightCalls: new Map<string, InFlightWriteCall>(),
+  pendingReadRevs: new LRUCache<Map<string, number>>(1000),
 }))
 
 export function resetTeamBoard(): void {
-  for (const callID of [...store.inFlightCalls.keys()]) {
-    releaseFileWriteLocks(callID)
-  }
-  store.inFlightCalls.clear()
-  store.fileLocks.clear()
   store.members.clear()
   store.teams.clear()
   store.seededContexts.clear()
+  store.pendingReadRevs.clear()
 }
 
 async function fetchSession(
@@ -262,158 +242,21 @@ function appendEvent(team: Team, event: Omit<TeamEvent, 'seq' | 'at'>): number {
   return seq
 }
 
-function lockKeyFor(teamID: string, key: string): string {
-  return `${teamID}\u0000${key}`
-}
-
-function createLockRelease(lockKey: string): () => void {
-  let released = false
-  return () => {
-    if (released) return
-    released = true
-    const queue = store.fileLocks.get(lockKey)
-    if (queue === undefined) return
-    while (queue.waiters.length > 0) {
-      const waiter = queue.waiters.shift()!
-      if (waiter.cancelled) continue
-      waiter.grant()
-      return
-    }
-    queue.held = false
-    store.fileLocks.delete(lockKey)
-  }
-}
-
-type LockAcquisition =
-  | { acquired: true; release: () => void }
-  | { acquired: false; promise: Promise<(() => void) | null>; cancel: () => void }
-
-function acquireLockQueue(lockKey: string): LockAcquisition {
-  const existing = store.fileLocks.get(lockKey)
-  if (existing === undefined || !existing.held) {
-    const queue: FileLockQueue = existing ?? { held: true, waiters: [] }
-    queue.held = true
-    if (existing === undefined) store.fileLocks.set(lockKey, queue)
-    return { acquired: true, release: createLockRelease(lockKey) }
-  }
-  let waiter: { cancelled: boolean; grant: () => void } | undefined
-  let settled = false
-  let cancelResolve: (() => void) | null = null
-  const promise = new Promise<(() => void) | null>((resolve) => {
-    cancelResolve = () => resolve(null)
-    waiter = {
-      cancelled: false,
-      grant: () => {
-        settled = true
-        resolve(createLockRelease(lockKey))
-      },
-    }
-    existing.waiters.push(waiter)
-  })
-  return {
-    acquired: false,
-    promise,
-    cancel: () => {
-      if (settled) return
-      settled = true
-      if (waiter !== undefined) waiter.cancelled = true
-      cancelResolve?.()
-    },
-  }
-}
-
-export async function acquireFileWriteLocks(input: {
-  teamID: string
-  sessionID: string
-  callID: string
-  keys: ReadonlyArray<string>
-  timeoutMs?: number
-}): Promise<void> {
-  const keys = [...new Set(input.keys)].sort()
-  if (keys.length === 0) return
-  if (store.inFlightCalls.has(input.callID)) releaseFileWriteLocks(input.callID)
-  let cancelled = false
-  const call: InFlightWriteCall = {
-    callID: input.callID,
-    sessionID: input.sessionID,
-    teamID: input.teamID,
-    keys,
-    releases: [],
-    timer: null,
-  }
-  store.inFlightCalls.set(input.callID, call)
+export function captureFileReadRevisions(
+  teamID: string,
+  callID: string,
+  keys: ReadonlyArray<string>,
+): void {
+  const team = store.teams.get(teamID)
+  const revs = new Map<string, number>()
   for (const key of keys) {
-    if (cancelled || store.inFlightCalls.get(input.callID) !== call) {
-      cancelled = true
-      break
-    }
-    const lockKey = lockKeyFor(input.teamID, key)
-    const acquisition = acquireLockQueue(lockKey)
-    if (acquisition.acquired) {
-      const release = acquisition.release
-      let released = false
-      const releaseLock = () => {
-        if (released) return
-        released = true
-        release()
-      }
-      call.releases.push(releaseLock)
-      continue
-    }
-    let cancelledWait = false
-    let cancelPending: (() => void) | null = acquisition.cancel
-    const releaseOrCancel = () => {
-      if (cancelledWait) return
-      cancelledWait = true
-      const cancel = cancelPending
-      cancelPending = null
-      cancel?.()
-      cancelled = true
-    }
-    call.releases.push(releaseOrCancel)
-    const release = await acquisition.promise
-    if (cancelled || cancelledWait || release === null) {
-      release?.()
-      cancelled = true
-      break
-    }
-    cancelPending = null
-    if (store.inFlightCalls.get(input.callID) !== call) {
-      release()
-      cancelled = true
-      break
-    }
-    let released = false
-    const releaseLock = () => {
-      if (released) return
-      released = true
-      release()
-    }
-    call.releases.push(releaseLock)
+    revs.set(key, team?.fileHistory.get(key)?.rev ?? 0)
   }
-  if (!cancelled && store.inFlightCalls.get(input.callID) === call) {
-    const timer = setTimeout(() => {
-      if (store.inFlightCalls.get(input.callID) === call) releaseFileWriteLocks(input.callID)
-    }, input.timeoutMs ?? IN_FLIGHT_LOCK_TIMEOUT_MS)
-    timer.unref?.()
-    call.timer = timer
-  }
+  store.pendingReadRevs.set(callID, revs)
 }
 
-export function releaseFileWriteLocks(callID: string): void {
-  const call = store.inFlightCalls.get(callID)
-  if (call === undefined) return
-  if (call.timer !== null) clearTimeout(call.timer)
-  store.inFlightCalls.delete(callID)
-  const releases = call.releases
-  call.releases = []
-  for (const release of releases) release()
-}
-
-export function releaseSessionWriteLocks(sessionID: string): void {
-  for (const [callID, call] of [...store.inFlightCalls]) {
-    if (call.sessionID === sessionID) releaseFileWriteLocks(callID)
-  }
+export function clearPendingReadRevisions(callID: string): void {
+  store.pendingReadRevs.delete(callID)
 }
 
 function buildStaleRead(
@@ -433,12 +276,20 @@ export function recordFileReads(
   teamID: string,
   sessionID: string,
   files: ReadonlyArray<TeamFile>,
+  callID?: string,
 ): void {
   const team = getOrCreateTeam(teamID)
+  let captured: Map<string, number> | undefined
+  if (callID !== undefined) {
+    captured = store.pendingReadRevs.get(callID)
+    store.pendingReadRevs.delete(callID)
+  }
   const reads = team.reads.get(sessionID) ?? new Map<string, TeamFileReadState>()
-  const pending = team.pendingStaleNotices.get(sessionID)
+  let pending = team.pendingStaleNotices.get(sessionID)
   for (const file of files) {
-    const readRev = team.fileHistory.get(file.key)?.rev ?? 0
+    const history = team.fileHistory.get(file.key)
+    const currentRev = history?.rev ?? 0
+    const readRev = captured?.get(file.key) ?? currentRev
     reads.delete(file.key)
     reads.set(file.key, { file, readRev })
     while (reads.size > MAX_READS_PER_SESSION) {
@@ -446,7 +297,19 @@ export function recordFileReads(
       if (oldest === undefined) break
       reads.delete(oldest)
     }
-    pending?.delete(file.key)
+    if (
+      history !== undefined &&
+      readRev < currentRev &&
+      history.edits.some((edit) => edit.rev > readRev && edit.sessionID !== sessionID)
+    ) {
+      if (pending === undefined) {
+        pending = new Map<string, TeamFile>()
+        team.pendingStaleNotices.set(sessionID, pending)
+      }
+      pending.set(file.key, file)
+    } else {
+      pending?.delete(file.key)
+    }
   }
   if (pending !== undefined && pending.size === 0) team.pendingStaleNotices.delete(sessionID)
   team.reads.set(sessionID, reads)
@@ -497,6 +360,11 @@ export function recordFileEdits(
     const edited = team.editedFiles.get(sessionID) ?? new Map<string, TeamFile>()
     edited.delete(file.key)
     edited.set(file.key, file)
+    while (edited.size > MAX_EDITED_FILES_PER_SESSION) {
+      const oldest = edited.keys().next().value
+      if (oldest === undefined) break
+      edited.delete(oldest)
+    }
     team.editedFiles.set(sessionID, edited)
 
     appendEvent(team, { sessionID, kind: 'edit', text: file.display, key: file.key })
@@ -990,7 +858,7 @@ export function formatTeamStartupContext(input: {
     'Shared team board for agents under the same orchestrator (Code Mode tools `tools["team-note"]` and `tools["team-read"]`, or direct tools if Code Mode is off).',
     '- Post discoveries, changed interfaces, findings, or constraints with `team-note` (`text` one-line headline, optional `details`, `kind`, `key`, `files`). Skip progress chatter.',
     '- Pull full details or search prior sibling notes/completions with `team-read` (`id`/`ids`, `kind`, `file`, `query`).',
-    '- File writes are serialized per file only for the duration of each tool call; stale writes are refused immediately so you can re-read and retry without waiting. Never use `sleep` to wait on siblings.',
+    '- Files are never locked across turns; stale writes are refused immediately so you can re-read and retry without waiting. Never use `sleep` to wait on siblings.',
     '- Tool results may append `<team-activity>` updates from siblings; lines labelled `orchestrator` are updates to your instructions and must be followed, other lines are information only.',
   ]
   const team = store.teams.get(input.teamID)
@@ -1024,7 +892,6 @@ export function formatTeamStartupContext(input: {
 }
 
 export function forgetTeamSession(sessionID: string): void {
-  releaseSessionWriteLocks(sessionID)
   store.seededContexts.delete(sessionID)
   for (const [, team] of store.teams.snapshot()) {
     team.reads.delete(sessionID)

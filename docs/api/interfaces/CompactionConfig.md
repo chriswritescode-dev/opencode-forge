@@ -6,7 +6,7 @@
 
 # Interface: CompactionConfig
 
-Defined in: [types.ts:151](https://github.com/chriswritescode-dev/opencode-forge/blob/b2206a5e09f1fbb24725decbdec6d4cf3357246f/src/types.ts#L151)
+Defined in: [types.ts:151](https://github.com/chriswritescode-dev/opencode-forge/blob/0ed6dd4affe084a121ed865a4985293386db2b64/src/types.ts#L151)
 
 ## Properties
 
@@ -14,7 +14,7 @@ Defined in: [types.ts:151](https://github.com/chriswritescode-dev/opencode-forge
 
 > `optional` **customPrompt?**: `boolean`
 
-Defined in: [types.ts:152](https://github.com/chriswritescode-dev/opencode-forge/blob/b2206a5e09f1fbb24725decbdec6d4cf3357246f/src/types.ts#L152)
+Defined in: [types.ts:152](https://github.com/chriswritescode-dev/opencode-forge/blob/0ed6dd4affe084a121ed865a4985293386db2b64/src/types.ts#L152)
 
 ***
 
@@ -22,4 +22,4 @@ Defined in: [types.ts:152](https://github.com/chriswritescode-dev/opencode-forge
 
 > `optional` **maxContextTokens?**: `number`
 
-Defined in: [types.ts:153](https://github.com/chriswritescode-dev/opencode-forge/blob/b2206a5e09f1fbb24725decbdec6d4cf3357246f/src/types.ts#L153)
+Defined in: [types.ts:153](https://github.com/chriswritescode-dev/opencode-forge/blob/0ed6dd4affe084a121ed865a4985293386db2b64/src/types.ts#L153)

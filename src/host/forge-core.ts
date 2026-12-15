@@ -39,7 +39,7 @@ import { createLoopStatusRunner } from '../tools/loop'
 import { createToolExecuteBeforeHook, createToolExecuteAfterHook, createPlanApprovalEventHook } from '../hooks'
 import { createSandboxToolBeforeHook, createSandboxToolAfterHook } from '../hooks/sandbox-tools'
 import { createTeamEventHook, createTeamInstructionsSync, createTeamNoticeProvider, createTeamToolAfterHook, createTeamToolBeforeHook } from '../hooks/team-coordination'
-import { releaseFileWriteLocks } from '../services/team-board'
+import { clearPendingReadRevisions } from '../services/team-board'
 import type { ToolAfterInput, ToolAfterOutput, ToolBeforeInput, ToolBeforeOutput } from '../hooks/tool-hook-types'
 import type { ToolDefinition } from '../tools/tool'
 import type { ForgeWorkspaceAdapter } from '../workspace/forge-adapter'
@@ -1456,7 +1456,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       await teamAfterHook(input)
     },
     teamNotices: teamNoticeProvider,
-    teamToolFailed: (callID) => releaseFileWriteLocks(callID),
+    teamToolFailed: (callID) => clearPendingReadRevisions(callID),
     compacting: async (input, output) => {
       logger.log(`Compacting triggered`)
       await sessionHooks.onCompacting(input, output)

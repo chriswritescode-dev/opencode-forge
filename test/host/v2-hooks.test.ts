@@ -716,7 +716,7 @@ describe('registerForgeHooksV2 tool hooks', () => {
     expect(teamToolFailed).not.toHaveBeenCalled()
   })
 
-  test('execute.after releases the call lock when toolAfter throws', async () => {
+  test('execute.after cleans up pending team call state when toolAfter throws', async () => {
     const { ctx, hooks } = createFakeV2Context()
     const teamToolFailed = vi.fn()
     const { core, toolCompletions } = createStubCore({
@@ -728,7 +728,7 @@ describe('registerForgeHooksV2 tool hooks', () => {
     await registerHooks(ctx, core)
 
     const event = {
-      tool: 'edit',
+      tool: 'read',
       sessionID: 'ses_1',
       agent: 'code',
       messageID: 'msg_1',

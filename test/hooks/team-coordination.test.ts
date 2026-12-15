@@ -20,7 +20,6 @@ import {
   markTeamContextSeeded,
   postNote,
   readTeamBoard,
-  releaseFileWriteLocks,
   resetTeamBoard,
 } from '../../src/services/team-board'
 import { createFakeForgeClient } from '../helpers/fake-client'
@@ -41,10 +40,6 @@ function sessionInfo(directory: string, id: string, overrides: Partial<Session> 
     time: { created: 0, updated: 0 },
     ...overrides,
   }
-}
-
-async function tick(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
 describe('team coordination', () => {
@@ -114,54 +109,58 @@ describe('team coordination', () => {
     expect(hasTeam(ROOT)).toBe(false)
   })
 
-  test('a root session edit with a team acquires the lock and never throws a stale-read refusal', async () => {
+  test('a root session edit never throws a stale-read refusal', async () => {
     const { deps } = createDeps()
     const beforeHook = createTeamToolBeforeHook(deps)
     const afterHook = createTeamToolAfterHook(deps)
     postNote(ROOT, A, 'seed the team')
     await afterHook(afterInput('read', ROOT, { path: 'src/a.ts' }))
-    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }))
+    await afterHook(afterInput('edit', B, { path: 'src/a.ts' }))
 
     await expect(
       beforeHook(input('edit', ROOT, { path: 'src/a.ts' }, 'call_root'), { args: { path: 'src/a.ts' } }),
     ).resolves.toBeUndefined()
-
-    let bSettled = false
-    const bEdit = beforeHook(
-      input('edit', B, { path: 'src/a.ts' }, 'call_b'),
-      { args: { path: 'src/a.ts' } },
-    ).then(
-      () => {
-        bSettled = true
-        return null as Error | null
-      },
-      (err) => {
-        bSettled = true
-        return err as Error
-      },
-    )
-    await tick()
-    expect(bSettled).toBe(false)
-
-    await afterHook(afterInput('edit', ROOT, { path: 'src/a.ts' }, 'call_root'))
-    const bError = await bEdit
-
-    expect(bSettled).toBe(true)
-    expect(bError?.message).toContain('Refusing to edit src/a.ts')
   })
 
-  test('a non-edit tool is ignored by the before-hook', async () => {
+  test('a non-file tool is ignored by the before-hook', async () => {
     const { deps, get } = createDeps()
     const hook = createTeamToolBeforeHook(deps)
 
     await expect(
-      hook(input('read', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
+      hook(input('grep', A, { path: 'src/a.ts' }), { args: { path: 'src/a.ts' } }),
     ).resolves.toBeUndefined()
 
     expect(get).not.toHaveBeenCalled()
   })
 
-  test('concurrent edits serialize per call and stale writes are refused until re-read', async () => {
+  test('a sibling edit during an in-flight read is detected as a stale read', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+
+    await beforeHook(
+      input('read', B, { path: 'src/a.ts' }, 'read_b'),
+      { args: { path: 'src/a.ts' } },
+    )
+    await beforeHook(
+      input('edit', A, { path: 'src/a.ts' }, 'edit_a'),
+      { args: { path: 'src/a.ts' } },
+    )
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'edit_a'))
+    await afterHook(afterInput('read', B, { path: 'src/a.ts' }, 'read_b'))
+
+    const notice = await createTeamNoticeProvider(deps)(B)
+
+    expect(notice).toContain('src/a.ts was edited by Alice since you read it')
+    await expect(
+      beforeHook(
+        input('edit', B, { path: 'src/a.ts' }, 'edit_b'),
+        { args: { path: 'src/a.ts' } },
+      ),
+    ).rejects.toThrow('Refusing to edit src/a.ts: edited by Alice since you last read it')
+  })
+
+  test('child B is not blocked while child A edits and gets a stale-read refusal after A completes', async () => {
     const { deps } = createDeps({ statuses: { [A]: { type: 'busy' } } })
     const beforeHook = createTeamToolBeforeHook(deps)
     const afterHook = createTeamToolAfterHook(deps)
@@ -170,32 +169,16 @@ describe('team coordination', () => {
       input('edit', A, { path: 'src/a.ts' }, 'call_a'),
       { args: { path: 'src/a.ts' } },
     )
-
-    let bSettled = false
-    const bEdit = beforeHook(
-      input('edit', B, { path: 'src/a.ts' }, 'call_b'),
-      { args: { path: 'src/a.ts' } },
-    ).then(
-      () => {
-        bSettled = true
-        return null as Error | null
-      },
-      (err) => {
-        bSettled = true
-        return err as Error
-      },
-    )
-    await tick()
-    expect(bSettled).toBe(false)
-
+    await expect(
+      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
+    ).resolves.toBeUndefined()
     await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'call_a'))
-    const bError = await bEdit
 
-    expect(bSettled).toBe(true)
-    expect(bError?.message).toContain(
-      'Refusing to edit src/a.ts: edited by Alice since you last read it',
+    await expect(
+      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
+    ).rejects.toThrow(
+      'Refusing to edit src/a.ts: edited by Alice since you last read it. Re-read the file (or the section you are editing) and retry — the file is not locked.',
     )
-    expect(bError?.message).toContain('the file is not locked')
 
     await afterHook(afterInput('read', B, { path: 'src/a.ts' }, 'read_b'))
     await expect(
@@ -204,7 +187,7 @@ describe('team coordination', () => {
     await afterHook(afterInput('edit', B, { path: 'src/a.ts' }, 'call_b'))
   })
 
-  test('relative and absolute paths resolve to the same file for locks and stale reads', async () => {
+  test('relative and absolute paths resolve to the same file for stale reads', async () => {
     const { deps } = createDeps()
     const beforeHook = createTeamToolBeforeHook(deps)
     const afterHook = createTeamToolAfterHook(deps)
@@ -215,81 +198,14 @@ describe('team coordination', () => {
       input('edit', A, { path: absolute }, 'call_a'),
       { args: { path: absolute } },
     )
-
-    let bSettled = false
-    const waiting = beforeHook(
-      input('edit', B, { path: 'src/a.ts' }, 'call_b'),
-      { args: { path: 'src/a.ts' } },
-    ).then(
-      () => {
-        bSettled = true
-        return null as Error | null
-      },
-      (err) => {
-        bSettled = true
-        return err as Error
-      },
-    )
-    await tick()
-    expect(bSettled).toBe(false)
-
     await afterHook(afterInput('edit', A, { path: absolute }, 'call_a'))
-    const error = await waiting
 
-    expect(error?.message).toContain(
-      'Refusing to edit src/a.ts: edited by Alice since you last read it',
-    )
+    await expect(
+      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
+    ).rejects.toThrow('Refusing to edit src/a.ts: edited by Alice since you last read it')
   })
 
-  test('multi-file patches lock all targets in sorted order without deadlocking', async () => {
-    const { deps } = createDeps()
-    const beforeHook = createTeamToolBeforeHook(deps)
-    const forwardPatch = [
-      '*** Begin Patch',
-      '*** Update File: src/b.ts',
-      '@@',
-      '*** Update File: src/a.ts',
-      '*** End Patch',
-    ].join('\n')
-    const reversePatch = [
-      '*** Begin Patch',
-      '*** Update File: src/a.ts',
-      '@@',
-      '*** Update File: src/b.ts',
-      '*** End Patch',
-    ].join('\n')
-
-    await beforeHook(
-      input('patch', B, { patchText: forwardPatch }, 'patch_b'),
-      { args: { patchText: forwardPatch } },
-    )
-
-    let aSettled = false
-    const aPatch = beforeHook(
-      input('patch', A, { patchText: reversePatch }, 'patch_a'),
-      { args: { patchText: reversePatch } },
-    ).then(
-      () => {
-        aSettled = true
-        return null as Error | null
-      },
-      (err) => {
-        aSettled = true
-        return err as Error
-      },
-    )
-    await tick()
-    expect(aSettled).toBe(false)
-
-    releaseFileWriteLocks('patch_b')
-    const aError = await aPatch
-
-    expect(aSettled).toBe(true)
-    expect(aError).toBeNull()
-    releaseFileWriteLocks('patch_a')
-  })
-
-  test('a multi-file patch with a stale file throws and releases all locks without modifying state', async () => {
+  test('a multi-file patch with a stale file throws without modifying state', async () => {
     const { deps } = createDeps()
     const beforeHook = createTeamToolBeforeHook(deps)
     const afterHook = createTeamToolAfterHook(deps)
@@ -323,44 +239,9 @@ describe('team coordination', () => {
         { args: { path: 'src/a.ts' } },
       ),
     ).resolves.toBeUndefined()
-    releaseFileWriteLocks('call_a_a')
   })
 
-  test('a failed write call releases the in-flight lock for a waiting sibling', async () => {
-    const { deps } = createDeps()
-    const beforeHook = createTeamToolBeforeHook(deps)
-
-    await beforeHook(
-      input('edit', A, { path: 'src/a.ts' }, 'call_a'),
-      { args: { path: 'src/a.ts' } },
-    )
-
-    let bSettled = false
-    const bEdit = beforeHook(
-      input('edit', B, { path: 'src/a.ts' }, 'call_b'),
-      { args: { path: 'src/a.ts' } },
-    ).then(
-      () => {
-        bSettled = true
-        return null as Error | null
-      },
-      (err) => {
-        bSettled = true
-        return err as Error
-      },
-    )
-    await tick()
-    expect(bSettled).toBe(false)
-
-    releaseFileWriteLocks('call_a')
-    const bError = await bEdit
-
-    expect(bSettled).toBe(true)
-    expect(bError).toBeNull()
-    releaseFileWriteLocks('call_b')
-  })
-
-  test('the before-hook acquires no lock when the session directory cannot be resolved', async () => {
+  test('the before-hook performs no stale-read check when the session directory cannot be resolved', async () => {
     let current: string | null = null
     const { deps, logger } = createDeps({ getSessionDirectory: async () => current })
     const beforeHook = createTeamToolBeforeHook(deps)
@@ -374,26 +255,6 @@ describe('team coordination', () => {
     await expect(
       beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
     ).resolves.toBeUndefined()
-    releaseFileWriteLocks('call_b')
-  })
-
-  test('the after-hook releases the write lock even when the session directory cannot be resolved', async () => {
-    let current: string | null = directory
-    const { deps } = createDeps({ getSessionDirectory: async () => current })
-    const beforeHook = createTeamToolBeforeHook(deps)
-    const afterHook = createTeamToolAfterHook(deps)
-
-    await beforeHook(
-      input('edit', A, { path: 'src/a.ts' }, 'call_a'),
-      { args: { path: 'src/a.ts' } },
-    )
-    current = null
-    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'call_a'))
-
-    await expect(
-      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
-    ).resolves.toBeUndefined()
-    releaseFileWriteLocks('call_b')
   })
 
   test('the notice provider reports a sibling edit once', async () => {
@@ -478,7 +339,6 @@ describe('team coordination', () => {
     await expect(
       beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
     ).resolves.toBeUndefined()
-    releaseFileWriteLocks('call_b')
     expect(await provider(B)).toBeNull()
   })
 
@@ -491,7 +351,7 @@ describe('team coordination', () => {
     expect(hasTeam(ROOT)).toBe(false)
   })
 
-  test('a nested subagent shares the root team lock and stale-read guard', async () => {
+  test('a nested subagent shares the root team and stale-read guard', async () => {
     const C = 'ses_c'
     const { deps } = createDeps({
       extraSessions: [sessionInfo(directory, C, { title: 'Carol', parentID: A })],
@@ -504,70 +364,29 @@ describe('team coordination', () => {
       input('edit', C, { path: 'src/a.ts' }, 'call_c'),
       { args: { path: 'src/a.ts' } },
     )
-
-    let aSettled = false
-    const waiting = beforeHook(
-      input('edit', A, { path: 'src/a.ts' }, 'call_a'),
-      { args: { path: 'src/a.ts' } },
-    ).then(
-      () => {
-        aSettled = true
-        return null as Error | null
-      },
-      (err) => {
-        aSettled = true
-        return err as Error
-      },
-    )
-    await tick()
-    expect(aSettled).toBe(false)
-
     await afterHook(afterInput('edit', C, { path: 'src/a.ts' }, 'call_c'))
-    const error = await waiting
 
-    expect(error?.message).toContain(
+    await expect(
+      beforeHook(input('edit', A, { path: 'src/a.ts' }, 'call_a'), { args: { path: 'src/a.ts' } }),
+    ).rejects.toThrow(
       'Refusing to edit src/a.ts: edited by Carol since you last read it',
     )
   })
 
-  test('a child session idle releases leaked write locks and posts a completed entry with its edited files', async () => {
+  test('a child session idle posts a completed entry with its edited files', async () => {
     const { deps } = createDeps()
     const beforeHook = createTeamToolBeforeHook(deps)
     const afterHook = createTeamToolAfterHook(deps)
     await beforeHook(input('edit', A, { path: 'src/a.ts' }, 'call_edit'), { args: { path: 'src/a.ts' } })
     await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'call_edit'))
-    await beforeHook(input('edit', A, { path: 'src/b.ts' }, 'call_leak'), { args: { path: 'src/b.ts' } })
-
-    let bSettled = false
-    const bEdit = beforeHook(
-      input('edit', B, { path: 'src/b.ts' }, 'call_b'),
-      { args: { path: 'src/b.ts' } },
-    ).then(
-      () => {
-        bSettled = true
-        return null as Error | null
-      },
-      (err) => {
-        bSettled = true
-        return err as Error
-      },
-    )
-    await tick()
-    expect(bSettled).toBe(false)
 
     await createTeamEventHook(deps)({
       event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } },
     })
-    const bError = await bEdit
-
-    expect(bSettled).toBe(true)
-    expect(bError).toBeNull()
 
     const board = readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })
     expect(board).toContain('Edited src/a.ts')
     expect(board).toContain('(files: src/a.ts)')
-
-    releaseFileWriteLocks('call_b')
   })
 
   test('a child session idle publishes a completed entry with headline, files, and details', async () => {
@@ -633,17 +452,12 @@ describe('team coordination', () => {
     expect(board.match(/src\/a\.ts/g)).toHaveLength(1)
   })
 
-  test('a root session idle releases leaked locks and posts nothing', async () => {
+  test('a root session idle posts nothing', async () => {
     postNote(ROOT, ROOT, 'seed the team')
     const messages: Record<string, SessionMessage[]> = {
       [ROOT]: [{ info: { role: 'assistant', time: { created: 0 } }, parts: [{ type: 'text', text: 'done' }] }],
     }
     const { deps, messages: fetchMessages } = createDeps({ messages })
-    const beforeHook = createTeamToolBeforeHook(deps)
-    await beforeHook(
-      input('edit', ROOT, { path: 'src/a.ts' }, 'call_root'),
-      { args: { path: 'src/a.ts' } },
-    )
 
     const eventHook = createTeamEventHook(deps)
     await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: ROOT } } })
@@ -652,10 +466,6 @@ describe('team coordination', () => {
     expect(readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })).toContain(
       'No matching team board entries',
     )
-    await expect(
-      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
-    ).resolves.toBeUndefined()
-    releaseFileWriteLocks('call_b')
   })
 
   test('a child idle with no text and no edits posts nothing', async () => {
@@ -680,23 +490,14 @@ describe('team coordination', () => {
     expect(hasTeam(ROOT)).toBe(false)
   })
 
-  test('session.deleted forgets the session team state and releases its in-flight write locks', async () => {
+  test('session.deleted forgets the session team state', async () => {
     const { deps } = createDeps()
-    const beforeHook = createTeamToolBeforeHook(deps)
-    await beforeHook(
-      input('edit', A, { path: 'src/a.ts' }, 'call_a'),
-      { args: { path: 'src/a.ts' } },
-    )
 
     const eventHook = createTeamEventHook(deps)
     markTeamContextSeeded(A)
     await eventHook({ event: { type: FORGE_EVENT_TYPES.sessionDeleted, properties: { sessionID: A } } })
 
     expect(hasTeamContextSeeded(A)).toBe(false)
-    await expect(
-      beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
-    ).resolves.toBeUndefined()
-    releaseFileWriteLocks('call_b')
   })
 
   test('a child session gets one startup team-context entry and the cursor advances', async () => {
