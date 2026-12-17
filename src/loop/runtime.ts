@@ -25,7 +25,7 @@ import { resolveLoopPermissionOptionsForWorkspace } from '../utils/loop-permissi
 import { createLoopSessionWithWorkspace, deleteSessionBestEffort } from '../utils/loop-session'
 import { createAuditSession, promptAuditSession } from '../utils/audit-session'
 import { formatLoopSessionTitle, formatPostActionSessionTitle } from '../utils/session-titles'
-import { clearPromptPending, getPendingBackgroundWork, hasPendingBackgroundWork, isAwaitingBusy, isAwaitingBusyExpired, isPromptQueued, recordSuppressedIdle } from './idle-gate'
+import { clearActiveToolCallsForSession, clearPromptPending, getActiveToolCalls, getPendingBackgroundWork, hasPendingBackgroundWork, isAwaitingBusy, isAwaitingBusyExpired, isPromptQueued, recordSuppressedIdle } from './idle-gate'
 import {
   clearPromptInFlight,
   clearPromptInFlightBySession,
@@ -1626,11 +1626,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       logger.error(`Loop: nudging wedged session ${fresh.sessionId} for ${loopName} (phase=${fresh.phase}, busy=${context.elapsedMs}ms, stall #${context.stallCount})`)
 
       try {
-        if (isAuditorPhase(fresh.phase)) {
-          const outcome = await advanceAuditorFallback(loopName, fresh, 'busy stall (no progress)')
-          if (outcome.kind === 'advanced' || outcome.kind === 'concurrent') return
-        }
-
         await abortForInternalResend(loopName, fresh.sessionId)
 
         const cfg = getConfig()
@@ -1733,6 +1728,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     resolveSessionLoopName,
     isPromptQueued,
     getPendingBackgroundWork,
+    getActiveToolCalls,
   })
 
   const codeGraphSnapshotter = createCodeGraphSnapshotter({ logger })
@@ -2555,6 +2551,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       const isAbort = errorName === 'MessageAbortedError' || errorName === 'AbortError'
 
       if (!eventSessionId) return
+      clearActiveToolCallsForSession(eventSessionId)
 
       if (isAbort) {
         const loopName = loopService.resolveLoopName(eventSessionId)
@@ -2715,6 +2712,8 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     }
 
     if (status?.type !== 'idle') return
+
+    clearActiveToolCallsForSession(sessionId)
 
     logger.debug(`Loop: received idle event for session=${sessionId}`)
 

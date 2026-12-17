@@ -71,7 +71,10 @@ export function buildAuditorModelChain(
     seen.add(`${selection.model.providerID}/${selection.model.modelID}`)
   }
 
-  const fallbacks = config.auditorFallbackModels ?? []
+  const stateFallbacks = state?.auditorFallbackModels
+  const hasStateFallbacks = stateFallbacks !== undefined
+  const fallbacks = hasStateFallbacks ? stateFallbacks : (config.auditorFallbackModels ?? [])
+  const sourcePrefix = hasStateFallbacks ? 'state.auditorFallbackModels' : 'config.auditorFallbackModels'
   for (let i = 0; i < fallbacks.length; i++) {
     const entry = fallbacks[i]
     const asString = z.string().safeParse(entry)
@@ -86,7 +89,7 @@ export function buildAuditorModelChain(
     chain.push({
       model,
       variant,
-      source: `config.auditorFallbackModels[${i}]=${raw}${variant ? ` variant=${variant}` : ''}`,
+      source: `${sourcePrefix}[${i}]=${raw}${variant ? ` variant=${variant}` : ''}`,
     })
   }
 

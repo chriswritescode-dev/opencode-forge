@@ -14,6 +14,10 @@ import {
   consumeSuppressedIdle,
   clearSuppressedIdle,
   clearIdleGateForSession,
+  recordActiveToolCall,
+  clearActiveToolCall,
+  clearActiveToolCallsForSession,
+  getActiveToolCalls,
   recordIdleBackgroundWork,
   clearBackgroundWorkStartedAt,
   getPendingBackgroundWork,
@@ -268,5 +272,56 @@ describe('idle background-work tracking', () => {
     recordIdleBackgroundWork('session-abc', jobs)
     clearIdleGateForSession('session-abc')
     expect(hasPendingBackgroundWork('session-abc')).toBe(false)
+  })
+})
+
+describe('active tool-call tracking', () => {
+  beforeEach(() => {
+    __resetIdleGate()
+  })
+
+  test('records active tool calls per session and preserves timeout details', () => {
+    recordActiveToolCall('session-abc', 'call-1', 'bash', 900_000, 1000)
+    recordActiveToolCall('session-abc', 'call-2', 'read', undefined, 2000)
+    expect(getActiveToolCalls('session-abc')).toEqual([
+      { callId: 'call-1', tool: 'bash', startedAt: 1000, timeoutMs: 900_000 },
+      { callId: 'call-2', tool: 'read', startedAt: 2000, timeoutMs: undefined },
+    ])
+    expect(getActiveToolCalls('session-other')).toEqual([])
+  })
+
+  test('clearActiveToolCall removes only the matching call', () => {
+    recordActiveToolCall('session-abc', 'call-1', 'bash', 5000, 1000)
+    recordActiveToolCall('session-abc', 'call-2', 'shell', undefined, 2000)
+    clearActiveToolCall('session-abc', 'call-1')
+    expect(getActiveToolCalls('session-abc')).toEqual([
+      { callId: 'call-2', tool: 'shell', startedAt: 2000, timeoutMs: undefined },
+    ])
+    clearActiveToolCall('session-abc', 'call-unknown')
+    expect(getActiveToolCalls('session-abc')).toHaveLength(1)
+  })
+
+  test('clearActiveToolCallsForSession clears only that session', () => {
+    recordActiveToolCall('session-a', 'call-a', 'bash', 5000, 1000)
+    recordActiveToolCall('session-b', 'call-b', 'bash', 5000, 1000)
+    clearActiveToolCallsForSession('session-a')
+    expect(getActiveToolCalls('session-a')).toEqual([])
+    expect(getActiveToolCalls('session-b')).toHaveLength(1)
+  })
+
+  test('clearIdleGateForSession clears active tool calls for the session', () => {
+    recordActiveToolCall('session-a', 'call-a', 'bash', 5000, 1000)
+    recordActiveToolCall('session-b', 'call-b', 'bash', 5000, 1000)
+    clearIdleGateForSession('session-a')
+    expect(getActiveToolCalls('session-a')).toEqual([])
+    expect(getActiveToolCalls('session-b')).toHaveLength(1)
+  })
+
+  test('__resetIdleGate clears active tool calls for every session', () => {
+    recordActiveToolCall('session-a', 'call-a', 'bash', 5000, 1000)
+    recordActiveToolCall('session-b', 'call-b', 'bash', 5000, 1000)
+    __resetIdleGate()
+    expect(getActiveToolCalls('session-a')).toEqual([])
+    expect(getActiveToolCalls('session-b')).toEqual([])
   })
 })

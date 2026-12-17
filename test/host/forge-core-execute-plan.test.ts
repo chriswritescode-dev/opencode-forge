@@ -275,6 +275,29 @@ describe('createForgeCore executeTuiPlan loop settings', () => {
     expect((dispatched.at(-1) as Record<string, unknown>).executionAgent).toBe('other-coder')
   })
 
+  test('forwards auditorFallbackModels into the start-loop command', async () => {
+    const built = await buildCore()
+
+    await built.executeTuiPlan({
+      sessionId: 'ses_host_1',
+      mode: 'loop',
+      title: 'Ship it',
+      plan: '# Plan\n\nDo the thing',
+      auditorFallbackModels: [],
+    })
+    expect((dispatched.at(-1) as Record<string, unknown>).auditorFallbackModels).toEqual([])
+
+    const explicit = ['prov/fb-a', { model: 'prov/fb-b', variant: 'high' }]
+    await built.executeTuiPlan({
+      sessionId: 'ses_host_1',
+      mode: 'loop',
+      title: 'Ship it',
+      plan: '# Plan\n\nDo the thing',
+      auditorFallbackModels: explicit,
+    })
+    expect((dispatched.at(-1) as Record<string, unknown>).auditorFallbackModels).toEqual(explicit)
+  })
+
   test('forwards a trimmed requestKey and reports the deduped loop', async () => {
     dispatchResult = { ...defaultDispatchResult, deduped: true, status: 'running' }
     const built = await buildCore()

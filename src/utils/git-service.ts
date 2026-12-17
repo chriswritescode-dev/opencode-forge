@@ -33,8 +33,11 @@ export interface GitService {
 
 const HOOKS_DISABLED_ARGS = ['-c', 'core.hooksPath=/dev/null']
 
-function runGit(args: string[], cwd: string): GitResult {
-  const res = spawnSync('git', [...HOOKS_DISABLED_ARGS, ...args], { cwd, encoding: 'utf-8' })
+function runGit(args: string[], cwd: string, input?: string): GitResult {
+  const fullArgs = [...HOOKS_DISABLED_ARGS, ...args]
+  const res = input === undefined
+    ? spawnSync('git', fullArgs, { cwd, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 })
+    : spawnSync('git', fullArgs, { cwd, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024, input })
   if (res.error) return { ok: false, status: -1, stdout: '', stderr: res.error.message }
   return { ok: res.status === 0, status: res.status ?? -1, stdout: res.stdout ?? '', stderr: res.stderr ?? '' }
 }
@@ -42,7 +45,12 @@ function runGit(args: string[], cwd: string): GitResult {
 export function createGitService(): GitService {
   return {
     addAll(cwd: string): GitResult {
-      return runGit(['add', '-A'], cwd)
+      const tracked = runGit(['-c', 'core.fileMode=false', 'add', '-u'], cwd)
+      if (!tracked.ok) return tracked
+      const untracked = runGit(['ls-files', '--others', '--exclude-standard', '-z'], cwd)
+      if (!untracked.ok) return untracked
+      if (untracked.stdout.length === 0) return tracked
+      return runGit(['--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul'], cwd, untracked.stdout)
     },
 
     removeFromIndex(cwd: string, path: string): GitResult {
@@ -55,11 +63,11 @@ export function createGitService(): GitService {
     },
 
     statusPorcelain(cwd: string): GitResult {
-      return runGit(['status', '--porcelain'], cwd)
+      return runGit(['-c', 'core.fileMode=false', 'status', '--porcelain'], cwd)
     },
 
     commit(cwd: string, message: string): GitResult {
-      return runGit(['commit', '-m', message], cwd)
+      return runGit(['-c', 'core.fileMode=false', 'commit', '-m', message], cwd)
     },
 
     isInsideWorkTree(cwd: string): boolean {

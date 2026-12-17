@@ -848,6 +848,39 @@ describe('createForgeCore', () => {
     ])
   })
 
+  test('tui restartLoop forwards explicit auditorFallbackModels to the loop row', async () => {
+    const built = await buildCore({ sandbox: { enabled: false } })
+
+    const db = initializeDatabase(join(testDir, 'memory'))
+    try {
+      createLoopsRepo(db).insert({
+        ...runningLoopRow(built.projectId, 'ses_loop_1'),
+        status: 'stalled',
+        terminationReason: 'stall_timeout',
+        auditorModel: 'prov/aud',
+        auditorVariant: 'high',
+        auditorFallbackModels: ['prov/old-fb'],
+      }, { lastAuditResult: null })
+    } finally {
+      closeDatabase(db)
+    }
+
+    const restarted = await built.core.tui.restartLoop({
+      loopName: 'core-loop',
+      auditorModel: 'prov/aud',
+      auditorVariant: 'high',
+      auditorFallbackModels: [],
+    })
+    expect('sessionId' in restarted).toBe(true)
+
+    const verifyDb = initializeDatabase(join(testDir, 'memory'))
+    try {
+      expect(createLoopsRepo(verifyDb).get(built.projectId, 'core-loop')!.auditorFallbackModels).toEqual([])
+    } finally {
+      closeDatabase(verifyDb)
+    }
+  })
+
   test('emits one coalesced loopsChanged when a review finding is written inside a loop', async () => {
     const events: ForgeTuiEvent[] = []
     const built = await buildCore({ sandbox: { enabled: false } }, undefined, { publishTuiEvent: (event) => events.push(event) })

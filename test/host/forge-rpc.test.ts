@@ -190,6 +190,34 @@ describe('FORGE_RPC', () => {
     expect(sandboxSettings.properties.secretProvider).toEqual({ type: 'string', minLength: 1 })
   })
 
+  test('executePlan and loopRestart accept optional auditorFallbackModels entries', () => {
+    const expected = {
+      type: 'array',
+      items: {
+        anyOf: [
+          { type: 'string', minLength: 1 },
+          {
+            type: 'object',
+            properties: {
+              model: { type: 'string', minLength: 1 },
+              variant: { type: 'string' },
+            },
+            required: ['model'],
+            additionalProperties: false,
+          },
+        ],
+      },
+    }
+    const planInput = FORGE_RPC.methods.executePlan.input
+    const restartInput = FORGE_RPC.methods.loopRestart.input
+    expect(planInput.properties.auditorFallbackModels).toEqual(expected)
+    expect(restartInput.properties.auditorFallbackModels).toEqual(expected)
+    expect(planInput.required).not.toContain('auditorFallbackModels')
+    expect(restartInput.required).not.toContain('auditorFallbackModels')
+    expect(planInput.required).toEqual(['sessionId', 'mode', 'title', 'plan'])
+    expect(restartInput.required).toEqual(['loopName', 'auditorModel', 'auditorVariant'])
+  })
+
   test('loopPause and loopResume accept only a loop name and declare their outputs', () => {
     const expectedInput = {
       type: 'object',

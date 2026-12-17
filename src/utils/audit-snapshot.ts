@@ -231,7 +231,7 @@ async function buildSnapshotTree(
   for (const path of excludedPaths) {
     if (!(await isPathIgnored(toplevel, path, logger))) pathspecs.push(`:(exclude)${path}`)
   }
-  await runGitCommand(toplevel, ['add', '-A', '--', ...pathspecs], indexEnv, logger, 'add')
+  await runGitCommand(toplevel, ['-c', 'core.fileMode=false', 'add', '-A', '--', ...pathspecs], indexEnv, logger, 'add')
   const entries = (await runGitCommand(toplevel, ['ls-files', '-z'], indexEnv, logger, 'ls-files'))
     .split('\0')
     .filter((entry) => entry.length > 0)

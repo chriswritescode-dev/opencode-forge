@@ -1,5 +1,5 @@
 import type { LoopRow, LoopLargeFields } from '../storage/repos/loops-repo'
-import type { LoopSandboxSettings } from '../types'
+import type { LoopSandboxSettings, AuditorFallbackModel } from '../types'
 
 interface LoopStateBase {
   active: boolean
@@ -29,6 +29,7 @@ interface LoopStateBase {
   workspaceId?: string
   hostSessionId?: string
   auditorFallbackIndex?: number
+  auditorFallbackModels?: Array<string | AuditorFallbackModel>
   currentSectionIndex: number
   totalSections: number
   executionVariant?: string
@@ -92,6 +93,7 @@ export function loopRowToState(row: LoopRow, large?: LoopLargeFields | null): Lo
     workspaceId: row.workspaceId ?? undefined,
     hostSessionId: row.hostSessionId ?? undefined,
     auditorFallbackIndex: row.auditorFallbackIndex ?? 0,
+    auditorFallbackModels: row.auditorFallbackModels ?? undefined,
     currentSectionIndex: row.currentSectionIndex,
     totalSections: row.totalSections,
     executionVariant: row.executionVariant ?? undefined,
@@ -150,6 +152,7 @@ export function loopStateToRow(state: LoopState, projectId: string): Omit<LoopRo
     workspaceId: state.workspaceId ?? null,
     hostSessionId: state.hostSessionId ?? null,
     auditorFallbackIndex: state.auditorFallbackIndex ?? 0,
+    auditorFallbackModels: state.auditorFallbackModels ?? null,
     currentSectionIndex: state.currentSectionIndex,
     totalSections: state.totalSections,
     executionVariant: state.executionVariant ?? null,

@@ -1,4 +1,4 @@
-import type { PluginConfig, Logger, LoopSandboxSettings, SandboxSecretConfig } from '../types'
+import type { PluginConfig, Logger, LoopSandboxSettings, SandboxSecretConfig, AuditorFallbackModel } from '../types'
 import type { ForgeClient } from '../client/port'
 import { publishToast } from '../utils/toast'
 import { errorMessage } from '../utils/error-message'
@@ -103,6 +103,7 @@ export interface AttachLoopInput {
   auditorModel?: string
   executionVariant?: string
   auditorVariant?: string
+  auditorFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -165,6 +166,7 @@ export interface StartLoopCommand {
   auditorModel?: string
   executionVariant?: string
   auditorVariant?: string
+  auditorFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -197,6 +199,7 @@ export interface BuildStartLoopCommandInput {
   auditorModel?: string
   executionVariant?: string
   auditorVariant?: string
+  auditorFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -221,6 +224,7 @@ export function buildStartLoopCommand(input: BuildStartLoopCommandInput): StartL
     auditorModel: input.auditorModel,
     executionVariant: input.executionVariant,
     auditorVariant: input.auditorVariant,
+    auditorFallbackModels: input.auditorFallbackModels,
     executionAgent: input.executionAgent,
     auditorAgent: input.auditorAgent,
     postActionAgent: input.postActionAgent,
@@ -241,6 +245,7 @@ export interface RestartLoopCommand {
   force?: boolean
   auditorModel?: string
   auditorVariant?: string
+  auditorFallbackModels?: Array<string | AuditorFallbackModel>
   executionModel?: string
   executionVariant?: string
   executionAgent?: string
@@ -622,6 +627,7 @@ export async function attachLoopToSession(
     auditorModel,
     executionVariant,
     auditorVariant,
+    auditorFallbackModels,
     executionAgent,
     auditorAgent,
     postActionAgent,
@@ -797,6 +803,7 @@ export async function attachLoopToSession(
       auditorModel,
       executionVariant,
       auditorVariant,
+      auditorFallbackModels: auditorFallbackModels !== undefined ? [...auditorFallbackModels] : undefined,
       executionAgent,
       auditorAgent,
       postActionAgent,
@@ -1328,6 +1335,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         auditorModel: resolvedAuditorModel,
         executionVariant: resolvedExecutionVariant,
         auditorVariant: resolvedAuditorVariant,
+        auditorFallbackModels: command.auditorFallbackModels !== undefined ? [...command.auditorFallbackModels] : undefined,
         executionAgent: resolvedExecutionAgent,
         auditorAgent: resolvedAuditorAgent,
         postActionAgent: resolvedPostActionAgent,
@@ -1751,6 +1759,9 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       if (command.auditorVariant !== undefined) {
         stoppedState.auditorVariant = overrideAuditorVariant
       }
+      if (command.auditorFallbackModels !== undefined) {
+        stoppedState.auditorFallbackModels = [...command.auditorFallbackModels]
+      }
 
       const overrideExecutionModel = normalizeModelString(command.executionModel)
       const overrideExecutionVariant = normalizeModelString(command.executionVariant)
@@ -1930,6 +1941,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         auditorModel: stoppedState.auditorModel,
         executionVariant: stoppedState.executionVariant,
         auditorVariant: stoppedState.auditorVariant,
+        auditorFallbackModels: stoppedState.auditorFallbackModels,
         executionAgent: stoppedState.executionAgent,
         auditorAgent: stoppedState.auditorAgent,
         postActionAgent: stoppedState.postActionAgent,
@@ -1962,6 +1974,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         auditorModel: normalizeModelString(stoppedState.auditorModel ?? deps.config.auditorModel),
         modelFailed: false,
         auditorFallbackIndex: 0,
+        auditorFallbackModels: stoppedState.auditorFallbackModels,
       }
       const restartAuditorChoice = auditorModelChoiceAt(buildAuditorModelChain(deps.config, restartAuditorState), 0)
       const restartAuditorModel = restartAuditorChoice.model
@@ -1985,6 +1998,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         workspaceId: newState.workspaceId ?? null,
         auditorModel: restartAuditorState.auditorModel ?? null,
         auditorVariant: command.auditorVariant === undefined ? undefined : overrideAuditorVariant ?? null,
+        auditorFallbackModels: command.auditorFallbackModels === undefined ? undefined : [...command.auditorFallbackModels],
         executionModel: overrideExecutionModel,
         executionVariant: command.executionVariant === undefined ? undefined : overrideExecutionVariant ?? null,
         executionAgent: command.executionAgent === undefined ? undefined : overrideExecutionAgent ?? null,

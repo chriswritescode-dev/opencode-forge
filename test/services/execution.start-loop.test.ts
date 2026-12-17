@@ -921,6 +921,54 @@ describe('handleStartLoop base ref, branch, and base commit', () => {
     expect(h.loopService.getActiveState(result.data.loopName)!.baseCommit).toBe(MOCK_BASE_COMMIT)
   })
 
+  test('persists explicit auditorFallbackModels including an empty list on launch', async () => {
+    const { createForgeExecutionService } = await import('../../src/services/execution')
+    const empty = buildHarness(async () => ({ id: 'ws_fb_empty', directory: '/tmp/wt/fb-empty', branch: 'forge/fb-empty' }))
+    const emptyService = createForgeExecutionService(empty.deps)
+    const emptyResult = await emptyService.dispatch(
+      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
+      {
+        type: 'loop.start' as const,
+        source: { kind: 'inline', planText: '# Empty Fallback Plan\n\nBody.' },
+        auditorFallbackModels: [],
+      },
+    )
+    expect(emptyResult.ok).toBe(true)
+    if (!emptyResult.ok) return
+    expect(empty.loopsRepo.get(PROJECT_ID, emptyResult.data.loopName)!.auditorFallbackModels).toEqual([])
+    expect(empty.loopService.getActiveState(emptyResult.data.loopName)!.auditorFallbackModels).toEqual([])
+
+    const explicit = buildHarness(async () => ({ id: 'ws_fb_list', directory: '/tmp/wt/fb-list', branch: 'forge/fb-list' }))
+    const explicitService = createForgeExecutionService(explicit.deps)
+    const explicitList = ['prov/fb-a', { model: 'prov/fb-b', variant: 'high' }]
+    const explicitResult = await explicitService.dispatch(
+      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
+      {
+        type: 'loop.start' as const,
+        source: { kind: 'inline', planText: '# Explicit Fallback Plan\n\nBody.' },
+        auditorFallbackModels: explicitList,
+      },
+    )
+    expect(explicitResult.ok).toBe(true)
+    if (!explicitResult.ok) return
+    expect(explicit.loopsRepo.get(PROJECT_ID, explicitResult.data.loopName)!.auditorFallbackModels).toEqual(explicitList)
+    expect(explicit.loopService.getActiveState(explicitResult.data.loopName)!.auditorFallbackModels).toEqual(explicitList)
+
+    const omitted = buildHarness(async () => ({ id: 'ws_fb_omitted', directory: '/tmp/wt/fb-omitted', branch: 'forge/fb-omitted' }))
+    const omittedService = createForgeExecutionService(omitted.deps)
+    const omittedResult = await omittedService.dispatch(
+      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
+      {
+        type: 'loop.start' as const,
+        source: { kind: 'inline', planText: '# Omitted Fallback Plan\n\nBody.' },
+      },
+    )
+    expect(omittedResult.ok).toBe(true)
+    if (!omittedResult.ok) return
+    expect(omitted.loopsRepo.get(PROJECT_ID, omittedResult.data.loopName)!.auditorFallbackModels).toBeNull()
+    expect(omitted.loopService.getActiveState(omittedResult.data.loopName)!.auditorFallbackModels).toBeUndefined()
+  })
+
   async function dispatchBranchStart(
     gitOverrides: Record<string, unknown>,
     commandExtra: { branch?: string; baseRef?: string },
