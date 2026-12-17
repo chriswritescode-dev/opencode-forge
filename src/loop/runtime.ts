@@ -20,6 +20,7 @@ import { resolveLoopModel, resolveLoopAuditorChoice, buildAuditorModelChain, nex
 import { parseModelString } from '../utils/model-fallback'
 import type { createSandboxManager } from '../sandbox/manager'
 import { canonicalizePath } from '../sandbox/path'
+import { resolveSandboxExecutableContext } from '../sandbox/executable-modes'
 import { buildPermissionRulesetForPhase, isCodeGraphEnabled, LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME, resolveSessionReuseContextPercent, type LoopPermissionRulesetOptions, type LoopPhaseToolName, type LoopSessionReuseRole } from '../constants/loop'
 import { resolveLoopPermissionOptionsForWorkspace } from '../utils/loop-permission-options'
 import { createLoopSessionWithWorkspace, deleteSessionBestEffort } from '../utils/loop-session'
@@ -202,7 +203,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
 
   const loopService = deps.loopService ?? createLoopService(
     loopsRepo, plansRepo, reviewFindingsRepo, projectId, logger, loopConfig, notify, sectionPlansRepo, loopTransitionsRepo, planAmendmentsRepo, runExclusive, deps.loopAttemptsRepo,
-    isCodeGraphEnabled(getConfig()),
+    isCodeGraphEnabled(getConfig()), deps.sandboxManager,
   )
   let getParentSessionId = deps.getParentSessionId
 
@@ -220,12 +221,18 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     return projectLoopKey(projectId, loopName)
   }
 
-  function commitSectionCheckpoint(state: LoopState, idx: number): void {
+  async function commitSectionCheckpoint(state: LoopState, idx: number): Promise<void> {
     if (!gitService) return
     if (!state.worktree || !state.worktreeDir) return
     const title = loopService.getSectionPlan(state, idx)?.title.trim() ?? ''
     const message = truncateAtWordBoundary(title, 72) || `Section ${idx + 1}`
-    const outcome = commitWorktreeChanges(gitService, logger, state.worktreeDir, message)
+    const outcome = await commitWorktreeChanges(
+      gitService,
+      logger,
+      state.worktreeDir,
+      message,
+      resolveSandboxExecutableContext(deps.sandboxManager, state),
+    )
     if (outcome === 'failed') {
       logger.log(`Loop: section checkpoint commit failed for ${state.loopName ?? 'unknown'}; next section audit will see the accumulated diff`)
     } else if (outcome === 'committed') {
@@ -2317,7 +2324,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         loopService.completeSection(loopName, idx, record.payload.summary
           ? formatSectionSummary(record.payload.summary)
           : { done: null, deviations: null, followUps: null })
-        commitSectionCheckpoint(currentState, idx)
+        await commitSectionCheckpoint(currentState, idx)
 
         let lastOpen = isLastOpen
         const freshRow = loopsRepo.get(projectId, currentState.loopName ?? '')

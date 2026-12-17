@@ -27,6 +27,7 @@ import { terminationStatusFor, terminationReasonToString, type TerminationReason
 import { bumpRecurrence, findingRecurrenceKey, hasEscalatedFindings } from './finding-recurrence'
 import { MAX_TOTAL_SECTIONS, LOOP_STATUSES, type LoopStatus } from '../constants/loop'
 import { canonicalizePath } from '../sandbox/path'
+import { resolveSandboxExecutableContext, type SandboxExecutableManager } from '../sandbox/executable-modes'
 import { errorMessage } from '../utils/error-message'
 import { blockingBugFindings, isFindingInSectionScope, resolveSectionScope, type SectionScope } from './section-scope'
 import { generatedSectionId, isLastOpenSectionIndex, selectNextSection, validateSectionGraph, type SectionGraphNode } from './section-graph'
@@ -179,6 +180,7 @@ export function createLoopService(
   runExclusive?: <T>(loopName: string, fn: () => Promise<T>) => Promise<T>,
   loopAttemptsRepo?: LoopAttemptsRepo,
   codeGraphEnabled = true,
+  sandboxManager?: SandboxExecutableManager,
 ): LoopService {
   const notifyLoopChange: LoopChangeNotifier = notify ?? (() => {})
   const coderDecisionsByLoop = new Map<string, string>()
@@ -510,7 +512,12 @@ export function createLoopService(
     let diffSummary: string | null = null
     let fallbackReason: string | null = 'First audit in this scope; review the full scope.'
     try {
-      const snapshot = await captureAuditSnapshot(state.worktreeDir, ref, logger)
+      const snapshot = await captureAuditSnapshot(
+        state.worktreeDir,
+        ref,
+        logger,
+        resolveSandboxExecutableContext(sandboxManager, state),
+      )
       snapshotCommit = snapshot.commit
       snapshotRef = snapshot.ref
       if (previous?.outcome && previous.snapshotCommit && previous.planHash === planHash && previous.worktreeDir === state.worktreeDir) {

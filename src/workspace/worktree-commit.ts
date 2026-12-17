@@ -5,6 +5,7 @@ import type { GitService } from '../utils/git-service'
 import { WORKTREE_OPENCODE_CONFIG_FILENAME } from './worktree-opencode-config'
 import { CODE_GRAPH_LINK_NAME } from '../constants/loop'
 import { isForgeCodeGraphLink } from '../loop/code-graph'
+import { querySandboxExecutablePaths, type SandboxExecutableContext } from '../sandbox/executable-modes'
 
 export type WorktreeCommitOutcome = 'committed' | 'no-changes' | 'failed'
 
@@ -20,13 +21,44 @@ function removeForgeWrittenOpencodeConfig(git: GitService, logger: Logger, direc
   }
 }
 
-export function commitWorktreeChanges(git: GitService, logger: Logger, directory: string, message: string): WorktreeCommitOutcome {
+async function listSandboxExecutablePaths(
+  git: GitService,
+  logger: Logger,
+  directory: string,
+  sandbox: SandboxExecutableContext,
+): Promise<string[]> {
+  const untracked = git.listUntracked(directory)
+  if (!untracked.ok) {
+    logger.log(`worktree-commit: could not list untracked files in ${directory}: ${untracked.stderr.trim() || 'unknown error'}; falling back to host mode`)
+    return []
+  }
+  const paths = untracked.stdout.split('\0').filter((path) => path.length > 0)
+  return [...await querySandboxExecutablePaths(sandbox, paths, logger)]
+}
+
+export async function commitWorktreeChanges(
+  git: GitService,
+  logger: Logger,
+  directory: string,
+  message: string,
+  sandbox?: SandboxExecutableContext | null,
+): Promise<WorktreeCommitOutcome> {
   removeForgeWrittenOpencodeConfig(git, logger, directory)
+
+  const executablePaths = sandbox ? await listSandboxExecutablePaths(git, logger, directory, sandbox) : []
 
   const addResult = git.addAll(directory)
   if (!addResult.ok) {
     logger.log(`worktree-commit: git add failed in ${directory}: ${addResult.stderr.trim() || 'unknown error'}`)
     return 'failed'
+  }
+
+  if (executablePaths.length > 0) {
+    const chmodResult = git.markIndexExecutable(directory, executablePaths)
+    if (!chmodResult.ok) {
+      logger.log(`worktree-commit: git update-index --chmod=+x failed in ${directory}: ${chmodResult.stderr.trim() || 'unknown error'}`)
+      return 'failed'
+    }
   }
 
   if (isForgeCodeGraphLink(directory)) {

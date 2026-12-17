@@ -26,29 +26,29 @@ afterEach(() => {
 })
 
 describe('commitWorktreeChanges', () => {
-  it("never commits Forge's .codegraph cache link and leaves it untracked in place", () => {
+  it("never commits Forge's .codegraph cache link and leaves it untracked in place", async () => {
     const dir = initRepo()
     symlinkSync('/opt/forge/cache/codegraph', join(dir, '.codegraph'))
     writeFileSync(join(dir, 'work.txt'), 'work\n')
 
-    expect(commitWorktreeChanges(createGitService(), logger, dir, 'section 1: work')).toBe('committed')
+    expect(await commitWorktreeChanges(createGitService(), logger, dir, 'section 1: work')).toBe('committed')
 
     expect(git(dir, 'show --name-only --format= HEAD').trim().split('\n')).toEqual(['work.txt'])
     expect(git(dir, 'status --porcelain')).toBe('?? .codegraph\n')
-    expect(commitWorktreeChanges(createGitService(), logger, dir, 'section 2: nothing')).toBe('no-changes')
+    expect(await commitWorktreeChanges(createGitService(), logger, dir, 'section 2: nothing')).toBe('no-changes')
   })
 
-  it('commits a .codegraph directory the repository provides itself', () => {
+  it('commits a .codegraph directory the repository provides itself', async () => {
     const dir = initRepo()
     mkdirSync(join(dir, '.codegraph'))
     writeFileSync(join(dir, '.codegraph', 'config.json'), '{}\n')
 
-    expect(commitWorktreeChanges(createGitService(), logger, dir, 'repo codegraph config')).toBe('committed')
+    expect(await commitWorktreeChanges(createGitService(), logger, dir, 'repo codegraph config')).toBe('committed')
 
     expect(git(dir, 'show --name-only --format= HEAD').trim()).toBe('.codegraph/config.json')
   })
 
-  it('preserves committed 100755 mode when the host sees 0o644 and content is unchanged', () => {
+  it('preserves committed 100755 mode when the host sees 0o644 and content is unchanged', async () => {
     const dir = initRepo()
     const script = join(dir, 'run.sh')
     writeFileSync(script, '#!/bin/sh\necho hi\n')
@@ -56,11 +56,11 @@ describe('commitWorktreeChanges', () => {
     git(dir, 'add run.sh && git commit -q -m script')
     chmodSync(script, 0o644)
 
-    expect(commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('no-changes')
+    expect(await commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('no-changes')
     expect(git(dir, 'ls-tree HEAD -- run.sh').split(' ')[0]).toBe('100755')
   })
 
-  it('preserves committed 100755 mode when the host sees 0o644 and content changes', () => {
+  it('preserves committed 100755 mode when the host sees 0o644 and content changes', async () => {
     const dir = initRepo()
     const script = join(dir, 'run.sh')
     writeFileSync(script, '#!/bin/sh\necho hi\n')
@@ -69,36 +69,57 @@ describe('commitWorktreeChanges', () => {
     chmodSync(script, 0o644)
     writeFileSync(script, '#!/bin/sh\necho changed\n')
 
-    expect(commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('committed')
+    expect(await commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('committed')
     expect(git(dir, 'show HEAD:run.sh')).toBe('#!/bin/sh\necho changed\n')
     expect(git(dir, 'ls-tree HEAD -- run.sh').split(' ')[0]).toBe('100755')
   })
 
-  it('commits a staged mode change to 100755 when the host sees 0o644', () => {
+  it('commits a staged mode change to 100755 when the host sees 0o644', async () => {
     const dir = initRepo()
     const script = join(dir, 'run.sh')
     writeFileSync(script, '#!/bin/sh\necho hi\n')
     git(dir, 'add run.sh && git commit -q -m script')
     git(dir, 'update-index --chmod=+x run.sh')
 
-    expect(commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('committed')
+    expect(await commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('committed')
     expect(git(dir, 'ls-tree HEAD~1 -- run.sh').split(' ')[0]).toBe('100644')
     expect(git(dir, 'ls-tree HEAD -- run.sh').split(' ')[0]).toBe('100755')
   })
 
-  it('commits newly created untracked executable files with 100755 including bracketed paths', () => {
+  it('commits newly created untracked executable files with 100755 including bracketed paths', async () => {
     const dir = initRepo()
     const script = join(dir, '[slug].sh')
     writeFileSync(script, '#!/bin/sh\necho hi\n')
     chmodSync(script, 0o755)
 
-    expect(commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('committed')
+    expect(await commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('committed')
     const entry = git(dir, 'ls-tree -r HEAD')
     expect(entry).toContain('100755 blob')
     expect(entry).toContain('[slug].sh')
   })
 
-  it('does not commit when the cache link cannot be unstaged', () => {
+  it('uses sandbox executable modes when the host sees 0o644 for a new file', async () => {
+    const dir = initRepo()
+    const script = join(dir, 'new.sh')
+    writeFileSync(script, '#!/bin/sh\necho hi\n')
+    chmodSync(script, 0o644)
+
+    const outcome = await commitWorktreeChanges(createGitService(), logger, dir, 'section 1', {
+      containerName: 'test-container',
+      worktreeDir: dir,
+      runtime: {
+        exec: async (_container, _command, opts) => {
+          expect(opts?.cwd).toBe(dir)
+          return { exitCode: 0, stdout: './new.sh\0', stderr: '' }
+        },
+      },
+    })
+
+    expect(outcome).toBe('committed')
+    expect(git(dir, 'ls-tree HEAD -- new.sh').split(' ')[0]).toBe('100755')
+  })
+
+  it('does not commit when the cache link cannot be unstaged', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'worktree-commit-fake-'))
     tempDirs.push(dir)
     symlinkSync('/opt/forge/cache/codegraph', join(dir, '.codegraph'))
@@ -106,7 +127,7 @@ describe('commitWorktreeChanges', () => {
       removeFromIndex: () => ({ ok: false, status: 128, stdout: '', stderr: 'index.lock exists' }),
     })
 
-    expect(commitWorktreeChanges(fakeGit, logger, dir, 'section 1')).toBe('failed')
+    expect(await commitWorktreeChanges(fakeGit, logger, dir, 'section 1')).toBe('failed')
     expect(fakeGit.commit).not.toHaveBeenCalled()
   })
 })

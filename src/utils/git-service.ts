@@ -9,6 +9,8 @@ export interface GitResult {
 
 export interface GitService {
   addAll(cwd: string): GitResult
+  listUntracked(cwd: string): GitResult
+  markIndexExecutable(cwd: string, paths: string[]): GitResult
   removeFromIndex(cwd: string, path: string): GitResult
   isPathTracked(cwd: string, path: string): boolean
   statusPorcelain(cwd: string): GitResult
@@ -51,6 +53,15 @@ export function createGitService(): GitService {
       if (!untracked.ok) return untracked
       if (untracked.stdout.length === 0) return tracked
       return runGit(['--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul'], cwd, untracked.stdout)
+    },
+
+    listUntracked(cwd: string): GitResult {
+      return runGit(['ls-files', '--others', '--exclude-standard', '-z'], cwd)
+    },
+
+    markIndexExecutable(cwd: string, paths: string[]): GitResult {
+      if (paths.length === 0) return { ok: true, status: 0, stdout: '', stderr: '' }
+      return runGit(['update-index', '--chmod=+x', '--', ...paths], cwd)
     },
 
     removeFromIndex(cwd: string, path: string): GitResult {

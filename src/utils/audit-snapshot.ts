@@ -6,6 +6,7 @@ import { CODE_GRAPH_LINK_NAME } from '../constants/loop'
 import { isForgeCodeGraphLink } from '../loop/code-graph'
 import type { CodeGraphLineRange } from '../loop/code-graph-runner'
 import { runCommand } from '../sandbox/process'
+import { querySandboxExecutablePaths, type SandboxExecutableContext } from '../sandbox/executable-modes'
 import { WORKTREE_OPENCODE_CONFIG_FILENAME } from '../workspace/worktree-opencode-config'
 
 export interface AuditSnapshotResult {
@@ -81,13 +82,21 @@ function gitEnv(overrides: Record<string, string>) {
   }
 }
 
-async function runGitCommand(cwd: string, args: string[], env: Record<string, string>, logger: Logger, label: string): Promise<string> {
+async function runGitCommand(
+  cwd: string,
+  args: string[],
+  env: Record<string, string>,
+  logger: Logger,
+  label: string,
+  input?: string,
+): Promise<string> {
   const result = await runCommand('git', [...GIT_SECURITY_ARGS, ...args], {
     cwd,
     env,
     timeout: SNAPSHOT_TIMEOUT_MS,
     logger,
     logLabel: `audit-snapshot:${label}`,
+    stdin: input,
   })
   if (result.exitCode !== 0) {
     const subcommand = args.find((arg, index) => !arg.startsWith('-') && args[index - 1] !== '-c') ?? args[0]
@@ -214,6 +223,7 @@ async function buildSnapshotTree(
   originalTracked: Set<string>,
   originalGitlinks: Set<string>,
   logger: Logger,
+  sandbox?: SandboxExecutableContext | null,
 ): Promise<string> {
   const altIndex = join(tempDir, `index-${passName}`)
   if (existsSync(realIndexPath)) {
@@ -231,10 +241,42 @@ async function buildSnapshotTree(
   for (const path of excludedPaths) {
     if (!(await isPathIgnored(toplevel, path, logger))) pathspecs.push(`:(exclude)${path}`)
   }
-  await runGitCommand(toplevel, ['-c', 'core.fileMode=false', 'add', '-A', '--', ...pathspecs], indexEnv, logger, 'add')
+  const untrackedOut = await runGitCommand(
+    toplevel,
+    ['ls-files', '--others', '--exclude-standard', '-z', '--', ...pathspecs],
+    indexEnv,
+    logger,
+    'ls-files-untracked',
+  )
+  const untracked = untrackedOut.split('\0').filter((path) => path.length > 0)
+  const sandboxExecutable = await querySandboxExecutablePaths(sandbox, untracked, logger)
+  if (originalTracked.size > 0) {
+    await runGitCommand(toplevel, ['-c', 'core.fileMode=false', 'add', '-u', '--', ...pathspecs], indexEnv, logger, 'add')
+  }
+  if (untracked.length > 0) {
+    await runGitCommand(
+      toplevel,
+      ['--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul'],
+      indexEnv,
+      logger,
+      'add-untracked',
+      `${untracked.join('\0')}\0`,
+    )
+  }
   const entries = (await runGitCommand(toplevel, ['ls-files', '-z'], indexEnv, logger, 'ls-files'))
     .split('\0')
     .filter((entry) => entry.length > 0)
+  const entrySet = new Set(entries)
+  const executableEntries = [...sandboxExecutable].filter((path) => entrySet.has(path))
+  if (executableEntries.length > 0) {
+    await runGitCommand(
+      toplevel,
+      ['update-index', '--chmod=+x', '--', ...executableEntries],
+      indexEnv,
+      logger,
+      'chmod-executable',
+    )
+  }
   const racedSecrets = entries.filter(
     (entry) => isSecretLikePath(entry) && !isForgeTransientPath(entry) && !originalTracked.has(entry),
   )
@@ -268,7 +310,12 @@ async function createSnapshotCommit(toplevel: string, tree: string, parent: stri
   return validateCommitSha(commit, 'snapshot commit SHA')
 }
 
-export async function captureAuditSnapshot(cwd: string, ref: string, logger: Logger): Promise<AuditSnapshotResult> {
+export async function captureAuditSnapshot(
+  cwd: string,
+  ref: string,
+  logger: Logger,
+  sandbox?: SandboxExecutableContext | null,
+): Promise<AuditSnapshotResult> {
   const refName = validateAuditRef(ref)
   const toplevel = await resolveWorktreeRoot(cwd, logger)
   const realIndexPath = join(await resolveGitDir(toplevel, logger), 'index')
@@ -281,8 +328,8 @@ export async function captureAuditSnapshot(cwd: string, ref: string, logger: Log
   await assertAuditRefAvailable(toplevel, refName, logger)
   const tempDir = mkdtempSync(join(tmpdir(), TEMP_DIR_PREFIX))
   try {
-    const firstTree = await buildSnapshotTree(toplevel, tempDir, 'a', realIndexPath, originalTracked, originalGitlinks, logger)
-    const secondTree = await buildSnapshotTree(toplevel, tempDir, 'b', realIndexPath, originalTracked, originalGitlinks, logger)
+    const firstTree = await buildSnapshotTree(toplevel, tempDir, 'a', realIndexPath, originalTracked, originalGitlinks, logger, sandbox)
+    const secondTree = await buildSnapshotTree(toplevel, tempDir, 'b', realIndexPath, originalTracked, originalGitlinks, logger, sandbox)
     if (firstTree !== secondTree) {
       throw new Error('audit snapshot unstable: worktree changed during capture')
     }

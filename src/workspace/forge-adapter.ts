@@ -146,7 +146,7 @@ export function createForgeWorkspaceAdapter(deps: ForgeAdapterDeps): ForgeWorksp
 
     try {
       const message = 'Apply remaining changes'
-      const outcome = commitWorktreeChanges(git, logger, directory, message)
+      const outcome = await commitWorktreeChanges(git, logger, directory, message)
 
       if (outcome === 'committed') {
         logger.log(`forge-adapter: committed pending changes on ${branchLabel}`)
