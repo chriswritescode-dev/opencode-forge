@@ -528,6 +528,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ugrep bfs \
     && test "$(find / -maxdepth 0 -print)" = /
 ENV PATH=/opt/forge/shims:$PATH
 
+ARG TEAR_VERSION=0.4.0
+RUN PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm add -g @anomaly/tear@${TEAR_VERSION} --global-bin-dir /usr/local/bin --store-dir /opt/forge/.local/share/pnpm/store \
+    && tear --version \
+    && rm -rf /opt/forge/cache/* /opt/forge/cache/.[!.]* /opt/forge/cache/..?* \
+    && chmod -R 0777 /opt/forge \
+    && su -s /bin/bash agent -c 'tear --version && bun --version'
+
 # Return to the image's default user. `msb exec` (without `-u`) runs commands as
 # this user, so agent commands are unprivileged by default.
 USER agent
