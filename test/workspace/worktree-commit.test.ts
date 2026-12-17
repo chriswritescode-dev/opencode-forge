@@ -119,6 +119,34 @@ describe('commitWorktreeChanges', () => {
     expect(git(dir, 'ls-tree HEAD -- new.sh').split(' ')[0]).toBe('100755')
   })
 
+  it('uses sandbox executable modes for special untracked filenames', async () => {
+    const dir = initRepo()
+    const names = ['-dash.sh', 'with space.sh', '[slug].sh']
+    for (const name of names) {
+      const script = join(dir, name)
+      writeFileSync(script, '#!/bin/sh\necho hi\n')
+      chmodSync(script, 0o644)
+    }
+
+    const outcome = await commitWorktreeChanges(createGitService(), logger, dir, 'section 1', {
+      containerName: 'test-container',
+      worktreeDir: dir,
+      runtime: {
+        exec: async (_container, _command, opts) => {
+          expect(opts?.cwd).toBe(dir)
+          return { exitCode: 0, stdout: names.map((name) => `./${name}\0`).join(''), stderr: '' }
+        },
+      },
+    })
+
+    expect(outcome).toBe('committed')
+    const entries = git(dir, 'ls-tree -r HEAD').split('\n')
+    for (const name of names) {
+      const entry = entries.find((line) => line.endsWith(`\t${name}`))
+      expect(entry?.startsWith('100755 ')).toBe(true)
+    }
+  })
+
   it('does not commit when the cache link cannot be unstaged', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'worktree-commit-fake-'))
     tempDirs.push(dir)

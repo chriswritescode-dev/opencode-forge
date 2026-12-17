@@ -61,7 +61,7 @@ export function createGitService(): GitService {
 
     markIndexExecutable(cwd: string, paths: string[]): GitResult {
       if (paths.length === 0) return { ok: true, status: 0, stdout: '', stderr: '' }
-      return runGit(['update-index', '--chmod=+x', '--', ...paths], cwd)
+      return runGit(['update-index', '--chmod=+x', '-z', '--stdin'], cwd, `${paths.join('\0')}\0`)
     },
 
     removeFromIndex(cwd: string, path: string): GitResult {

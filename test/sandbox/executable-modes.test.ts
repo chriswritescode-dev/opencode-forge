@@ -100,6 +100,68 @@ describe('querySandboxExecutablePaths', () => {
     expect(logger.log).toHaveBeenCalledWith(expect.stringContaining('exit 2'))
   })
 
+  it('batches long path lists and returns matches from every batch', async () => {
+    const paths = Array.from(
+      { length: 400 },
+      (_, index) => `${'nested/'.repeat(4)}${'p'.repeat(40)}-${String(index).padStart(3, '0')}.sh`,
+    )
+    const expected = paths.filter((_, index) => index % 7 === 0)
+    const expectedSet = new Set(expected)
+    const commands: string[] = []
+    const exec = vi.fn<SandboxRuntime['exec']>(async (_container, command) => {
+      commands.push(command)
+      const encoded = command.slice("printf '%s' '".length, command.indexOf("' | base64 --decode"))
+      const batchPaths = Buffer.from(encoded, 'base64')
+        .toString('utf8')
+        .split('\0')
+        .filter((entry) => entry.length > 0)
+        .map((entry) => entry.slice(2))
+      const matches = batchPaths.filter((path) => expectedSet.has(path))
+      return {
+        exitCode: 0,
+        stdout: matches.map((path) => `./${path}\0`).join(''),
+        stderr: '',
+      }
+    })
+    const sandbox: SandboxExecutableContext = {
+      runtime: { exec },
+      containerName: 'forge-test',
+      worktreeDir: '/worktree',
+    }
+
+    const result = await querySandboxExecutablePaths(sandbox, paths, logger)
+
+    expect(commands.length).toBeGreaterThan(1)
+    for (const command of commands) {
+      const encoded = command.slice("printf '%s' '".length, command.indexOf("' | base64 --decode"))
+      const raw = Buffer.from(encoded, 'base64').toString('utf8')
+      expect(Buffer.byteLength(raw, 'utf8')).toBeLessThanOrEqual(16 * 1024)
+      expect(command.length).toBeLessThan(24000)
+    }
+    expect([...result].sort()).toEqual([...expected].sort())
+  })
+
+  it('stops after a failing batch and keeps matches from earlier batches', async () => {
+    const paths = Array.from(
+      { length: 400 },
+      (_, index) => `${'nested/'.repeat(4)}${'p'.repeat(40)}-${String(index).padStart(3, '0')}.sh`,
+    )
+    const exec = vi.fn<SandboxRuntime['exec']>()
+      .mockResolvedValueOnce({ exitCode: 0, stdout: `./${paths[0]}\0`, stderr: '' })
+      .mockResolvedValueOnce({ exitCode: 2, stdout: `./${paths[1]}\0`, stderr: 'boom' })
+    const sandbox: SandboxExecutableContext = {
+      runtime: { exec },
+      containerName: 'forge-test',
+      worktreeDir: '/worktree',
+    }
+
+    const result = await querySandboxExecutablePaths(sandbox, paths, logger)
+
+    expect(exec).toHaveBeenCalledTimes(2)
+    expect([...result]).toEqual([paths[0]])
+    expect(logger.log).toHaveBeenCalledWith(expect.stringContaining('exit 2'))
+  })
+
   it('falls back to an empty set when exec throws', async () => {
     const { sandbox } = createContext(new Error('container gone'))
 

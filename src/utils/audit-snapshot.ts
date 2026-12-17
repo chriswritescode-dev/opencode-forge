@@ -271,10 +271,11 @@ async function buildSnapshotTree(
   if (executableEntries.length > 0) {
     await runGitCommand(
       toplevel,
-      ['update-index', '--chmod=+x', '--', ...executableEntries],
+      ['update-index', '--chmod=+x', '-z', '--stdin'],
       indexEnv,
       logger,
       'chmod-executable',
+      `${executableEntries.join('\0')}\0`,
     )
   }
   const racedSecrets = entries.filter(
