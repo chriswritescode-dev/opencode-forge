@@ -4,7 +4,7 @@ import { createSandboxManager } from '../../src/sandbox/manager'
 import { createMockSandboxRuntime } from '../helpers/sandbox-mocks'
 import { createMockLogger } from '../helpers/logger'
 import { join, isAbsolute } from 'path'
-import { mkdtempSync, existsSync, rmSync, readFileSync, writeFileSync, realpathSync } from 'fs'
+import { mkdtempSync, existsSync, rmSync, readFileSync, writeFileSync, realpathSync, chmodSync } from 'fs'
 import { execSync } from 'child_process'
 import { tmpdir } from 'os'
 
@@ -824,6 +824,62 @@ describe('createForgeWorkspaceAdapter', () => {
       await adapter.remove(configured)
 
       expect(sandboxManager.stop).toHaveBeenCalledWith('sandbox-stop-loop')
+    } finally {
+      if (existsSync(tmpRepo)) rmSync(tmpRepo, { recursive: true, force: true })
+    }
+  })
+
+  it('remove queries the active sandbox before stopping and commits sandbox-executable modes', async () => {
+    const tmpRepo = mkdtempSync(join(tmpdir(), 'forge-adapter-sandbox-exec-'))
+    try {
+      execSync('git init && git config user.email t@t && git config user.name t && git commit --allow-empty -m init', { cwd: tmpRepo, encoding: 'utf-8' })
+      const order: string[] = []
+      const runtime = {
+        exec: vi.fn(async () => {
+          order.push('exec')
+          return { exitCode: 0, stdout: './new.sh\0', stderr: '' }
+        }),
+      }
+      const getActive = vi.fn((_name: string) => {
+        order.push('getActive')
+        return { containerName: 'forge-sandbox-exec-loop' }
+      })
+      const sandboxManager = {
+        start: vi.fn().mockResolvedValue({ containerName: 'forge-sandbox-exec-loop' }),
+        stop: vi.fn(async () => {
+          order.push('stop')
+        }),
+        runtime,
+        getActive,
+      }
+      const adapter = createForgeWorkspaceAdapter({
+        dataDir: tmpDataDir,
+        logger,
+        sandboxManager,
+        getTeardownContext: () => ({ doCommit: true, doRemoveWorktree: false }),
+      })
+      const configured = adapter.configure(makeInfo('sandbox-exec-loop', tmpRepo))
+      await adapter.create(configured)
+      execSync('git config user.email t@t && git config user.name t', { cwd: configured.directory!, encoding: 'utf-8' })
+      execSync('git branch -m forge/sandbox-exec-loop custom/sandbox-exec', { cwd: configured.directory!, encoding: 'utf-8' })
+      configured.branch = 'custom/sandbox-exec'
+      const script = join(configured.directory!, 'new.sh')
+      writeFileSync(script, '#!/bin/sh\necho hi\n', 'utf-8')
+      chmodSync(script, 0o644)
+
+      await adapter.remove(configured)
+
+      expect(getActive).toHaveBeenCalledWith('sandbox-exec-loop')
+      expect(order).toContain('exec')
+      expect(order.indexOf('getActive')).toBeLessThan(order.indexOf('stop'))
+      expect(order.indexOf('exec')).toBeLessThan(order.indexOf('stop'))
+      expect(runtime.exec).toHaveBeenCalledWith(
+        'forge-sandbox-exec-loop',
+        expect.any(String),
+        { cwd: configured.directory, timeout: 30000 },
+      )
+      const entry = execSync('git ls-tree custom/sandbox-exec new.sh', { cwd: tmpRepo, encoding: 'utf-8' })
+      expect(entry.startsWith('100755 ')).toBe(true)
     } finally {
       if (existsSync(tmpRepo)) rmSync(tmpRepo, { recursive: true, force: true })
     }

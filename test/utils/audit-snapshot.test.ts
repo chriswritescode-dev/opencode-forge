@@ -128,6 +128,64 @@ describe('captureAuditSnapshot', () => {
     expect(gitOut(repo, `ls-tree ${snapshot.commit} run.sh`).split(' ')[0]).toBe('100755')
   })
 
+  it('preserves 100755 for a new untracked executable file', async () => {
+    const repo = initRepo('audit-snapshot-new-mode-')
+    const script = join(repo, 'new.sh')
+    writeFileSync(script, '#!/bin/sh\necho hi\n', 'utf-8')
+    chmodSync(script, 0o755)
+
+    const snapshot = await captureAuditSnapshot(repo, auditRef(), logger)
+
+    expect(gitOut(repo, `ls-tree ${snapshot.commit} new.sh`).split(' ')[0]).toBe('100755')
+  })
+
+  it('uses sandbox executable modes when the host sees 0o644 for a new file', async () => {
+    const repo = initRepo('audit-snapshot-sandbox-mode-')
+    const script = join(repo, 'new.sh')
+    writeFileSync(script, '#!/bin/sh\necho hi\n', 'utf-8')
+    chmodSync(script, 0o644)
+
+    const snapshot = await captureAuditSnapshot(repo, auditRef(), logger, {
+      containerName: 'test-container',
+      worktreeDir: repo,
+      runtime: {
+        exec: async (_container, _command, opts) => {
+          expect(opts?.cwd).toBe(repo)
+          return { exitCode: 0, stdout: './new.sh\0', stderr: '' }
+        },
+      },
+    })
+
+    expect(gitOut(repo, `ls-tree ${snapshot.commit} new.sh`).split(' ')[0]).toBe('100755')
+  })
+
+  it('applies sandbox executable modes to special untracked filenames via stdin', async () => {
+    const repo = initRepo('audit-snapshot-sandbox-special-')
+    const names = ['-dash.sh', 'with space.sh', '[slug].sh']
+    for (const name of names) {
+      const script = join(repo, name)
+      writeFileSync(script, '#!/bin/sh\necho hi\n', 'utf-8')
+      chmodSync(script, 0o644)
+    }
+
+    const snapshot = await captureAuditSnapshot(repo, auditRef(), logger, {
+      containerName: 'test-container',
+      worktreeDir: repo,
+      runtime: {
+        exec: async (_container, _command, opts) => {
+          expect(opts?.cwd).toBe(repo)
+          return { exitCode: 0, stdout: names.map((name) => `./${name}\0`).join(''), stderr: '' }
+        },
+      },
+    })
+
+    const entries = gitOut(repo, `ls-tree -r ${snapshot.commit}`).split('\n')
+    for (const name of names) {
+      const entry = entries.find((line) => line.endsWith(`\t${name}`))
+      expect(entry?.startsWith('100755 ')).toBe(true)
+    }
+  })
+
   it('excludes .forge and untracked opencode.jsonc but keeps tracked opencode.jsonc', async () => {
     const repo = initRepo('audit-snapshot-transient-')
     mkdirSync(join(repo, '.forge'))
@@ -214,7 +272,7 @@ describe('captureAuditSnapshot', () => {
     const repo = initRepo('audit-snapshot-late-config-')
     writeFileSync(join(repo, 'opencode.jsonc'), '{}\n', 'utf-8')
     runCommandState.intercept = (_command, args) => {
-      if (args.includes('ls-files') && args.includes('--others')) {
+      if (args.includes('ls-files') && args.includes('--others') && !args.includes('--')) {
         return { exitCode: 0, stdout: '', stderr: '' }
       }
       return undefined
@@ -269,7 +327,7 @@ describe('captureAuditSnapshot', () => {
     writeFileSync(join(repo, '.env'), 'SECRET=1\n', 'utf-8')
     const ref = auditRef()
     runCommandState.intercept = (_command, args) => {
-      if (args.includes('ls-files') && args.includes('--others')) {
+      if (args.includes('ls-files') && args.includes('--others') && !args.includes('--')) {
         return { exitCode: 0, stdout: '', stderr: '' }
       }
       return undefined

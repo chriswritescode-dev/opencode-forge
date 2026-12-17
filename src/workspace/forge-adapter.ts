@@ -13,6 +13,7 @@ import { defaultGitService, type GitService } from '../utils/git-service'
 import { writeWorktreeOpencodeConfig, WORKTREE_OPENCODE_CONFIG_FILENAME, type WorktreeOpencodeConfig } from './worktree-opencode-config'
 import { commitWorktreeChanges } from './worktree-commit'
 import { sandboxContainerName } from '../sandbox/msb'
+import { resolveSandboxExecutableContext, type SandboxExecutableManager, type SandboxExecutableContext } from '../sandbox/executable-modes'
 import { CODE_GRAPH_LINK_NAME } from '../constants/loop'
 
 const jsonObjectSchema = z.record(z.string(), z.json())
@@ -48,7 +49,7 @@ export type TeardownContextProvider = (loopName: string) => TeardownContext | un
 export interface ForgeAdapterDeps {
   dataDir: string
   logger: Logger
-  sandboxManager?: Pick<SandboxManager, 'start' | 'stop'> | null
+  sandboxManager?: (Pick<SandboxManager, 'start' | 'stop'> & Partial<SandboxExecutableManager>) | null
   getTeardownContext?: TeardownContextProvider
   gitService?: GitService
   worktreeOpencodeConfig?: WorktreeOpencodeConfig
@@ -141,12 +142,12 @@ export function createForgeWorkspaceAdapter(deps: ForgeAdapterDeps): ForgeWorksp
     }
   }
 
-  async function stepCommitChanges(directory: string, branchLabel: string, ctx: TeardownContext): Promise<void> {
+  async function stepCommitChanges(directory: string, branchLabel: string, ctx: TeardownContext, sandbox: SandboxExecutableContext | null): Promise<void> {
     if (!ctx.doCommit || !existsSync(directory)) return
 
     try {
       const message = 'Apply remaining changes'
-      const outcome = commitWorktreeChanges(git, logger, directory, message)
+      const outcome = await commitWorktreeChanges(git, logger, directory, message, sandbox)
 
       if (outcome === 'committed') {
         logger.log(`forge-adapter: committed pending changes on ${branchLabel}`)
@@ -337,8 +338,16 @@ export function createForgeWorkspaceAdapter(deps: ForgeAdapterDeps): ForgeWorksp
 
       const loopName = resolveLoopName(info)
       const ctx = getTeardownContext?.(loopName) ?? DEFAULT_TEARDOWN_CONTEXT
+      const executableManager = sandboxManager?.runtime && sandboxManager.getActive
+        ? { runtime: sandboxManager.runtime, getActive: sandboxManager.getActive }
+        : null
+      const sandbox = resolveSandboxExecutableContext(executableManager, {
+        loopName: info.name,
+        sandbox: !isLoopSandboxOptedOut(info),
+        worktreeDir: info.directory,
+      })
 
-      await stepCommitChanges(info.directory, info.branch ?? '<branch>', ctx)
+      await stepCommitChanges(info.directory, info.branch ?? '<branch>', ctx, sandbox)
 
       await stepStopSandbox(sandboxManager, info.name)
 
