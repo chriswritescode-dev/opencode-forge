@@ -1,5 +1,5 @@
 import { execSync } from 'child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -46,6 +46,56 @@ describe('commitWorktreeChanges', () => {
     expect(commitWorktreeChanges(createGitService(), logger, dir, 'repo codegraph config')).toBe('committed')
 
     expect(git(dir, 'show --name-only --format= HEAD').trim()).toBe('.codegraph/config.json')
+  })
+
+  it('preserves committed 100755 mode when the host sees 0o644 and content is unchanged', () => {
+    const dir = initRepo()
+    const script = join(dir, 'run.sh')
+    writeFileSync(script, '#!/bin/sh\necho hi\n')
+    chmodSync(script, 0o755)
+    git(dir, 'add run.sh && git commit -q -m script')
+    chmodSync(script, 0o644)
+
+    expect(commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('no-changes')
+    expect(git(dir, 'ls-tree HEAD -- run.sh').split(' ')[0]).toBe('100755')
+  })
+
+  it('preserves committed 100755 mode when the host sees 0o644 and content changes', () => {
+    const dir = initRepo()
+    const script = join(dir, 'run.sh')
+    writeFileSync(script, '#!/bin/sh\necho hi\n')
+    chmodSync(script, 0o755)
+    git(dir, 'add run.sh && git commit -q -m script')
+    chmodSync(script, 0o644)
+    writeFileSync(script, '#!/bin/sh\necho changed\n')
+
+    expect(commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('committed')
+    expect(git(dir, 'show HEAD:run.sh')).toBe('#!/bin/sh\necho changed\n')
+    expect(git(dir, 'ls-tree HEAD -- run.sh').split(' ')[0]).toBe('100755')
+  })
+
+  it('commits a staged mode change to 100755 when the host sees 0o644', () => {
+    const dir = initRepo()
+    const script = join(dir, 'run.sh')
+    writeFileSync(script, '#!/bin/sh\necho hi\n')
+    git(dir, 'add run.sh && git commit -q -m script')
+    git(dir, 'update-index --chmod=+x run.sh')
+
+    expect(commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('committed')
+    expect(git(dir, 'ls-tree HEAD~1 -- run.sh').split(' ')[0]).toBe('100644')
+    expect(git(dir, 'ls-tree HEAD -- run.sh').split(' ')[0]).toBe('100755')
+  })
+
+  it('commits newly created untracked executable files with 100755 including bracketed paths', () => {
+    const dir = initRepo()
+    const script = join(dir, '[slug].sh')
+    writeFileSync(script, '#!/bin/sh\necho hi\n')
+    chmodSync(script, 0o755)
+
+    expect(commitWorktreeChanges(createGitService(), logger, dir, 'section 1')).toBe('committed')
+    const entry = git(dir, 'ls-tree -r HEAD')
+    expect(entry).toContain('100755 blob')
+    expect(entry).toContain('[slug].sh')
   })
 
   it('does not commit when the cache link cannot be unstaged', () => {

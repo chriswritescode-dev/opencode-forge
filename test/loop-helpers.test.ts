@@ -300,6 +300,35 @@ describe('buildAuditorModelChain', () => {
     expect(chain[1].source).toBe('config.auditorFallbackModels[3]=provider/a')
   })
 
+  it('disables config fallbacks when state.auditorFallbackModels is an empty array', () => {
+    const state: any = {
+      active: true,
+      auditorModel: 'provider/primary',
+      auditorFallbackModels: [],
+    }
+    const config = { auditorFallbackModels: ['provider/config-fb'] } as PluginConfig
+    const chain = buildAuditorModelChain(config, state)
+    expect(chain).toHaveLength(1)
+    expect(chain[0].model).toEqual({ providerID: 'provider', modelID: 'primary' })
+  })
+
+  it('uses state.auditorFallbackModels instead of config.auditorFallbackModels when present', () => {
+    const state: any = {
+      active: true,
+      auditorModel: 'provider/primary',
+      auditorFallbackModels: ['state/fb', { model: 'state/fb2', variant: 'high' }],
+    }
+    const config = { auditorFallbackModels: ['provider/config-fb'] } as PluginConfig
+    const chain = buildAuditorModelChain(config, state)
+    expect(chain.map((c) => [c.model, c.variant])).toEqual([
+      [{ providerID: 'provider', modelID: 'primary' }, undefined],
+      [{ providerID: 'state', modelID: 'fb' }, undefined],
+      [{ providerID: 'state', modelID: 'fb2' }, 'high'],
+    ])
+    expect(chain[1].source).toBe('state.auditorFallbackModels[0]=state/fb')
+    expect(chain[2].source).toBe('state.auditorFallbackModels[1]=state/fb2 variant=high')
+  })
+
   it('dedupes across string and object entries, keeping the first occurrence', () => {
     const state: any = { active: true, executionModel: 'provider/primary' }
     const config = {

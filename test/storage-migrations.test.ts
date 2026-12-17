@@ -2519,6 +2519,48 @@ test('migration 162 accepts paused loops while keeping loop and child rows', () 
   db.close()
 })
 
+test('migration 165 adds nullable auditor_fallback_models to loops', () => {
+  const dbPath = createTempDb()
+  const before = new Database(dbPath)
+  applyMigrationsThrough(before, '164')
+  before.prepare(`
+    INSERT INTO loops (project_id, loop_name, status, current_session_id, worktree, worktree_dir, project_dir, max_iterations, iteration, audit_count, error_count, phase, started_at)
+    VALUES ('proj-1', 'loop-fallback', 'running', 'sess-fallback', 0, '/tmp/wt', '/tmp/proj', 5, 0, 0, 0, 'coding', 1)
+  `).run()
+  before.close()
+
+  const db = openForgeDatabase(dbPath)
+
+  const cols = db.prepare('PRAGMA table_info(loops)').all() as Array<{ name: string; notnull: number }>
+  const col = cols.find((c) => c.name === 'auditor_fallback_models')
+  expect(col).toBeDefined()
+  expect(col!.notnull).toBe(0)
+
+  const row = db.prepare(
+    "SELECT auditor_fallback_models FROM loops WHERE project_id = 'proj-1' AND loop_name = 'loop-fallback'",
+  ).get() as { auditor_fallback_models: string | null }
+  expect(row).toEqual({ auditor_fallback_models: null })
+
+  const count = db.prepare('SELECT COUNT(*) as count FROM migrations WHERE id = ?').get('165') as { count: number }
+  expect(count.count).toBe(1)
+
+  db.close()
+})
+
+test('migration 165 is a no-op when applied twice', () => {
+  const dbPath = createTempDb()
+  const db = new Database(dbPath)
+  applyMigrationsThrough(db, '164')
+
+  applySingleMigration(db, '165')
+  expect(() => applySingleMigration(db, '165')).not.toThrow()
+
+  const cols = db.prepare('PRAGMA table_info(loops)').all() as Array<{ name: string }>
+  expect(cols.filter((c) => c.name === 'auditor_fallback_models').length).toBe(1)
+
+  db.close()
+})
+
 test('migration 162 is a no-op on a paused-capable schema', () => {
   const dbPath = createTempDb()
   const db = openForgeDatabase(dbPath)

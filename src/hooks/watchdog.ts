@@ -5,8 +5,21 @@ import { classifyProviderLimit } from '../loop/provider-limit'
 import { isAuditorPhase } from '../utils/loop-helpers'
 import type { Logger } from '../types'
 import type { ForgeClient } from '../client/port'
-import type { PendingBackgroundWork } from '../loop/idle-gate'
+import type { ActiveToolCall, PendingBackgroundWork } from '../loop/idle-gate'
 import { LRUCache } from '../utils/lru-cache'
+
+const TOOL_TIMEOUT_GRACE_MS = 60_000
+const MAX_ACTIVE_TOOL_TIMEOUT_MS = 2 * 60 * 60 * 1000
+const ACTIVE_TOOL_UNTIMED_MULTIPLIER = 4
+
+export function activeToolDeadline(call: ActiveToolCall, busyTimeout: number): number {
+  if (call.timeoutMs !== undefined && Number.isFinite(call.timeoutMs) && call.timeoutMs > 0) {
+    const boundedTimeout = Math.min(call.timeoutMs, MAX_ACTIVE_TOOL_TIMEOUT_MS)
+    const grace = Math.min(busyTimeout, TOOL_TIMEOUT_GRACE_MS)
+    return call.startedAt + Math.max(busyTimeout, boundedTimeout + grace)
+  }
+  return call.startedAt + busyTimeout * ACTIVE_TOOL_UNTIMED_MULTIPLIER
+}
 
 export type LoopWatchdogStallReason =
   | 'non_busy_status'
@@ -77,6 +90,7 @@ export function createLoopWatchdog(input: {
   resolveSessionLoopName?: (sessionId: string) => Promise<string | null>
   isPromptQueued?: (sessionId: string) => boolean
   getPendingBackgroundWork?: (sessionId: string) => PendingBackgroundWork | null
+  getActiveToolCalls?: (sessionId: string) => ReadonlyArray<ActiveToolCall>
   statusRetryAttempts?: number
   statusRetryBackoffMs?: number
 }): LoopWatchdog {
@@ -224,11 +238,13 @@ export function createLoopWatchdog(input: {
         let anyBusy = false
         let anyRetrying = false
         let latestContentAt = 0
+        const busySessionIds: string[] = []
         const activeSessions = await activeLoopSessions(statusResult.data, resolvedLoopName, input.resolveSessionLoopName ?? input.loopService.resolveLoopName)
         for (const [sid, snapshot] of activeSessions) {
 
           if (snapshot.type === 'busy') {
             anyBusy = true
+            busySessionIds.push(sid)
             const contentAt = lastContentBySession.get(sid)
             if (contentAt !== undefined && contentAt > latestContentAt) latestContentAt = contentAt
           }
@@ -259,9 +275,19 @@ export function createLoopWatchdog(input: {
           if (since === undefined) {
             busySince.set(loopName, Date.now())
           } else {
+            const now = Date.now()
             const lastProgressAt = Math.max(since, latestContentAt)
-            const busyElapsed = Date.now() - lastProgressAt
-            if (busyTimeout > 0 && busyElapsed >= busyTimeout) {
+            let stallDeadline = lastProgressAt + busyTimeout
+            const activeTools: ActiveToolCall[] = []
+            for (const sid of busySessionIds) {
+              for (const call of input.getActiveToolCalls?.(sid) ?? []) {
+                activeTools.push(call)
+                const toolDeadline = activeToolDeadline(call, busyTimeout)
+                if (toolDeadline > stallDeadline) stallDeadline = toolDeadline
+              }
+            }
+            const busyElapsed = now - lastProgressAt
+            if (busyTimeout > 0 && now >= stallDeadline) {
               busySince.set(loopName, Date.now())
               input.logger.error(`Loop watchdog: loop ${loopName} busy with no activity for ${busyElapsed}ms (ceiling ${busyTimeout}ms), nudging session`)
               await handleStall(loopName, state, {
@@ -270,6 +296,9 @@ export function createLoopWatchdog(input: {
                 elapsedMs: busyElapsed,
               })
               return
+            }
+            if (activeTools.length > 0) {
+              input.logger.debug(`Loop watchdog: loop ${loopName} busy with ${activeTools.length} active foreground tool call(s) (${activeTools.map((call) => call.tool).join(', ')}), deferring stall deadline`)
             }
           }
           lastActivityTime.set(loopName, Date.now())

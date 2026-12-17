@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
-import type { Logger, LoopSandboxSettings } from '../../types'
+import type { Logger, LoopSandboxSettings, AuditorFallbackModel } from '../../types'
 import { readLoopSandboxSettings } from '../../sandbox/loop-settings'
 import { statementChanges } from '../sqlite-open'
 import { LOOP_STATUSES, type LoopStatus } from '../../constants/loop'
@@ -22,6 +22,9 @@ import {
 
 const loopStatusSchema = z.enum(LOOP_STATUSES)
 const loopPhaseSchema = z.enum(['coding', 'auditing', 'post_action'])
+const auditorFallbackModelsSchema = z.array(
+  z.union([z.string(), z.object({ model: z.string(), variant: z.string().optional() })]),
+)
 
 const loopRowSchema = z.object({
   project_id: z.string(),
@@ -53,6 +56,7 @@ const loopRowSchema = z.object({
   execution_variant: z.string().nullable(),
   auditor_variant: z.string().nullable(),
   auditor_fallback_index: z.number(),
+  auditor_fallback_models: z.string().nullable(),
   sandbox_settings: z.string().nullable(),
   base_commit: z.string().nullable(),
   standby_session_id: z.string().nullable(),
@@ -130,6 +134,7 @@ export interface LoopRow {
   workspaceId: string | null
   hostSessionId: string | null
   auditorFallbackIndex?: number
+  auditorFallbackModels?: Array<string | AuditorFallbackModel> | null
   currentSectionIndex: number
   totalSections: number
   executionVariant: string | null
@@ -221,6 +226,7 @@ export interface LoopsRepo {
       startOwner: string
       auditorModel: string | null
       auditorVariant?: string | null
+      auditorFallbackModels?: Array<string | AuditorFallbackModel> | null
       executionModel?: string | null
       executionVariant?: string | null
       sandboxSettings?: LoopSandboxSettings | null
@@ -288,6 +294,7 @@ function mapRow(row: z.infer<typeof loopRowSchema>): LoopRow {
     executionVariant: row.execution_variant,
     auditorVariant: row.auditor_variant,
     auditorFallbackIndex: row.auditor_fallback_index ?? 0,
+    auditorFallbackModels: parseAuditorFallbackModels(row.auditor_fallback_models),
     sandboxSettings: parseSandboxSettings(row.sandbox_settings),
     baseCommit: row.base_commit,
     standbySessionId: row.standby_session_id,
@@ -315,6 +322,20 @@ function serializeSandboxSettings(settings: LoopSandboxSettings | null | undefin
   return settings ? JSON.stringify(settings) : null
 }
 
+function parseAuditorFallbackModels(value: string | null): Array<string | AuditorFallbackModel> | null {
+  if (value === null) return null
+  try {
+    const parsed = auditorFallbackModelsSchema.safeParse(JSON.parse(value))
+    return parsed.success ? parsed.data : null
+  } catch {
+    return null
+  }
+}
+
+function serializeAuditorFallbackModels(models: Array<string | AuditorFallbackModel> | null | undefined): string | null {
+  return models != null ? JSON.stringify(models) : null
+}
+
 const LOOP_COLUMNS = `project_id, loop_name, status, current_session_id, worktree, worktree_dir,
   worktree_branch, project_dir, max_iterations, iteration, audit_count,
   error_count, phase, execution_model, auditor_model,
@@ -323,7 +344,7 @@ const LOOP_COLUMNS = `project_id, loop_name, status, current_session_id, worktre
   current_section_index, total_sections,
   execution_variant, auditor_variant, auditor_fallback_index, sandbox_settings, base_commit,
   standby_session_id, execution_agent, auditor_agent, post_action_agent, post_action_model,
-  post_action_variant, request_key, first_prompt_sent_at, start_owner`
+  post_action_variant, request_key, first_prompt_sent_at, start_owner, auditor_fallback_models`
 
 const LOOP_COLUMN_PLACEHOLDERS = LOOP_COLUMNS.split(',').map(() => '?').join(', ')
 
@@ -610,6 +631,7 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
       execution_model = CASE WHEN ? = 1 THEN ? ELSE execution_model END,
       execution_variant = CASE WHEN ? = 1 THEN ? ELSE execution_variant END,
       sandbox_settings = CASE WHEN ? = 1 THEN ? ELSE sandbox_settings END,
+      auditor_fallback_models = CASE WHEN ? = 1 THEN ? ELSE auditor_fallback_models END,
       execution_agent = CASE WHEN ? = 1 THEN ? ELSE execution_agent END,
       auditor_agent = CASE WHEN ? = 1 THEN ? ELSE auditor_agent END,
       post_action_agent = CASE WHEN ? = 1 THEN ? ELSE post_action_agent END,
@@ -645,7 +667,8 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
       execution_variant = ?, auditor_variant = ?, auditor_fallback_index = ?,
       sandbox_settings = ?, base_commit = ?, standby_session_id = ?,
       execution_agent = ?, auditor_agent = ?, post_action_agent = ?, post_action_model = ?,
-      post_action_variant = ?, request_key = ?, first_prompt_sent_at = COALESCE(?, first_prompt_sent_at), start_owner = ?
+      post_action_variant = ?, request_key = ?, first_prompt_sent_at = COALESCE(?, first_prompt_sent_at), start_owner = ?,
+      auditor_fallback_models = ?
     WHERE project_id = ? AND loop_name = ?
   `)
 
@@ -739,6 +762,7 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
       row.requestKey ?? null,
       row.firstPromptSentAt ?? null,
       row.startOwner ?? null,
+      serializeAuditorFallbackModels(row.auditorFallbackModels),
     ]
   }
 
@@ -935,6 +959,7 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
         const setsExecutionModel = opts.executionModel !== undefined ? 1 : 0
         const setsExecutionVariant = opts.executionVariant !== undefined ? 1 : 0
         const setsSandboxSettings = opts.sandboxSettings !== undefined ? 1 : 0
+        const setsAuditorFallbackModels = opts.auditorFallbackModels !== undefined ? 1 : 0
         const setsExecutionAgent = opts.executionAgent !== undefined ? 1 : 0
         const setsAuditorAgent = opts.auditorAgent !== undefined ? 1 : 0
         const setsPostActionAgent = opts.postActionAgent !== undefined ? 1 : 0
@@ -958,6 +983,8 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
           setsExecutionVariant ? (opts.executionVariant ?? null) : null,
           setsSandboxSettings,
           setsSandboxSettings ? serializeSandboxSettings(opts.sandboxSettings) : null,
+          setsAuditorFallbackModels,
+          setsAuditorFallbackModels ? serializeAuditorFallbackModels(opts.auditorFallbackModels) : null,
           setsExecutionAgent,
           setsExecutionAgent ? (opts.executionAgent ?? null) : null,
           setsAuditorAgent,

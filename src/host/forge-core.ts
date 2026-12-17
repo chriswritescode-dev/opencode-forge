@@ -40,7 +40,7 @@ import { createToolExecuteBeforeHook, createToolExecuteAfterHook, createPlanAppr
 import { createSandboxToolBeforeHook, createSandboxToolAfterHook } from '../hooks/sandbox-tools'
 import { createTeamEventHook, createTeamInstructionsSync, createTeamNoticeProvider, createTeamToolAfterHook, createTeamToolBeforeHook } from '../hooks/team-coordination'
 import { clearPendingReadRevisions, registerTeamBoardRepo } from '../services/team-board'
-import type { ToolAfterInput, ToolAfterOutput, ToolBeforeInput, ToolBeforeOutput } from '../hooks/tool-hook-types'
+import type { ToolAfterInput, ToolAfterOutput, ToolArgs, ToolBeforeInput, ToolBeforeOutput } from '../hooks/tool-hook-types'
 import type { ToolDefinition } from '../tools/tool'
 import type { ForgeWorkspaceAdapter } from '../workspace/forge-adapter'
 import { ensureShellShim } from '../sandbox/shell-shim'
@@ -66,6 +66,7 @@ import { FORGE_EVENT_TYPES } from './v2-events'
 import { withoutSandboxSession } from '../storage/session-sandbox-state'
 import { withWriteNotifications } from '../utils/write-notifications'
 import { errorMessage } from '../utils/error-message'
+import { recordActiveToolCall, clearActiveToolCall } from '../loop/idle-gate'
 
 export interface ForgeHostInput {
   directory: string
@@ -113,6 +114,14 @@ export interface ForgeCore {
   logger: Logger
   cleanup(): Promise<void>
   shellShimPath: string | null
+}
+
+const positiveToolTimeoutSchema = z.number().positive()
+
+function extractToolTimeoutMs(tool: string, args: ToolArgs): number | undefined {
+  if (tool !== 'bash' && tool !== 'shell') return undefined
+  const parsed = positiveToolTimeoutSchema.safeParse('timeout' in args ? args.timeout : undefined)
+  return parsed.success ? parsed.data : undefined
 }
 
 export interface CreateParentSessionLookupOptions {
@@ -1039,6 +1048,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
           force: request.force ?? true,
           auditorModel: request.auditorModel,
           auditorVariant: request.auditorVariant,
+          auditorFallbackModels: request.auditorFallbackModels,
           executionModel: request.executionModel,
           executionVariant: request.executionVariant,
           executionAgent: request.executionAgent,
@@ -1226,6 +1236,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       auditorModel: input.auditorModel || undefined,
       executionVariant,
       auditorVariant: input.auditorVariant || undefined,
+      auditorFallbackModels: input.auditorFallbackModels,
       executionAgent,
       auditorAgent: normalizeAgentName(input.auditorAgent),
       postActionAgent: normalizeAgentName(input.postActionAgent),
@@ -1438,8 +1449,10 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       await toolExecuteBeforeHook!(input, output)
       await sandboxBeforeHook!(input, output)
       await teamBeforeHook(input, output)
+      recordActiveToolCall(input.sessionID, input.callID, input.tool, extractToolTimeoutMs(input.tool, output.args))
     },
     toolAfter: async (input, output) => {
+      clearActiveToolCall(input.sessionID, input.callID)
       let resolved: Awaited<ReturnType<typeof sessionLoopResolver.resolveActiveLoopForSession>> | null = null
       try {
         resolved = await sessionLoopResolver.resolveActiveLoopForSession(input.sessionID)

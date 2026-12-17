@@ -12,7 +12,7 @@ import {
   type SessionSandboxControllerState,
   type SessionSandboxDesiredState,
 } from '../storage/session-sandbox-state'
-import type { LoopSandboxSettings, SandboxOverrides, SandboxResources, SandboxSecretConfig } from '../types'
+import type { AuditorFallbackModel, LoopSandboxSettings, SandboxOverrides, SandboxResources, SandboxSecretConfig } from '../types'
 import type { JsonValue } from '../utils/json-schema'
 import { TOAST_VARIANTS, type ToastVariant } from '../utils/toast'
 import type { LoopInfo } from '../utils/tui-models'
@@ -87,6 +87,7 @@ export interface ForgeExecutePlanInput {
   auditorModel?: string
   executionVariant?: string
   auditorVariant?: string
+  auditorFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -166,6 +167,7 @@ export interface ForgeLoopRestartInput {
   loopName: string
   auditorModel: string
   auditorVariant: string
+  auditorFallbackModels?: Array<string | AuditorFallbackModel>
   executionModel?: string
   executionVariant?: string
   executionAgent?: string
@@ -208,6 +210,24 @@ export interface ForgeHostSandboxSetInput {
 export type ForgeHostSandboxSetOutput = { revision: string } | ForgeRpcError
 
 const OPTIONAL_STRING = { type: 'string' } as const
+
+const AUDITOR_FALLBACK_MODELS_SCHEMA = {
+  type: 'array',
+  items: {
+    anyOf: [
+      { type: 'string', minLength: 1 },
+      {
+        type: 'object',
+        properties: {
+          model: { type: 'string', minLength: 1 },
+          variant: OPTIONAL_STRING,
+        },
+        required: ['model'],
+        additionalProperties: false,
+      },
+    ],
+  },
+} as const
 
 const SANDBOX_RESOURCES_SCHEMA = {
   type: 'object',
@@ -477,6 +497,7 @@ export const FORGE_RPC = {
           auditorModel: OPTIONAL_STRING,
           executionVariant: OPTIONAL_STRING,
           auditorVariant: OPTIONAL_STRING,
+          auditorFallbackModels: AUDITOR_FALLBACK_MODELS_SCHEMA,
           executionAgent: OPTIONAL_STRING,
           auditorAgent: OPTIONAL_STRING,
           postActionAgent: OPTIONAL_STRING,
@@ -580,6 +601,7 @@ export const FORGE_RPC = {
           loopName: { type: 'string', minLength: 1 },
           auditorModel: { type: 'string', minLength: 1 },
           auditorVariant: { type: 'string' },
+          auditorFallbackModels: AUDITOR_FALLBACK_MODELS_SCHEMA,
           executionModel: OPTIONAL_STRING,
           executionVariant: OPTIONAL_STRING,
           executionAgent: OPTIONAL_STRING,

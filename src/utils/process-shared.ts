@@ -3,7 +3,7 @@ import type { ToolDefinition } from '../tools/tool'
 import type { SandboxContext } from '../sandbox/context'
 import type { SharedSessionSandboxController } from '../host/forge-core'
 import type { ForgeTuiEventEmitter } from '../host/tui-events'
-import type { IdleGateStore } from '../loop/idle-gate'
+import type { ActiveToolCall, IdleGateStore } from '../loop/idle-gate'
 import type { InFlightEntry } from '../loop/in-flight-guard'
 import type { SandboxSecretProvider } from '../sandbox/secrets'
 import type { SandboxTemplateBuildTracker } from '../sandbox/template'
@@ -12,6 +12,7 @@ import type { LRUCache } from './lru-cache'
 
 export interface ForgeSharedRegistries {
   'idle-gate.v2': IdleGateStore
+  'active-tool-calls.v1': Map<string, Map<string, ActiveToolCall>>
   'prompt-in-flight.v2': Map<string, InFlightEntry>
   'loop-state-locks.v1': Map<string, Promise<unknown>>
   'loop-internal-fallback-aborts.v1': Map<string, number>

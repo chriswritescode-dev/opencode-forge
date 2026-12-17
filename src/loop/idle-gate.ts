@@ -11,6 +11,13 @@ export type PendingBackgroundWork = {
   jobs: BackgroundJob[]
 }
 
+export type ActiveToolCall = {
+  callId: string
+  tool: string
+  startedAt: number
+  timeoutMs?: number
+}
+
 export type IdleGateStore = {
   sessionsAwaitingBusy: Map<string, { sessionId: string; sentAt: number }>
   queuedPrompts: Map<string, Map<string, number>>
@@ -24,6 +31,8 @@ const store = processShared('idle-gate.v2', () => ({
   suppressedIdles: new Set(),
   pendingBackgroundWork: new Map(),
 }))
+
+const activeToolCalls = processShared('active-tool-calls.v1', () => new Map<string, Map<string, ActiveToolCall>>())
 
 const sessionsAwaitingBusy = store.sessionsAwaitingBusy
 
@@ -112,10 +121,42 @@ export function consumeSuppressedIdle(sessionId: string): boolean {
   return suppressedIdles.delete(sessionId)
 }
 
+export function recordActiveToolCall(
+  sessionId: string,
+  callId: string,
+  tool: string,
+  timeoutMs?: number,
+  now = Date.now(),
+): void {
+  let calls = activeToolCalls.get(sessionId)
+  if (!calls) {
+    calls = new Map()
+    activeToolCalls.set(sessionId, calls)
+  }
+  calls.set(callId, { callId, tool, startedAt: now, timeoutMs })
+}
+
+export function clearActiveToolCall(sessionId: string, callId: string): void {
+  const calls = activeToolCalls.get(sessionId)
+  if (!calls) return
+  calls.delete(callId)
+  if (calls.size === 0) activeToolCalls.delete(sessionId)
+}
+
+export function clearActiveToolCallsForSession(sessionId: string): void {
+  activeToolCalls.delete(sessionId)
+}
+
+export function getActiveToolCalls(sessionId: string): ActiveToolCall[] {
+  const calls = activeToolCalls.get(sessionId)
+  return calls ? [...calls.values()] : []
+}
+
 export function clearIdleGateForSession(sessionId: string): void {
   queuedPrompts.delete(sessionId)
   suppressedIdles.delete(sessionId)
   pendingBackgroundWork.delete(sessionId)
+  activeToolCalls.delete(sessionId)
 }
 
 export function __resetIdleGate(): void {
@@ -123,6 +164,7 @@ export function __resetIdleGate(): void {
   queuedPrompts.clear()
   suppressedIdles.clear()
   pendingBackgroundWork.clear()
+  activeToolCalls.clear()
 }
 
 export function markPromptSent(projectId: string, loopName: string, sessionId: string, logger: Logger): void {

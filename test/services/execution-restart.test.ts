@@ -19,7 +19,7 @@ import type { LoopTransitionsRepo } from '../../src/storage/repos/loop-transitio
 import type { LoopAttemptsRepo } from '../../src/storage/repos/loop-attempts-repo'
 import type { LoopService } from '../../src/loop/service'
 import type { Database } from 'bun:sqlite'
-import type { PluginConfig } from '../../src/types'
+import type { PluginConfig, AuditorFallbackModel } from '../../src/types'
 import { createTestDb } from '../helpers/test-db'
 import { createFakeForgeClient } from '../helpers/fake-client'
 import { buildExecutionDeps, buildLoopRuntime } from '../helpers/loop-fixtures'
@@ -114,6 +114,7 @@ describe('handleLoopRestart from stall_timeout', () => {
     worktreeBranch: string | null
     auditorModel: string | null
     auditorVariant: string | null
+    auditorFallbackModels: Array<string | AuditorFallbackModel> | null
     executionModel: string | null
     executionVariant: string | null
     executionAgent: string | null
@@ -142,6 +143,7 @@ describe('handleLoopRestart from stall_timeout', () => {
       worktreeBranch: null as string | null,
       auditorModel: null as string | null,
       auditorVariant: null as string | null,
+      auditorFallbackModels: null as Array<string | AuditorFallbackModel> | null,
       executionModel: null as string | null,
       executionVariant: null as string | null,
       executionAgent: null as string | null,
@@ -173,6 +175,7 @@ describe('handleLoopRestart from stall_timeout', () => {
       phase: opts.phase as any,
       executionModel: opts.executionModel,
       auditorModel: opts.auditorModel,
+      auditorFallbackModels: opts.auditorFallbackModels,
       executionVariant: opts.executionVariant,
       auditorVariant: opts.auditorVariant,
       executionAgent: opts.executionAgent,
@@ -1604,6 +1607,88 @@ describe('handleLoopRestart from stall_timeout', () => {
     expect(row.auditorModel).toBe('prov/oldaud')
     expect(row.auditorVariant).toBe('high')
     expect(row.auditorFallbackIndex).toBe(0)
+  })
+
+  test('restart preserves persisted auditorFallbackModels when omitted', async () => {
+    const fallbacks = ['prov/fb-a', { model: 'prov/fb-b', variant: 'high' }]
+    insertLoop({
+      loopName: 'preserve-fallbacks-loop',
+      status: 'stalled',
+      terminationReason: 'stall_timeout',
+      phase: 'coding',
+      totalSections: 0,
+      auditorModel: 'prov/oldaud',
+      auditorVariant: 'high',
+      auditorFallbackModels: fallbacks,
+    })
+
+    const { service } = await createRestartOverrideService()
+
+    const result = await service.dispatch(
+      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
+      {
+        type: 'loop.restart' as const,
+        selector: { kind: 'exact' as const, name: 'preserve-fallbacks-loop' },
+      },
+    )
+
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(loopsRepo.get(PROJECT_ID, 'preserve-fallbacks-loop')!.auditorFallbackModels).toEqual(fallbacks)
+    expect(loopService.getActiveState('preserve-fallbacks-loop')!.auditorFallbackModels).toEqual(fallbacks)
+  })
+
+  test('restart overrides persisted auditorFallbackModels with the supplied list', async () => {
+    insertLoop({
+      loopName: 'override-fallbacks-loop',
+      status: 'stalled',
+      terminationReason: 'stall_timeout',
+      phase: 'coding',
+      totalSections: 0,
+      auditorModel: 'prov/oldaud',
+      auditorFallbackModels: ['prov/old-fb'],
+    })
+
+    const { service } = await createRestartOverrideService()
+
+    const overriddenList = ['prov/new-fb', { model: 'prov/new-fb2', variant: 'max' }]
+    const overridden = await service.dispatch(
+      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
+      {
+        type: 'loop.restart' as const,
+        selector: { kind: 'exact' as const, name: 'override-fallbacks-loop' },
+        auditorFallbackModels: overriddenList,
+      },
+    )
+    expect(overridden.ok).toBe(true)
+    expect(loopsRepo.get(PROJECT_ID, 'override-fallbacks-loop')!.auditorFallbackModels).toEqual(overriddenList)
+    expect(loopService.getActiveState('override-fallbacks-loop')!.auditorFallbackModels).toEqual(overriddenList)
+  })
+
+  test('restart with an empty auditorFallbackModels array clears persisted fallbacks', async () => {
+    insertLoop({
+      loopName: 'clear-fallbacks-loop',
+      status: 'stalled',
+      terminationReason: 'stall_timeout',
+      phase: 'coding',
+      totalSections: 0,
+      auditorModel: 'prov/oldaud',
+      auditorFallbackModels: ['prov/old-fb'],
+    })
+
+    const { service } = await createRestartOverrideService()
+
+    const cleared = await service.dispatch(
+      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
+      {
+        type: 'loop.restart' as const,
+        selector: { kind: 'exact' as const, name: 'clear-fallbacks-loop' },
+        auditorFallbackModels: [],
+      },
+    )
+    expect(cleared.ok).toBe(true)
+    expect(loopsRepo.get(PROJECT_ID, 'clear-fallbacks-loop')!.auditorFallbackModels).toEqual([])
+    expect(loopService.getActiveState('clear-fallbacks-loop')!.auditorFallbackModels).toEqual([])
   })
 
   test('restart with an empty auditor variant clears the persisted variant', async () => {

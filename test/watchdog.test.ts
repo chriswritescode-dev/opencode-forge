@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { createLoopWatchdog } from '../src/hooks/watchdog'
+import type { ActiveToolCall } from '../src/loop/idle-gate'
 import type { LoopState } from '../src/loop/state'
 import { createFakeForgeClient } from './helpers/fake-client'
 import { makeLoopState } from './helpers/loop-fixtures'
@@ -1325,5 +1326,226 @@ describe('createLoopWatchdog', () => {
     expect(recoverCalls.length).toBeGreaterThanOrEqual(1)
 
     watchdog.stop(loopName)
+  })
+
+  it('defers busy_no_progress for an active tool call with an explicit timeout and nudges after timeout plus grace', async () => {
+    const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
+    const nudgeCalls: Array<{ reason: string; status?: string }> = []
+    let activeCalls: ActiveToolCall[] = []
+
+    const { logger } = createCapturingLogger()
+    const watchdog = createLoopWatchdog({
+      loopService: {
+        ...createMockLoopService({
+          getActiveState: () => stateRef.current,
+          getBusyStallTimeoutMs: () => 1000,
+        }),
+      },
+      client: createMockClient(async () => ({ 'coding-session': { type: 'busy', message: 'running tests' } })),
+      logger,
+      nudge: async (ln, _s, ctx) => {
+        nudgeCalls.push(ctx)
+        watchdog.stop(ln)
+      },
+      nudgeBackground: vi.fn(),
+      recover: vi.fn(),
+      terminate: vi.fn(),
+      getActiveToolCalls: (sessionId) => sessionId === 'coding-session' ? activeCalls : [],
+    })
+
+    const loopName = 'test-loop'
+    vi.useFakeTimers()
+    try {
+      const start = Date.now()
+      activeCalls = [{ callId: 'call-1', tool: 'bash', startedAt: start, timeoutMs: 5000 }]
+      watchdog.start(loopName)
+
+      await vi.advanceTimersByTimeAsync(1100)
+      expect(nudgeCalls.length).toBe(0)
+
+      await vi.advanceTimersByTimeAsync(4400)
+      expect(nudgeCalls.length).toBe(0)
+
+      await vi.advanceTimersByTimeAsync(600)
+      expect(nudgeCalls.length).toBe(1)
+      expect(nudgeCalls[0]).toMatchObject({ reason: 'busy_no_progress', status: 'busy' })
+    } finally {
+      watchdog.stop(loopName)
+      vi.useRealTimers()
+    }
+  })
+
+  it('defers busy_no_progress for an untimed active tool call and nudges at the bounded backstop', async () => {
+    const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
+    const nudgeCalls: Array<{ reason: string; status?: string }> = []
+    let activeCalls: ActiveToolCall[] = []
+
+    const { logger } = createCapturingLogger()
+    const watchdog = createLoopWatchdog({
+      loopService: {
+        ...createMockLoopService({
+          getActiveState: () => stateRef.current,
+          getBusyStallTimeoutMs: () => 1000,
+        }),
+      },
+      client: createMockClient(async () => ({ 'coding-session': { type: 'busy', message: 'running tests' } })),
+      logger,
+      nudge: async (ln, _s, ctx) => {
+        nudgeCalls.push(ctx)
+        watchdog.stop(ln)
+      },
+      nudgeBackground: vi.fn(),
+      recover: vi.fn(),
+      terminate: vi.fn(),
+      getActiveToolCalls: (sessionId) => sessionId === 'coding-session' ? activeCalls : [],
+    })
+
+    const loopName = 'test-loop'
+    vi.useFakeTimers()
+    try {
+      const start = Date.now()
+      activeCalls = [{ callId: 'call-1', tool: 'bash', startedAt: start }]
+      watchdog.start(loopName)
+
+      await vi.advanceTimersByTimeAsync(3500)
+      expect(nudgeCalls.length).toBe(0)
+
+      await vi.advanceTimersByTimeAsync(600)
+      expect(nudgeCalls.length).toBe(1)
+      expect(nudgeCalls[0]).toMatchObject({ reason: 'busy_no_progress', status: 'busy' })
+    } finally {
+      watchdog.stop(loopName)
+      vi.useRealTimers()
+    }
+  })
+
+  it('defers busy_no_progress for an active tool call on a busy child session', async () => {
+    const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
+    const nudgeCalls: Array<{ reason: string; status?: string }> = []
+    let activeCalls: ActiveToolCall[] = []
+
+    const { logger } = createCapturingLogger()
+    const watchdog = createLoopWatchdog({
+      loopService: {
+        ...createMockLoopService({
+          getActiveState: () => stateRef.current,
+          getBusyStallTimeoutMs: () => 1000,
+        }),
+      },
+      client: createMockClient(async () => ({
+        'coding-session': { type: 'idle' },
+        'audit-session': { type: 'busy', message: 'running tests' },
+      })),
+      logger,
+      nudge: async (ln, _s, ctx) => {
+        nudgeCalls.push(ctx)
+        watchdog.stop(ln)
+      },
+      nudgeBackground: vi.fn(),
+      recover: vi.fn(),
+      terminate: vi.fn(),
+      getActiveToolCalls: (sessionId) => sessionId === 'audit-session' ? activeCalls : [],
+    })
+
+    const loopName = 'test-loop'
+    vi.useFakeTimers()
+    try {
+      const start = Date.now()
+      activeCalls = [{ callId: 'call-audit', tool: 'shell', startedAt: start, timeoutMs: 5000 }]
+      watchdog.start(loopName)
+
+      await vi.advanceTimersByTimeAsync(5500)
+      expect(nudgeCalls.length).toBe(0)
+
+      await vi.advanceTimersByTimeAsync(600)
+      expect(nudgeCalls.length).toBe(1)
+      expect(nudgeCalls[0]).toMatchObject({ reason: 'busy_no_progress', status: 'busy' })
+    } finally {
+      watchdog.stop(loopName)
+      vi.useRealTimers()
+    }
+  })
+
+  it('stalls at busyStallTimeoutMs once an active tool call clears', async () => {
+    const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
+    const nudgeCalls: Array<{ reason: string; status?: string }> = []
+    let activeCalls: ActiveToolCall[] = []
+
+    const { logger } = createCapturingLogger()
+    const watchdog = createLoopWatchdog({
+      loopService: {
+        ...createMockLoopService({
+          getActiveState: () => stateRef.current,
+          getBusyStallTimeoutMs: () => 1000,
+        }),
+      },
+      client: createMockClient(async () => ({ 'coding-session': { type: 'busy', message: 'running tests' } })),
+      logger,
+      nudge: async (ln, _s, ctx) => {
+        nudgeCalls.push(ctx)
+        watchdog.stop(ln)
+      },
+      nudgeBackground: vi.fn(),
+      recover: vi.fn(),
+      terminate: vi.fn(),
+      getActiveToolCalls: (sessionId) => sessionId === 'coding-session' ? activeCalls : [],
+    })
+
+    const loopName = 'test-loop'
+    vi.useFakeTimers()
+    try {
+      const start = Date.now()
+      activeCalls = [{ callId: 'call-1', tool: 'bash', startedAt: start, timeoutMs: 30_000 }]
+      watchdog.start(loopName)
+
+      await vi.advanceTimersByTimeAsync(1100)
+      expect(nudgeCalls.length).toBe(0)
+
+      activeCalls = []
+      await vi.advanceTimersByTimeAsync(100)
+      expect(nudgeCalls.length).toBe(1)
+      expect(nudgeCalls[0]).toMatchObject({ reason: 'busy_no_progress', status: 'busy' })
+    } finally {
+      watchdog.stop(loopName)
+      vi.useRealTimers()
+    }
+  })
+
+  it('stalls a wedged LLM turn with no active tool calls at busyStallTimeoutMs', async () => {
+    const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
+    const nudgeCalls: Array<{ reason: string; status?: string; elapsedMs: number }> = []
+
+    const { logger } = createCapturingLogger()
+    const watchdog = createLoopWatchdog({
+      loopService: {
+        ...createMockLoopService({
+          getActiveState: () => stateRef.current,
+          getBusyStallTimeoutMs: () => 1000,
+        }),
+      },
+      client: createMockClient(async () => ({ 'coding-session': { type: 'busy', message: 'thinking' } })),
+      logger,
+      nudge: async (ln, _s, ctx) => {
+        nudgeCalls.push(ctx)
+        watchdog.stop(ln)
+      },
+      nudgeBackground: vi.fn(),
+      recover: vi.fn(),
+      terminate: vi.fn(),
+      getActiveToolCalls: () => [],
+    })
+
+    const loopName = 'test-loop'
+    vi.useFakeTimers()
+    try {
+      watchdog.start(loopName)
+      await vi.advanceTimersByTimeAsync(1100)
+      expect(nudgeCalls.length).toBe(1)
+      expect(nudgeCalls[0]).toMatchObject({ reason: 'busy_no_progress', status: 'busy' })
+      expect(nudgeCalls[0]!.elapsedMs).toBeGreaterThanOrEqual(1000)
+    } finally {
+      watchdog.stop(loopName)
+      vi.useRealTimers()
+    }
   })
 })

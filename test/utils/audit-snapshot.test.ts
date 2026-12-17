@@ -115,6 +115,19 @@ describe('captureAuditSnapshot', () => {
     expect(gitOut(repo, `rev-parse ${ref}`).trim()).toBe(snapshot.commit)
   })
 
+  it('preserves 100755 when a committed executable file has host mode 0o644', async () => {
+    const repo = initRepo('audit-snapshot-mode-')
+    const script = join(repo, 'run.sh')
+    writeFileSync(script, '#!/bin/sh\necho hi\n', 'utf-8')
+    chmodSync(script, 0o755)
+    execSync('git add run.sh && git commit -q -m script', { cwd: repo, encoding: 'utf-8' })
+    chmodSync(script, 0o644)
+
+    const snapshot = await captureAuditSnapshot(repo, auditRef(), logger)
+
+    expect(gitOut(repo, `ls-tree ${snapshot.commit} run.sh`).split(' ')[0]).toBe('100755')
+  })
+
   it('excludes .forge and untracked opencode.jsonc but keeps tracked opencode.jsonc', async () => {
     const repo = initRepo('audit-snapshot-transient-')
     mkdirSync(join(repo, '.forge'))

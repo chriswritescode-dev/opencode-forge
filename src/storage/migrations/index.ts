@@ -643,4 +643,11 @@ export const migrations: Migration[] = [
       db.run(loadSql('164_create_team_board_entries.sql'))
     },
   },
+  {
+    id: '165',
+    description: 'Add auditor_fallback_models column to loops for per-loop auditor fallback model lists',
+    apply: (db: Database) => {
+      addColumnIfMissing(db, 'loops', 'auditor_fallback_models', '165_add_auditor_fallback_models_to_loops.sql')
+    },
+  },
 ]

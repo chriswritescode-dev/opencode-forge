@@ -24,6 +24,8 @@ import {
   v2IdleEvents,
 } from './v2-events'
 import {
+  clearActiveToolCall,
+  clearActiveToolCallsForSession,
   clearBackgroundWorkStartedAt,
   clearIdleGateForSession,
   clearSuppressedIdle,
@@ -103,6 +105,11 @@ const sandboxSettingsRpcSchema = z.object({
   secretProvider: z.string().min(1).optional(),
 })
 
+const auditorFallbackModelRpcSchema = z.union([
+  z.string().min(1),
+  z.object({ model: z.string().min(1), variant: z.string().optional() }),
+])
+
 const executePlanRpcInputSchema = z.object({
   sessionId: z.string(),
   mode: z.enum(FORGE_EXECUTION_MODES),
@@ -115,6 +122,7 @@ const executePlanRpcInputSchema = z.object({
   auditorModel: z.string().optional(),
   executionVariant: z.string().optional(),
   auditorVariant: z.string().optional(),
+  auditorFallbackModels: z.array(auditorFallbackModelRpcSchema).optional(),
   executionAgent: z.string().optional(),
   auditorAgent: z.string().optional(),
   postActionAgent: z.string().optional(),
@@ -136,6 +144,7 @@ const loopRestartRpcInputSchema = z.object({
   loopName: z.string().min(1),
   auditorModel: z.string().min(1),
   auditorVariant: z.string(),
+  auditorFallbackModels: z.array(auditorFallbackModelRpcSchema).optional(),
   executionModel: z.string().optional(),
   executionVariant: z.string().optional(),
   executionAgent: z.string().optional(),
@@ -430,6 +439,16 @@ export async function setupForgeV2(ctx: Plugin.Context): Promise<() => Promise<v
           if (eventDirectory === undefined || !ownsDirectory(eventDirectory)) continue
           await dispose()
           return
+        }
+        if (event.type === V2_EVENT_TYPES.sessionToolSuccess || event.type === V2_EVENT_TYPES.sessionToolFailed) {
+          clearActiveToolCall(event.data.sessionID, event.data.id)
+        }
+        if (
+          event.type === V2_EVENT_TYPES.sessionExecutionSucceeded ||
+          event.type === V2_EVENT_TYPES.sessionExecutionFailed ||
+          event.type === V2_EVENT_TYPES.sessionExecutionInterrupted
+        ) {
+          clearActiveToolCallsForSession(event.data.sessionID)
         }
         if (event.type === V2_EVENT_TYPES.sessionDeleted) {
           const sessionId = v2EventSessionId(event)

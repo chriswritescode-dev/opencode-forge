@@ -222,6 +222,16 @@ test('the image installs ugrep, bfs, and bawk and fronts the stock tools with /o
   expect(block).toContain('test "$(find / -maxdepth 0 -print)" = /')
 })
 
+test('the image installs a pinned Tear CLI', () => {
+  const dockerfile = readFileSync(new URL('../../container/Dockerfile', import.meta.url), 'utf-8')
+
+  expect(dockerfile).toContain('ARG TEAR_VERSION=0.4.0')
+  expect(dockerfile).toContain('pnpm add -g @anomaly/tear@${TEAR_VERSION}')
+  expect(dockerfile).toContain('tear --version')
+  expect(dockerfile).toContain('bun --version')
+  expect(dockerfile.indexOf('ARG TEAR_VERSION=')).toBeLessThan(dockerfile.lastIndexOf('USER agent'))
+})
+
 test('globally installed CLIs are built against a store the cache-disk mount cannot shadow', () => {
   const dockerfile = readFileSync(new URL('../../container/Dockerfile', import.meta.url), 'utf-8')
   const globalInstalls = dockerfile.split('\n').filter((line) => line.includes('pnpm add -g'))

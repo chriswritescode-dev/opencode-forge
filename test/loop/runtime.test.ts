@@ -1853,25 +1853,16 @@ describe('stall handling terminates with stall timeout when configured cap is re
       await vi.advanceTimersByTimeAsync(400)
     }
 
-    test('a wedged auditing session is aborted and re-dispatched on the next fallback model instead of a generic continue nudge', async () => {
-      let fallbackDispatched = false
+    test('a wedged auditing session is nudged on its current auditor model without advancing the fallback chain', async () => {
       const { client, calls } = createFakeForgeClient({
         session: {
-          status: async () => {
-            if (fallbackDispatched) return {}
-            return { 'loop-session-id': { type: 'busy' } }
-          },
-          promptAsync: async (params: any) => {
-            if (params?.agent === 'auditor-loop' && params?.model?.modelID === 'auditor-2') {
-              fallbackDispatched = true
-            }
-          },
+          status: async () => ({ 'loop-session-id': { type: 'busy' } }),
         },
       })
       const loop = createWatchdogLoop(
         { ...mockConfig, auditorFallbackModels: ['fb/auditor-2'] },
         client,
-        { stallTimeoutMs: 10_000, busyStallTimeoutMs: 30, maxConsecutiveStalls: 100 },
+        { stallTimeoutMs: 100, busyStallTimeoutMs: 30, maxConsecutiveStalls: 3 },
       )
 
       const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0, auditorFallbackIndex: 0 })
@@ -1880,18 +1871,20 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       vi.useFakeTimers()
       loop.startWatchdog(state.loopName)
-      await vi.advanceTimersByTimeAsync(600)
+      await vi.advanceTimersByTimeAsync(1500)
 
-      const afterState = loopService.getActiveState(state.loopName)
+      const afterState = loopService.getAnyState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('auditing')
-      expect(afterState!.auditorFallbackIndex).toBe(1)
+      expect(afterState!.active).toBe(false)
+      expect(afterState!.terminationReason).toBe('stall_timeout')
+      expect(afterState!.auditorFallbackIndex).toBe(0)
 
       const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
-      expect(auditorCalls).toHaveLength(1)
-      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
-      expect((auditorCalls[0].params as any).parts?.[0]?.text).not.toBe('Continue where you left off.')
+      expect(auditorCalls.length).toBeGreaterThan(0)
+      for (const call of auditorCalls) {
+        expect(call.params).toMatchObject({ model: { providerID: 'test', modelID: 'auditor' } })
+        expect((call.params as any).parts?.[0]?.text).toBe('Continue where you left off.')
+      }
 
       await stopWatchdogAndDrain(loop, state.loopName)
     })
@@ -3590,6 +3583,70 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
       // initial (test/auditor) + resend #1 (fb/a) + resend #2 (fb/b)
       expect(auditorCalls.length).toBe(3)
+    })
+
+    test('a real provider limit on a loop with empty state auditorFallbackModels terminates instead of using config fallbacks', async () => {
+      const { client, calls } = createFakeForgeClient({
+        session: {
+          messages: async () => makeCodingIdleMessages(),
+          promptAsync: async (params: any) => auditLimitPromptAsync(params),
+        },
+      })
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/auditor-2'] } })
+
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, auditCount: 0, auditorFallbackModels: [] })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      await driveAuditSend(loop, state)
+
+      const afterState = loopService.getAnyState(state.loopName)
+      expect(afterState).not.toBeNull()
+      expect(afterState!.active).toBe(false)
+      expect(afterState!.status).toBe('errored')
+      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.auditorFallbackIndex).toBe(0)
+
+      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
+      expect(auditorCalls).toHaveLength(1)
+      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'test', modelID: 'auditor' } })
+    })
+
+    test('an explicit state auditorFallbackModels list overrides config fallbacks', async () => {
+      const { client, calls } = createFakeForgeClient({
+        session: {
+          messages: async () => makeCodingIdleMessages(),
+          promptAsync: async (params: any) => {
+            if (params?.agent === 'auditor-loop' && params?.model?.modelID === 'auditor') {
+              const err = new Error('Request failed')
+              ;(err as any).data = { message: 'You have reached your usage limit', statusCode: 429 }
+              throw err
+            }
+          },
+        },
+      })
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/auditor-2'] } })
+
+      const state = makeLoopState({
+        phase: 'coding',
+        totalSections: 0,
+        auditCount: 0,
+        auditorFallbackModels: ['explicit/fb'],
+      })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      await driveAuditSend(loop, state)
+
+      const afterState = loopService.getActiveState(state.loopName)
+      expect(afterState).not.toBeNull()
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex).toBe(1)
+
+      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
+      expect(auditorCalls).toHaveLength(2)
+      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'test', modelID: 'auditor' } })
+      expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'explicit', modelID: 'fb' } })
     })
 
     test('coding phase provider limit still terminates immediately and leaves auditorFallbackIndex at 0', async () => {
