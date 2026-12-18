@@ -221,7 +221,7 @@ Notes:
 | `tui.keybinds.dashboard` | `""` | Optional keybind for `Open dashboard`, which opens the TUI dashboard. Empty registers the command without a default binding. |
 | `tui.keybinds.toggleHostSandbox` | `""` | Optional keybind for `Toggle sandbox`, which turns the host-session sandbox on or off for the current session. Empty registers the command without a default binding. Requires `sandbox.enabled`. |
 | `tui.keybinds.sandboxSettings` | `""` | Optional keybind for `Sandbox settings`, which opens the dialog for the project's host-session sandboxes' CPUs, memory, and LAN access. Empty registers the command without a default binding. Requires `sandbox.enabled`. |
-| `tui.keybinds.toggleAutoApprove` | `""` | Optional keybind for `Toggle auto-approve`, which turns per-session auto-approve on or off for the current session. Empty registers the command without a default binding. |
+| `tui.keybinds.toggleAutoApprove` | `""` | Optional keybind for `/approve`, which turns per-session auto-approve on or off for the current session. Empty registers the command without a default binding. |
 
 The dashboard has no configuration of its own: it is a TUI route that reads every value from the attached server over `FORGE_RPC`. Open it with `Open dashboard` or the `tui.keybinds.dashboard` binding; see [Dashboard](dashboard.md). A `dashboard` block left over from an older config is ignored.
 
@@ -246,7 +246,7 @@ See [Sandbox](sandbox.md) for detailed behavior and security notes.
 | `sandbox.resources.cacheDisk` | `"16g"` | Size of the dedicated block device backing the sandbox's tool/package cache directory (`/opt/forge/cache` — the pnpm store, npm, uv, pip, uv-managed Pythons, cargo registry/git, go modules; `--mount-named ...:kind=disk,size=<size>`). Sparse like `dockerDisk`, and it keeps unbounded caches off the small root filesystem. Reclaim it with `forge-cache-prune` inside the sandbox, which clears caches while preserving installed toolchains. |
 | `sandbox.mountProjectReadonly` | `true` | Mount the source project read-only at its identical host path. |
 | `sandbox.mounts` | `[]` | Additional host directories to mount at their identical host path. Each `host` must be absolute or start with `~`/`~/...`, which expand to the current user's home directory. |
-| `sandbox.autoApprovePermissions` | `true` | Resolve permission prompts to allow or deny in sessions whose shell runs in a sandbox, including a session sandboxed with `Toggle sandbox`, using the same policy as per-session auto-approve (`autoApprove.deny` matches and OpenCode `deny` rules are denied; everything else, including explicit `ask` rules, is allowed). Set `false` to keep prompting in sandboxed sessions; a per-session `Toggle auto-approve` still applies. See [Sandbox](sandbox.md#permission-auto-approval). |
+| `sandbox.autoApprovePermissions` | `true` | Resolve permission prompts to allow or deny in sessions whose shell runs in a sandbox, including a session sandboxed with `Toggle sandbox`, using the same policy as per-session auto-approve (`autoApprove.deny` matches and OpenCode `deny` rules are denied; everything else, including explicit `ask` rules, is allowed). Set `false` to keep prompting in sandboxed sessions; a per-session `/approve` still applies. See [Sandbox](sandbox.md#permission-auto-approval). |
 | `sandbox.permissions.sandboxed.deny` / `sandbox.permissions.host.deny` | `[]` | Deny rules selected by where the session's shell runs. `sandboxed` applies to loop sessions running in a sandbox and sessions with `Toggle sandbox` on; `host` applies to sessions whose shell runs on the host. A matching rule forces `deny` even when OpenCode's own rules would `allow` or `ask`. Entries use the same `{ action, resource }` wildcard format as `autoApprove.deny`; deny only, and invalid entries are ignored with a startup warning. See [Sandbox](sandbox.md#mode-permissions). |
 | `sandbox.network.allow` | `[]` | Egress allow-list applied at create time. An empty list or `*`/`**` wildcard allows public egress; concrete hosts enable deny-by-default with an allow rule per validated host. Secret destinations also contribute allowed hosts. `allowLan: true` additionally allows msb's private-address group, regardless of the host list. |
 | `sandbox.network.env` | `[]` | Host environment variables to inject into the sandbox at create time as bare names (values never appear on forge's command line). |
@@ -300,7 +300,7 @@ Adopting an existing sandbox (for example after a plugin restart) converges the 
 
 ## Auto-Approve
 
-`autoApprove` configures the deny list applied while per-session auto-approve is on (`Toggle auto-approve` in the TUI, see [TUI → Sidebar](tui.md#sidebar)).
+`autoApprove` configures the deny list applied while per-session auto-approve is on (`/approve` in the TUI, see [TUI → Sidebar](tui.md#sidebar)).
 
 | Option | Default | Description |
 |---|---:|---|

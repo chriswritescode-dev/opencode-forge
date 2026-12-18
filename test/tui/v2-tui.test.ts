@@ -1052,6 +1052,7 @@ describe('V2 TUI setup', () => {
       expect('bind' in command).toBe(false)
       expect(command.bind).toBeUndefined()
     }
+    expect(findCommand(fake, 'forge.permissions.toggleAutoApprove').title).toBe('/approve')
     expect(findCommand(fake, 'forge.plan.execute').bind).toBe('<leader>f')
     cleanup()
   })

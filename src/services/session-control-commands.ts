@@ -441,7 +441,7 @@ export function createSessionControlCommands(deps: SessionControlCommandsDeps): 
   }
 
   const runAutoApproveCommand = async (sessionID: string, rawArgs: string): Promise<SessionCommandOutcome> => {
-    const parsed = parseToggleAction('auto-approve', rawArgs)
+    const parsed = parseToggleAction('approve', rawArgs)
     if ('invalid' in parsed) return parsed.invalid
     const action = parsed.action
 

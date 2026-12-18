@@ -140,9 +140,9 @@ When a session runs in the host-session sandbox (its own preference is on, or, w
 
 OpenCode `deny` rules still apply: they settle before the hook runs. Loop sessions are unaffected because their permission ruleset already allows everything it doesn't deny.
 
-The same allow/deny policy also applies to the per-session `Toggle auto-approve`, which works whether or not a sandbox is on — see [TUI → Sidebar](tui.md#sidebar).
+The same allow/deny policy also applies to the per-session `/approve`, which works whether or not a sandbox is on — see [TUI → Sidebar](tui.md#sidebar).
 
-File tools (`read`, `write`, `edit`, `patch`) run on the host, not in the sandbox, but the [file-tool boundary](#file-tool-boundary) refuses any path the sandbox cannot see, so auto-approval never reaches host files outside the mounts. To keep prompting while sandboxed, disable it. This does not turn off a per-session `Toggle auto-approve`:
+File tools (`read`, `write`, `edit`, `patch`) run on the host, not in the sandbox, but the [file-tool boundary](#file-tool-boundary) refuses any path the sandbox cannot see, so auto-approval never reaches host files outside the mounts. To keep prompting while sandboxed, disable it. This does not turn off a per-session `/approve`:
 
 ```jsonc
 {
