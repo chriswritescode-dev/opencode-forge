@@ -238,15 +238,15 @@ describe('V2 server setup', () => {
 
     expect(coreEvents.clients).toEqual([])
     expect(fake.commands.map((command) => command.name)).toEqual(
-      expect.arrayContaining(['sandbox', 'auto-approve', 'loop-status']),
+      expect.arrayContaining(['sandbox', 'approve', 'loop-status']),
     )
   })
 
-  test('running /auto-approve on toggles auto-approve, emits the change, and confirms synthetically', async () => {
+  test('running /approve on toggles auto-approve, emits the change, and confirms synthetically', async () => {
     const fake = createFakeV2Context()
     cleanups.push(await pluginModule.setup(fake.ctx))
 
-    const autoApprove = requireCommand(fake.commands, 'auto-approve')
+    const autoApprove = requireCommand(fake.commands, 'approve')
     await autoApprove.execute({ sessionID: 'ses_auto', prompt: { text: 'on', files: [] }, delivery: 'queue' })
 
     const handlers = fake.rpc.registrations[0]?.handlers as {

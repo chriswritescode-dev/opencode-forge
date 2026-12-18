@@ -364,7 +364,7 @@ export async function setupForgeV2(ctx: Plugin.Context): Promise<() => Promise<v
       run: async (name, sessionID, rawArgs) => {
         const result = await withCore((active) => {
           if (name === 'sandbox') return active.sessionCommands.runSandboxCommand(sessionID, rawArgs)
-          if (name === 'auto-approve') return active.sessionCommands.runAutoApproveCommand(sessionID, rawArgs)
+          if (name === 'approve') return active.sessionCommands.runAutoApproveCommand(sessionID, rawArgs)
           return active.sessionCommands.runLoopStatusCommand(sessionID, rawArgs)
         })
         if ('error' in result) {

@@ -10,7 +10,7 @@ import { parseModelString } from '../utils/model-fallback'
 import type { SessionCommandOutcome } from '../services/session-control-commands'
 import type { ForgeCore } from './forge-core'
 
-export type ForgeSessionCommandName = 'sandbox' | 'auto-approve' | 'loop-status'
+export type ForgeSessionCommandName = 'sandbox' | 'approve' | 'loop-status'
 
 export interface ForgeSessionCommandRunner {
   run(name: ForgeSessionCommandName, sessionID: string, rawArgs: string): Promise<SessionCommandOutcome>
@@ -209,8 +209,8 @@ export function registerForgeCommandsV2(
         description: 'Toggle or inspect the host-session sandbox for this session (usage: /sandbox [on|off|toggle|status])',
       },
       {
-        name: 'auto-approve',
-        description: 'Toggle or inspect permission auto-approve for this session (usage: /auto-approve [on|off|toggle|status])',
+        name: 'approve',
+        description: 'Toggle or inspect permission auto-approve for this session (usage: /approve [on|off|toggle|status])',
       },
       {
         name: 'loop-status',

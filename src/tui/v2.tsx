@@ -498,7 +498,7 @@ export function setupForgeTuiV2(context: Plugin.Context): () => void {
           }, opts.keybinds.sandboxSettings),
           withKeybind({
             id: 'forge.permissions.toggleAutoApprove',
-            title: 'Toggle auto-approve',
+            title: '/approve',
             description: 'Allow or deny this session\'s permission requests without prompting',
             group: 'Forge',
             palette: true,

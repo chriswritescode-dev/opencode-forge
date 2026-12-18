@@ -504,12 +504,12 @@ describe('registerForgeCommandsV2', () => {
     await registerForgeCommandsV2(ctx, cfg.command, { run })
 
     expect(commands.map((command) => command.name)).toEqual(
-      expect.arrayContaining([...Object.keys(cfg.command), 'sandbox', 'auto-approve', 'loop-status']),
+      expect.arrayContaining([...Object.keys(cfg.command), 'sandbox', 'approve', 'loop-status']),
     )
     expect(commands).toHaveLength(Object.keys(cfg.command).length + 3)
     expect(commands.find((command) => command.name === 'sandbox')?.description).toContain('/sandbox [on|off|toggle|status]')
-    expect(commands.find((command) => command.name === 'auto-approve')?.description).toContain(
-      '/auto-approve [on|off|toggle|status]',
+    expect(commands.find((command) => command.name === 'approve')?.description).toContain(
+      '/approve [on|off|toggle|status]',
     )
     expect(commands.find((command) => command.name === 'loop-status')?.description).toContain(
       '/loop-status [name] [restart] [force]',
@@ -526,7 +526,7 @@ describe('registerForgeCommandsV2', () => {
     const sandboxes = commands.filter((command) => command.name === 'sandbox')
     expect(sandboxes).toHaveLength(1)
     expect(sandboxes[0]?.description).toBe(cfg.command['execute-plan'].description)
-    expect(commands.some((command) => command.name === 'auto-approve')).toBe(true)
+    expect(commands.some((command) => command.name === 'approve')).toBe(true)
     expect(commands.some((command) => command.name === 'loop-status')).toBe(true)
   })
 
@@ -557,21 +557,21 @@ describe('registerForgeCommandsV2', () => {
     expect((sandboxSynthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
     expect((sandboxSynthetic?.args[0] as { text: string }).text).toBe('sandbox result for on')
 
-    const autoApprove = requireCommand(commands, 'auto-approve')
+    const autoApprove = requireCommand(commands, 'approve')
     await autoApprove.execute({
       sessionID: 'ses_2',
       prompt: { text: 'status', files: [] },
       delivery: 'steer',
     })
-    expect(run).toHaveBeenCalledWith('auto-approve', 'ses_2', 'status')
+    expect(run).toHaveBeenCalledWith('approve', 'ses_2', 'status')
     const autoSynthetic = calls.filter((call) => call.method === 'session.synthetic').at(-1)
     expect(autoSynthetic?.args[0]).toMatchObject({
       sessionID: 'ses_2',
-      description: 'auto-approve summary',
+      description: 'approve summary',
       delivery: 'steer',
     })
     expect((autoSynthetic?.args[0] as { resume?: unknown }).resume).toBe(false)
-    expect((autoSynthetic?.args[0] as { text: string }).text).toBe('auto-approve result for status')
+    expect((autoSynthetic?.args[0] as { text: string }).text).toBe('approve result for status')
 
     const loopStatus = requireCommand(commands, 'loop-status')
     await loopStatus.execute({

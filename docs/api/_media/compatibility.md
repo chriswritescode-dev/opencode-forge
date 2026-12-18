@@ -26,7 +26,7 @@ Forge requires OpenCode `>=2.4.0` (`engines.opencode`) and is verified against `
 | Server plugin API (`src/index.ts`, `src/host/v2.ts`) | `define` from `@opencode/plugin/promise/plugin`, plugin init through `setupForgeV2`, process-wide tool registration (`registerForgeToolsV2`), `shell.hook('create.before')` typing | `pnpm build` + load probe: `msg="loading plugin"` for `opencode-forge.js`, six Forge agents (`architect`, `auditor`, `auditor-loop`, `code`, `code-loop`, `minion`) among the 13 reported by `opencode debug agents`, `forge.db` created, no `level=ERROR`/`level=WARN` | Pass |
 | Event stream (`src/host/v2-events.ts`) | Whether 2.4.2 publishes `session.status` / `session.idle`, and whether `session.execution.*` still brackets a turn | Event probe: **0** `session.status` and **0** `session.idle` events; `session.execution.started` and `session.execution.succeeded` once per run (three of each across the two-session run, with the worktree session counted twice) | Pass — the existing drops in `normalizeV2Event` are still required |
 | Per-location delivery (`createV2SessionOwnership`) | Whether a location's plugin instance still receives another location's session events | Two locations in one server: the `proj` instance recorded `session.execution.started`/`succeeded` for the session created in the `wt` worktree, and its other session events too | Pass — per-location filtering is still required |
-| TUI plugin (`src/tui.tsx`, `@opentui` 0.9.9 provided by the host) | `cli.json` directory entry resolution and TUI plugin setup | TUI load probe: palette search for `sandbox` lists "Sandbox settings", "Toggle sandbox", and "Build sandbox template" in group `Forge`; no error naming forge, `@opentui`, or `solid` | Pass (load only; see *Not verified*) |
+| TUI plugin (`src/tui.tsx`, `@opentui` 0.9.9 provided by the host) | `cli.json` directory entry resolution and TUI plugin setup | TUI load probe: palette search for `/approve` lists "/approve" with "Allow or deny …" in group `Forge`; no error naming forge, `@opentui`, or `solid` | Pass (load only; see *Not verified*) |
 | RPC (`FORGE_RPC`, `src/client/v2-workspaces.ts`) | `Plugin.Context` RPC/workspace types used by the TUI client | `pnpm typecheck` against `@opencode/plugin@2.4.2`; types only, no runtime contract | Pass |
 | Client types (`@opencode/client` `V2Event`) | Event union and `location` shape used by normalization and ownership | `pnpm typecheck`; event probe confirmed every observed type is in the union | Pass |
 | Code Mode tool options (`registerForgeToolsV2`) | Non-phase, non-team tools register with `codemode: { pinned: true }`; `team-note` and `team-read` with `codemode: true`; `loop-handoff` and `loop-complete` with `codemode: false` | `pnpm typecheck` against `@opencode/plugin@2.4.2`; OpenCode source: `Tool.Options.codemode` accepts `{ pinned }` from 2.4.0; 2.2.x and 2.3.x read pinning only from the top-level `pinned`, which is why the floor is 2.4.0 | Pass |
@@ -103,7 +103,7 @@ tmux new-session -d -s oc -x 200 -y 50 "$BIN --standalone $PROBE/proj"
 sleep 20
 tmux send-keys -t oc C-p
 sleep 3
-tmux send-keys -t oc "sandbox"
+tmux send-keys -t oc "/approve"
 sleep 3
 tmux capture-pane -p -t oc
 tmux kill-session -t oc
@@ -112,10 +112,8 @@ tmux kill-session -t oc
 Result: the palette search lists Forge's commands, which only exist when the TUI plugin's `setup` ran:
 
 ```text
-sandbox                                                                      esc
-Sandbox settings     Set CPUs, memory, and LAN access for …          Forge
-Toggle sandbox       Turn the host-session sandbox on or off         Forge
-Build sandbox template Build the sandbox template image and …        Forge
+/approve                                                                     esc
+/approve             Allow or deny this session's permission requests…  Forge
 ```
 
 The palette opens only with an empty prompt, and the first `C-p` sent during startup can be consumed before the prompt is focused; press it again (after clearing any typed text) if the palette does not appear. The TUI surface writes no `loading plugin` line for `cli.json` entries at the default log level, so the palette is the load evidence for this surface. No log line mentions forge, `@opentui`, or `solid` as an error.

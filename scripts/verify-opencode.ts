@@ -1012,13 +1012,13 @@ async function checkTui(bin: string, temp: string, env: NodeJS.ProcessEnv, state
       await exec('tmux', ['-L', session, 'send-keys', '-t', session, 'C-u'], { env })
       await exec('tmux', ['-L', session, 'send-keys', '-t', session, 'C-p'], { env })
       await Bun.sleep(1500)
-      await exec('tmux', ['-L', session, 'send-keys', '-t', session, 'sandbox'], { env })
+      await exec('tmux', ['-L', session, 'send-keys', '-t', session, '/approve'], { env })
       await Bun.sleep(1500)
       captured = (await exec('tmux', ['-L', session, 'capture-pane', '-p', '-t', session], { env })).stdout
       if (
-        captured.includes('Sandbox settings') &&
-        captured.includes('Toggle sandbox') &&
-        captured.includes('Build sandbox template')
+        captured.includes('/approve') &&
+        captured.includes('Forge') &&
+        captured.includes('Allow or deny')
       ) {
         return 'palette commands rendered'
       }

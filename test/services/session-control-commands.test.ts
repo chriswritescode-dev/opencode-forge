@@ -544,8 +544,8 @@ describe('runAutoApproveCommand argument parsing', () => {
     const outcome = await commands().runAutoApproveCommand(SESSION, 'wat')
     expect(outcome).toEqual({
       ok: false,
-      summary: '/auto-approve: invalid argument',
-      message: 'Invalid argument "wat". Usage: /auto-approve [on|off|toggle|status]',
+      summary: '/approve: invalid argument',
+      message: 'Invalid argument "wat". Usage: /approve [on|off|toggle|status]',
     })
   })
 
