@@ -402,7 +402,12 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     let remaining: string[] | null = childSessions
     for (let round = 0; round < MAX_RETRIES; round++) {
       await abortChildSessions(state, remaining ?? [])
-      await client.session.abort({ sessionID: state.sessionId, directory: state.worktreeDir })
+      try {
+        await client.session.abort({ sessionID: state.sessionId, directory: state.worktreeDir })
+      } catch (err) {
+        if (round === 0) throw err
+        logger.log(`Loop: could not abort session ${state.sessionId} again for ${state.loopName ?? 'unknown'}: ${err instanceof Error ? err.message : String(err)}`)
+      }
       remaining = await findBusyDirectChildren(state)
       if (remaining?.length === 0) return
       if (remaining === null) await new Promise((resolve) => setTimeout(resolve, 250))

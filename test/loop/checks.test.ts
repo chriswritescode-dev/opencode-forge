@@ -494,6 +494,7 @@ describe('runLoopCheck unsandboxed', () => {
 
   test.each([
     '! rm -rf build',
+    'rm  -rf "build"',
     'true & rm -rf build',
     'FORCE=1 rm -rf build',
     '(rm -rf build)',

@@ -261,6 +261,29 @@ describe('loop pause and resume', () => {
       expect(busy.size).toBe(0)
     })
 
+    test('pauses even when stopping the session a second time fails', async () => {
+      const state = makeLoopState({ loopName: nextLoopName('pause-second-abort'), worktree: false })
+      const busy = new Set(['late-child'])
+      let leadAborts = 0
+      const { client } = createFakeForgeClient({
+        session: {
+          status: async () => (leadAborts === 0 ? {} : Object.fromEntries([...busy].map((id) => [id, { type: 'busy' }]))) as any,
+          children: async () => [{ id: 'late-child', parentID: state.sessionId }] as any,
+          abort: async (params: { sessionID: string }) => {
+            busy.delete(params.sessionID)
+            if (params.sessionID === state.sessionId && ++leadAborts === 2) throw new Error('abort exploded')
+          },
+        },
+      })
+      const { loop, loopService } = buildRuntime({ client })
+      loop.start({ state })
+
+      await expect(loop.pause(state.loopName)).resolves.toEqual({ kind: 'paused' })
+      expect(leadAborts).toBe(2)
+      expect(busy.size).toBe(0)
+      expect(loopService.getAnyState(state.loopName)!.status).toBe('paused')
+    })
+
     test('keeps looking for running children when their list cannot be read at first', async () => {
       const state = makeLoopState({ loopName: nextLoopName('pause-unreadable-children'), worktree: false })
       const busy = new Set(['late-child'])

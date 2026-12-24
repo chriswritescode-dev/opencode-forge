@@ -310,7 +310,7 @@ const COMMAND_WRAPPERS = new Set(['time', 'timeout', 'nice', 'exec', 'command', 
 function denyCandidates(segment: string): string[] {
   const command = segment.replace(COMMAND_PREFIX, '')
   const tokens = command.split(/\s+/)
-  return COMMAND_WRAPPERS.has(tokens[0]) ? tokens.map((_, index) => tokens.slice(index).join(' ')) : [command]
+  return COMMAND_WRAPPERS.has(tokens[0]) ? tokens.map((_, index) => tokens.slice(index).join(' ')) : [tokens.join(' ')]
 }
 
 function findDenyMatch(command: string, denyRules: readonly AutoApproveDenyRule[]) {
