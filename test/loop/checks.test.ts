@@ -513,6 +513,18 @@ describe('runLoopCheck unsandboxed', () => {
     expect(repo.list(projectId, loopName)).toEqual([])
   })
 
+  test('runs a negated search for the name of a denied command', async () => {
+    const worktreeDir = createRepo()
+    const { baseDeps, input } = setupRun(worktreeDir)
+
+    const result = await runLoopCheck(
+      baseDeps({ denyRules: [{ action: 'shell', resource: 'sudo *' }] }),
+      input({ command: '! grep sudo file.txt' }),
+    )
+
+    expect(result.ok && result.check.exitCode).toBe(0)
+  })
+
   test('refuses to run on the host when the sandbox is required but unavailable', async () => {
     const worktreeDir = createRepo()
     const { repo, projectId, loopName, baseDeps, input } = setupRun(worktreeDir)

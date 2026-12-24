@@ -303,11 +303,13 @@ export type LoopCheckRunResult =
   | { ok: true; text: string; check: LoopCheckRow; reportError?: string }
   | { ok: false; error: string }
 
-const COMMAND_WRAPPER = /^(?:!|if|then|elif|else|while|until|do|time|timeout|nice|exec|command|env|nohup|sudo|xargs|[A-Za-z_]\w*=.*)$/
+const COMMAND_PREFIX = /^(?:(?:!|if|then|elif|else|while|until|do|[A-Za-z_]\w*=\S*)\s+)+/
+const COMMAND_WRAPPERS = new Set(['time', 'timeout', 'nice', 'exec', 'command', 'env', 'nohup', 'sudo', 'xargs'])
 
 function denyCandidates(segment: string): string[] {
-  const tokens = segment.split(/\s+/)
-  return COMMAND_WRAPPER.test(tokens[0]) ? tokens.map((_, index) => tokens.slice(index).join(' ')) : [segment]
+  const command = segment.replace(COMMAND_PREFIX, '')
+  const tokens = command.split(/\s+/)
+  return COMMAND_WRAPPERS.has(tokens[0]) ? tokens.map((_, index) => tokens.slice(index).join(' ')) : [command]
 }
 
 function findDenyMatch(command: string, denyRules: readonly AutoApproveDenyRule[]) {
