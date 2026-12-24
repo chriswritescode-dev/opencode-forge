@@ -315,8 +315,8 @@ function denyCandidates(segment: string): string[] {
 
 function findDenyMatch(command: string, denyRules: readonly AutoApproveDenyRule[]) {
   if (denyRules.length === 0) return undefined
-  const joined = command.replace(/\\\n/g, ' ')
-  const segments = [command, joined, joined.replace(ASSIGNMENT_VALUES, '$1=_')]
+  const segments = [command, command.replace(/\\\n/g, '')]
+    .flatMap((text) => [text, text.replace(ASSIGNMENT_VALUES, '$1=_')])
     .flatMap((text) => text.split(/[;|&\n(){}`]/))
     .map((segment) => segment.replace(/^["'\s]+/, '').trimEnd())
     .filter((segment) => segment.length > 0)

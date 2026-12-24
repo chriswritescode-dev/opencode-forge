@@ -498,6 +498,8 @@ describe('runLoopCheck unsandboxed', () => {
     '! rm -rf build',
     'rm  -rf "build"',
     'rm \\\n-rf build',
+    'rm -r\\\nf build',
+    '# note \\\nA="x;y" rm -rf build',
     'true & rm -rf build',
     'FORCE=1 rm -rf build',
     '(rm -rf build)',
