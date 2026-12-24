@@ -6,6 +6,6 @@
 
 # Variable: VERSION
 
-> `const` **VERSION**: `"1.5.5"` = `'1.5.5'`
+> `const` **VERSION**: `"1.6.0"` = `'1.6.0'`
 
-Defined in: [version.ts:1](https://github.com/chriswritescode-dev/opencode-forge/blob/73cb55c65c8044d30abf74b768978b52120d3443/src/version.ts#L1)
+Defined in: [version.ts:1](https://github.com/chriswritescode-dev/opencode-forge/blob/a29864f581964763abcaca5da6a2c070467e6a15/src/version.ts#L1)
