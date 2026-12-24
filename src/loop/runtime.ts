@@ -383,30 +383,31 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     return busy.filter((sessionId) => sessionId !== state.sessionId)
   }
 
-  async function findBusyDirectChildren(state: LoopState): Promise<string[]> {
+  async function findBusyDirectChildren(state: LoopState): Promise<string[] | null> {
     try {
-      const [children, statuses] = await Promise.all([
-        client.session.children({ sessionID: state.sessionId, directory: state.worktreeDir }),
-        fetchSessionStatuses(state.worktreeDir),
-      ])
+      const children = await client.session.children({ sessionID: state.sessionId, directory: state.worktreeDir })
+      if (children.length === 0) return []
+      const statuses = await fetchSessionStatuses(state.worktreeDir)
+      if (!statuses) return null
       return children
         .map((child) => child.id)
-        .filter((sessionId) => statuses?.[sessionId]?.type === 'busy' || statuses?.[sessionId]?.type === 'retry')
+        .filter((sessionId) => statuses[sessionId]?.type === 'busy' || statuses[sessionId]?.type === 'retry')
     } catch (err) {
       logger.log(`Loop: could not list remaining child sessions for ${state.loopName ?? 'unknown'}: ${err instanceof Error ? err.message : String(err)}`)
-      return []
+      return null
     }
   }
 
   async function abortLoopSessionTree(state: LoopState, childSessions: string[]): Promise<void> {
-    let remaining = childSessions
+    let remaining: string[] | null = childSessions
     for (let round = 0; round < MAX_RETRIES; round++) {
-      await abortChildSessions(state, remaining)
+      await abortChildSessions(state, remaining ?? [])
       await client.session.abort({ sessionID: state.sessionId, directory: state.worktreeDir })
       remaining = await findBusyDirectChildren(state)
-      if (remaining.length === 0) return
+      if (remaining?.length === 0) return
+      if (remaining === null) await new Promise((resolve) => setTimeout(resolve, 250))
     }
-    logger.error(`Loop: child sessions kept running after ${String(MAX_RETRIES)} aborts for ${state.loopName ?? 'unknown'}: ${remaining.join(', ')}`)
+    logger.error(`Loop: child sessions may still be running after ${String(MAX_RETRIES)} aborts for ${state.loopName ?? 'unknown'}: ${remaining?.join(', ') ?? 'their status is unavailable'}`)
   }
 
   async function abortChildSessions(state: LoopState, childSessions: string[]): Promise<void> {

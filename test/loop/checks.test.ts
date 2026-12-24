@@ -187,6 +187,22 @@ describe('extractRequiredCheckCommands', () => {
     ])
   })
 
+  test('keeps the command after a comment and a command with a stray trailing backslash', () => {
+    const plan = [
+      '### Verification',
+      '```sh',
+      '# runs everything \\',
+      'pnpm test',
+      'pnpm lint \\',
+      '```',
+      '```sh',
+      'pnpm build --all',
+      '```',
+    ].join('\n')
+
+    expect(extractRequiredCheckCommands(plan)).toEqual(['pnpm test', 'pnpm lint', 'pnpm build --all'])
+  })
+
   test('ignores inline results that start with a number, a flag, or an exit code', () => {
     const plan = '### Verification\n- `pnpm lint` reports `0 errors`, `--fix is unused`, and `exit 0`\n'
 
@@ -482,6 +498,8 @@ describe('runLoopCheck unsandboxed', () => {
     'FORCE=1 rm -rf build',
     '(rm -rf build)',
     'echo $(rm -rf build)',
+    'if true; then rm -rf build; fi',
+    'for d in a b; do rm -rf $d; done',
   ])('refuses the denied command in %s', async (command) => {
     const worktreeDir = createRepo()
     const { repo, projectId, loopName, baseDeps, input } = setupRun(worktreeDir)

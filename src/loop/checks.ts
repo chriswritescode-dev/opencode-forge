@@ -93,7 +93,10 @@ function collectVerificationBodies(content: string): VerificationLine[][] {
   const results: VerificationLine[][] = []
   let current: VerificationLine[] | null = null
   for (const line of scanPlanLines(content)) {
-    if (line.isFenceBoundary) continue
+    if (line.isFenceBoundary) {
+      current?.push({ text: '', inFence: false })
+      continue
+    }
     const targetHeading = !line.inFence ? line.text.match(/^###\s+(.+?)\s*$/) : null
     if (targetHeading?.[1]) {
       if (targetHeading[1] === 'Verification') {
@@ -121,15 +124,21 @@ function collectVerificationBodies(content: string): VerificationLine[][] {
 function candidatesFromVerification(lines: VerificationLine[]): string[] {
   const candidates: string[] = []
   let continued = ''
+  const flushContinued = () => {
+    if (continued) candidates.push(continued.trim())
+    continued = ''
+  }
   for (const line of lines) {
+    if (!line.inFence) flushContinued()
     if (line.inFence) {
+      if (!continued && line.text.startsWith('#')) continue
       let text = `${continued}${line.text}`
       continued = ''
       if (text.endsWith('\\')) {
         continued = `${text.slice(0, -1).trimEnd()} `
         continue
       }
-      if (!text || text.startsWith('#')) continue
+      if (!text) continue
       if (text.startsWith('$ ')) text = text.slice(2).trim()
       if (text) candidates.push(text)
     } else {
@@ -139,6 +148,7 @@ function candidatesFromVerification(lines: VerificationLine[]): string[] {
       }
     }
   }
+  flushContinued()
   return candidates
 }
 
@@ -293,11 +303,13 @@ export type LoopCheckRunResult =
   | { ok: true; text: string; check: LoopCheckRow; reportError?: string }
   | { ok: false; error: string }
 
+const COMMAND_PREFIX = /^(?:(?:!|if|then|elif|else|while|until|do|time|exec|command|env|nohup|sudo|[A-Za-z_]\w*=\S*)\s+)+/
+
 function findDenyMatch(command: string, denyRules: readonly AutoApproveDenyRule[]) {
   if (denyRules.length === 0) return undefined
   const segments = command
     .split(/[;|&\n(){}`]/)
-    .map((segment) => segment.trim().replace(/^(?:!\s+|[A-Za-z_]\w*=\S*\s+)+/, ''))
+    .map((segment) => segment.trim().replace(COMMAND_PREFIX, ''))
     .filter((segment) => segment.length > 0)
   const resources = [command, ...segments]
   for (const action of SHELL_DENY_ACTIONS) {
