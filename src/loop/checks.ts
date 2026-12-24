@@ -116,7 +116,7 @@ function collectVerificationBodies(content: string): VerificationLine[][] {
       current = null
       continue
     }
-    if (current && line.text) current.push({ text: line.text, inFence: line.inFence })
+    if (current && (line.text || line.inFence)) current.push({ text: line.text, inFence: line.inFence })
   }
   return results
 }
@@ -315,7 +315,8 @@ function denyCandidates(segment: string): string[] {
 
 function findDenyMatch(command: string, denyRules: readonly AutoApproveDenyRule[]) {
   if (denyRules.length === 0) return undefined
-  const segments = [command, command.replace(ASSIGNMENT_VALUES, '$1=_')]
+  const joined = command.replace(/\\\n/g, ' ')
+  const segments = [command, joined, joined.replace(ASSIGNMENT_VALUES, '$1=_')]
     .flatMap((text) => text.split(/[;|&\n(){}`]/))
     .map((segment) => segment.replace(/^["'\s]+/, '').trimEnd())
     .filter((segment) => segment.length > 0)

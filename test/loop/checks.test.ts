@@ -194,13 +194,15 @@ describe('extractRequiredCheckCommands', () => {
       '# runs everything \\',
       'pnpm test',
       'pnpm lint \\',
+      '',
+      'pnpm test:e2e --all \\',
       '```',
       '```sh',
       'pnpm build --all',
       '```',
     ].join('\n')
 
-    expect(extractRequiredCheckCommands(plan)).toEqual(['pnpm test', 'pnpm lint', 'pnpm build --all'])
+    expect(extractRequiredCheckCommands(plan)).toEqual(['pnpm test', 'pnpm lint', 'pnpm test:e2e --all', 'pnpm build --all'])
   })
 
   test('ignores inline results that start with a number, a flag, or an exit code', () => {
@@ -495,6 +497,7 @@ describe('runLoopCheck unsandboxed', () => {
   test.each([
     '! rm -rf build',
     'rm  -rf "build"',
+    'rm \\\n-rf build',
     'true & rm -rf build',
     'FORCE=1 rm -rf build',
     '(rm -rf build)',
