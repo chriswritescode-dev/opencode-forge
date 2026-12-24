@@ -397,7 +397,13 @@ describe('mergeUsageSummaries', () => {
     expect(summary.perRole).toEqual([])
   })
 
-  test('mergeUsageSummaries sums perRole per role and orders code, auditor, unknown', () => {
+  test('mergeUsageSummaries sums perRole per role and follows USAGE_ROLE_ORDER', () => {
+    const leadSummary: LoopUsageSummary = {
+      totalCost: 0.04,
+      totalTokens: { input: 400, output: 200, reasoning: 40, cacheRead: 20, cacheWrite: 8 },
+      perModel: [],
+      perRole: [{ role: 'lead', cost: 0.04, tokens: { input: 400, output: 200, reasoning: 40, cacheRead: 20, cacheWrite: 8 }, messageCount: 4 }],
+    }
     const codeSummary: LoopUsageSummary = {
       totalCost: 0.01,
       totalTokens: { input: 100, output: 50, reasoning: 10, cacheRead: 5, cacheWrite: 2 },
@@ -417,9 +423,9 @@ describe('mergeUsageSummaries', () => {
       perRole: [{ role: 'unknown', cost: 0.005, tokens: { input: 50, output: 25, reasoning: 5, cacheRead: 2, cacheWrite: 1 }, messageCount: 1 }],
     }
 
-    // Feed in reverse order to confirm output is normalized.
-    const merged = mergeUsageSummaries(unknownSummary, auditorSummary, codeSummary)
+    const merged = mergeUsageSummaries(unknownSummary, auditorSummary, codeSummary, leadSummary)
     expect(merged.perRole?.map(r => r.role)).toEqual([...USAGE_ROLE_ORDER])
+    expect(merged.perRole?.find(r => r.role === 'lead')?.cost).toBe(0.04)
     const code = merged.perRole?.find(r => r.role === 'code')!
     expect(code.cost).toBe(0.01)
     expect(code.messageCount).toBe(1)

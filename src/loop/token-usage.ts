@@ -13,9 +13,9 @@ export interface ModelUsage {
   messageCount: number
 }
 
-export type UsageRole = 'code' | 'auditor' | 'unknown'
+export type UsageRole = 'lead' | 'code' | 'auditor' | 'unknown'
 
-export const USAGE_ROLE_ORDER: readonly UsageRole[] = ['code', 'auditor', 'unknown']
+export const USAGE_ROLE_ORDER: readonly UsageRole[] = ['lead', 'code', 'auditor', 'unknown']
 
 export interface RoleUsage {
   role: UsageRole

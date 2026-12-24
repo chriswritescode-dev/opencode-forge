@@ -70,7 +70,7 @@ describe('audit→code rotation ordering', () => {
     vi.clearAllMocks()
   })
 
-  test('successful audit→code rotation: create→bind order, audit session retained', async () => {
+  test('successful audit→code rotation: create→bind→delete order', async () => {
     const loopName = 'test-rotate-order'
     const worktreeDir = join(tempDir, 'worktree')
     
@@ -144,10 +144,9 @@ describe('audit→code rotation ordering', () => {
     expect(createIndex).toBeGreaterThanOrEqual(0)
     expect(restoreIndex).toBeGreaterThanOrEqual(0)
 
-    // Order: create new session → bind (restore) workspace. The audit session is
-    // retained as the standby for the next same-section attempt, so it is not deleted.
     expect(createIndex).toBeLessThan(restoreIndex)
-    expect(deleteIndex).toBe(-1)
+    expect(deleteIndex).toBeGreaterThanOrEqual(0)
+    expect(restoreIndex).toBeLessThan(deleteIndex)
 
     const after = loopService.getActiveState(loopName)!
     expect(after.phase).toBe('coding')

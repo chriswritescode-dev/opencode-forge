@@ -650,4 +650,20 @@ export const migrations: Migration[] = [
       addColumnIfMissing(db, 'loops', 'auditor_fallback_models', '165_add_auditor_fallback_models_to_loops.sql')
     },
   },
+  {
+    id: '166',
+    description: 'Create loop_checks table for persisted loop check runs',
+    apply: (db: Database) => {
+      db.run(loadSql('166_create_loop_checks.sql'))
+    },
+  },
+  {
+    id: '167',
+    description: 'Rebuild loop_session_usage with lead usage role',
+    apply: (db: Database) => {
+      const row = sqliteSqlRowSchema.nullish().parse(db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='loop_session_usage'").get())
+      if (row?.sql?.includes("'lead'")) return
+      db.run(loadSql('167_add_lead_role_to_loop_session_usage.sql'))
+    },
+  },
 ]

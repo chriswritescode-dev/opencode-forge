@@ -131,12 +131,6 @@ describe('loop handoff tools', () => {
       expect(handoffs()).toHaveLength(0)
     })
 
-    test('rejects the standby session and writes no row', async () => {
-      startLoop({ standbySessionId: 'standby-session' })
-      const result = await execute(LOOP_HANDOFF_TOOL_NAME, coderPayload(), 'standby-session')
-      expect(result.error).toContain('Not the current session of an active loop')
-      expect(handoffs()).toHaveLength(0)
-    })
   })
 
   describe('tool and phase pairing', () => {
@@ -179,11 +173,9 @@ describe('loop handoff tools', () => {
       expect(handoffs()).toHaveLength(0)
     })
 
-    test('ignores a busy current session and a busy standby session', async () => {
-      startLoop({ standbySessionId: 'standby-session' })
-      parentMap['standby-session'] = CODER_SESSION
+    test('ignores a busy current session', async () => {
+      startLoop()
       statuses[CODER_SESSION] = { type: 'busy' }
-      statuses['standby-session'] = { type: 'busy' }
 
       const result = await execute(LOOP_HANDOFF_TOOL_NAME, coderPayload(), CODER_SESSION)
 
@@ -227,15 +219,9 @@ describe('loop handoff tools', () => {
       expect(handoffs()).toHaveLength(0)
     })
 
-    test('rejects an auditor-only field in a coder handoff through the strict schema', async () => {
-      startLoop()
-      const result = await execute(
-        LOOP_HANDOFF_TOOL_NAME,
-        { ...coderPayload(), summary: { done: ['did it'] } },
-        CODER_SESSION,
-      )
-      expect(result.error).toContain('summary')
-      expect(handoffs()).toHaveLength(0)
+    test('declares the lead and reviewer handoff args without summary', () => {
+      const definition = tools[LOOP_HANDOFF_TOOL_NAME]
+      expect(Object.keys(definition.args).sort()).toEqual(['changes', 'deviations', 'followUps', 'notes', 'verification'])
     })
 
     test('rejects a coder-only field in an auditor handoff through the strict schema', async () => {
@@ -256,52 +242,12 @@ describe('loop handoff tools', () => {
     })
   })
 
-  describe('audit summary rules', () => {
-    test('rejects a clean sectioned audit without a summary', async () => {
-      startLoop({ phase: 'auditing', sessionId: AUDITOR_SESSION, totalSections: 1, currentSectionIndex: 0 })
-      const result = await execute(LOOP_HANDOFF_TOOL_NAME, {}, AUDITOR_SESSION)
-      expect(result.error).toContain('This section has no blocking bug findings')
-      expect(handoffs()).toHaveLength(0)
-    })
-
-    test('rejects a summary while blocking bug findings remain open', async () => {
-      startLoop({ phase: 'auditing', sessionId: AUDITOR_SESSION, totalSections: 1, currentSectionIndex: 0 })
-      reviewFindingsRepo.write({
-        projectId: PROJECT_ID,
-        loopName: LOOP_NAME,
-        file: 'src/handoff.ts',
-        line: 10,
-        severity: 'bug',
-        description: 'The handoff row is never applied',
-        sectionIndex: 0,
-      })
-
-      const result = await execute(
-        LOOP_HANDOFF_TOOL_NAME,
-        { summary: { done: ['wrote the writer'] } },
-        AUDITOR_SESSION,
-      )
-      expect(result.error).toContain('blocking bug finding')
-      expect(result.error).toContain('omit summary')
-      expect(handoffs()).toHaveLength(0)
-    })
-
-    test('rejects a summary for a non-sectioned audit', async () => {
-      startLoop({ phase: 'auditing', sessionId: AUDITOR_SESSION })
-      const result = await execute(
-        LOOP_HANDOFF_TOOL_NAME,
-        { summary: { done: ['wrote the writer'] } },
-        AUDITOR_SESSION,
-      )
-      expect(result.error).toContain('summary applies only to section audits')
-      expect(handoffs()).toHaveLength(0)
-    })
-
-    test('accepts a clean sectioned audit with a summary', async () => {
+  describe('auditor handoff', () => {
+    test('records an auditor handoff with notes', async () => {
       startLoop({ phase: 'auditing', sessionId: AUDITOR_SESSION, totalSections: 2, currentSectionIndex: 1 })
       const result = await execute(
         LOOP_HANDOFF_TOOL_NAME,
-        { summary: { done: ['wrote the writer'], followUps: ['add a regression test'] } },
+        { notes: 'Reviewed the whole branch' },
         AUDITOR_SESSION,
       )
       expect(result.ok).toBe(true)
@@ -310,13 +256,10 @@ describe('loop handoff tools', () => {
       expect(record.role).toBe('auditor')
       expect(record.phase).toBe('auditing')
       expect(record.sectionIndex).toBe(1)
-      expect(record.payload).toEqual({
-        summary: { done: ['wrote the writer'], deviations: [], followUps: ['add a regression test'] },
-      })
-      expect(record.payload).not.toHaveProperty('deviations')
+      expect(record.payload).toEqual({ notes: 'Reviewed the whole branch' })
     })
 
-    test('accepts a dirty sectioned audit without a summary through the tool argument parse', async () => {
+    test('records an empty auditor handoff with findings left to review-write', async () => {
       startLoop({ phase: 'auditing', sessionId: AUDITOR_SESSION, totalSections: 1, currentSectionIndex: 0 })
       reviewFindingsRepo.write({
         projectId: PROJECT_ID,
@@ -325,16 +268,17 @@ describe('loop handoff tools', () => {
         line: 11,
         severity: 'bug',
         description: 'The handoff row is never applied',
-        sectionIndex: 0,
+        sectionIndex: null,
       })
 
       const result = await execute(LOOP_HANDOFF_TOOL_NAME, {}, AUDITOR_SESSION)
 
       expect(result.ok).toBe(true)
       const [record] = handoffs()
+      expect(record.role).toBe('auditor')
       expect(record.payload).toEqual({})
-      expect(record.payload).not.toHaveProperty('deviations')
     })
+
   })
 
   describe('recording', () => {
@@ -342,7 +286,7 @@ describe('loop handoff tools', () => {
       startLoop({ totalSections: 2, currentSectionIndex: 1 })
       const args = {
         changes: [{ summary: 'Added the handoff writer', reason: 'phase protocol' }],
-        verification: [{ command: 'pnpm typecheck', cwd: 'root', outcome: 'pass', changedAfter: false }],
+        verification: [{ command: 'pnpm typecheck', cwd: 'root', outcome: 'pass' }],
       }
 
       const result = await execute(LOOP_HANDOFF_TOOL_NAME, args, CODER_SESSION)
@@ -357,6 +301,7 @@ describe('loop handoff tools', () => {
       expect(record.iteration).toBe(1)
       expect(record.payload).toEqual(coderHandoffSchema.parse(args))
       expect(record.payload.deviations).toEqual([])
+      expect(record.payload.followUps).toEqual([])
     })
 
     test('replaces the pending handoff on a second call and says so', async () => {

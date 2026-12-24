@@ -1,5 +1,6 @@
 import type { Logger } from '../types'
 import type { LoopService } from '../loop/service'
+import type { LoopState } from '../loop/state'
 import { findSessionAncestor, tolerateUndeterminedParent } from '../utils/session-ancestry'
 import { LRUCache } from '../utils/lru-cache'
 
@@ -15,6 +16,7 @@ export interface SessionLoopResolverDeps {
 export interface ResolvedLoop {
   loopName: string
   active: boolean
+  phase?: LoopState['phase']
   sandbox?: boolean
   worktree?: boolean
   worktreeDir?: string

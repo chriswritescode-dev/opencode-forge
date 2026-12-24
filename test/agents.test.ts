@@ -1,6 +1,6 @@
 import { describe, test, expect } from 'vitest'
 import { buildArchitectAgent } from '../src/agents/architect'
-import { buildCodeAgent, buildCodeLoopAgent } from '../src/agents/code'
+import { buildCodeAgent, buildCodeLoopAgent, buildLeadLoopAgent } from '../src/agents/code'
 import { buildAuditorAgent, buildAuditorLoopAgent } from '../src/agents/auditor'
 import { buildMinionAgent } from '../src/agents/minion'
 import { buildAgents } from '../src/agents'
@@ -9,6 +9,7 @@ describe('Agent definitions', () => {
   const architectAgent = buildArchitectAgent()
   const codeAgent = buildCodeAgent()
   const codeLoopAgent = buildCodeLoopAgent()
+  const leadLoopAgent = buildLeadLoopAgent()
   const auditorAgent = buildAuditorAgent()
   const auditorLoopAgent = buildAuditorLoopAgent()
   const minionAgent = buildMinionAgent()
@@ -22,7 +23,7 @@ describe('Agent definitions', () => {
     })
 
     test('architect agent excludes mutation and subagent tools', () => {
-      expect(architectAgent.tools?.exclude).toEqual(['edit', 'write', 'patch', 'task', 'loop-handoff', 'loop-complete'])
+      expect(architectAgent.tools?.exclude).toEqual(['edit', 'write', 'patch', 'task', 'loop-handoff', 'loop-complete', 'loop-check'])
       expect(architectAgent.tools?.exclude).not.toContain('execute-plan')
     })
 
@@ -47,9 +48,15 @@ describe('Agent definitions', () => {
     })
 
     test('code-loop agent keeps the code tool exclusions and delegation tools', () => {
-      expect(codeLoopAgent.tools?.exclude).toEqual(codeAgent.tools?.exclude)
-      expect(codeLoopAgent.tools?.exclude).not.toContain('task')
-      expect(codeLoopAgent.tools?.exclude).not.toContain('minion')
+      const loopExcluded = codeLoopAgent.tools?.exclude ?? []
+      const codeExcluded = codeAgent.tools?.exclude ?? []
+      expect(loopExcluded).toContain('review-delete')
+      expect(loopExcluded).toContain('plan-write')
+      expect(loopExcluded).not.toContain('loop-check')
+      expect(codeExcluded).toContain('loop-check')
+      for (const tool of loopExcluded) expect(codeExcluded).toContain(tool)
+      expect(loopExcluded).not.toContain('task')
+      expect(loopExcluded).not.toContain('minion')
     })
 
     test('code-loop agent appends a direct-implementation prompt instead of replacing it', () => {
@@ -70,6 +77,44 @@ describe('Agent definitions', () => {
       expect(addendum).toContain('Never attempt to remove, delete, or clear review findings')
     })
 
+    test('lead-loop agent has stable metadata and primary mode', () => {
+      expect(leadLoopAgent.role).toBe('lead-loop')
+      expect(leadLoopAgent.id).toBe('opencode-lead-loop')
+      expect(leadLoopAgent.displayName).toBe('lead-loop')
+      expect(leadLoopAgent.mode).toBe('primary')
+      expect(leadLoopAgent.hidden).toBe(true)
+      expect(leadLoopAgent.color).toBe('#3b82f6')
+    })
+
+    test('lead-loop agent excludes edit tools, review tools, structural tools, and loop-complete', () => {
+      const excluded = leadLoopAgent.tools?.exclude ?? []
+      for (const tool of [
+        'edit',
+        'write',
+        'patch',
+        'review-write',
+        'review-delete',
+        'plan-write',
+        'plan-edit',
+        'execute-plan',
+        'question',
+        'loop-cancel',
+        'loop-status',
+        'loop-complete',
+      ]) {
+        expect(excluded).toContain(tool)
+      }
+      expect(excluded).not.toContain('loop-handoff')
+      expect(excluded).not.toContain('loop-check')
+      expect(excluded).not.toContain('task')
+    })
+
+    test('lead-loop agent uses a full system prompt instead of an addendum', () => {
+      expect(leadLoopAgent.systemPrompt).toBeDefined()
+      expect(leadLoopAgent.systemPrompt?.length).toBeGreaterThan(0)
+      expect(leadLoopAgent.systemAddendum).toBeUndefined()
+    })
+
     test('auditor agent has stable metadata', () => {
       expect(auditorAgent.role).toBe('auditor')
       expect(auditorAgent.id).toBe('opencode-auditor')
@@ -87,6 +132,7 @@ describe('Agent definitions', () => {
       expect(auditorAgent.tools?.exclude).toContain('loop-status')
       expect(auditorAgent.tools?.exclude).toContain('loop-complete')
       expect(auditorAgent.tools?.exclude).toContain('loop-handoff')
+      expect(auditorAgent.tools?.exclude).toContain('loop-check')
     })
 
     test('code agent has expected tool exclusions', () => {
@@ -153,73 +199,52 @@ describe('Agent definitions', () => {
       expect(auditorLoopAgent.hidden).toBe(true)
     })
 
-    test('auditor-loop shares the base auditor exclusions but keeps loop-handoff', () => {
+    test('auditor-loop shares the base auditor exclusions but keeps loop-handoff and loop-check', () => {
       const loopExcluded = auditorLoopAgent.tools?.exclude ?? []
       const auditorExcluded = auditorAgent.tools?.exclude ?? []
       for (const tool of auditorExcluded) {
-        if (tool === 'loop-handoff') continue
+        if (tool === 'loop-handoff' || tool === 'loop-check') continue
         expect(loopExcluded).toContain(tool)
       }
       expect(loopExcluded).not.toContain('loop-handoff')
+      expect(loopExcluded).not.toContain('loop-check')
       expect(auditorExcluded).toContain('loop-handoff')
+      expect(auditorExcluded).toContain('loop-check')
       expect(loopExcluded).toContain('loop-complete')
     })
 
     test('auditor-loop prompt extends the base auditor prompt with loop context', () => {
-      expect(auditorLoopAgent.systemPrompt).toContain('isolated audit session')
-      expect(auditorLoopAgent.systemPrompt).toContain('Loop Audit Context')
-      expect(auditorLoopAgent.systemPrompt).toContain('primary agent')
+      const prompt = auditorLoopAgent.systemPrompt
+      expect(prompt).toContain('isolated audit session')
+      expect(prompt).toContain('## Loop review context')
+      expect(prompt).toContain('You are the final reviewer of an unattended Forge loop, in a new session that did not see the work being done.')
+      expect(prompt).toContain('Lead sessions directed the implementation section by section and nobody else has reviewed it. Judge the branch as a whole.')
+      expect(prompt).toContain('Any `severity: "bug"` finding sends the branch back for one fix round, followed by a new review.')
     })
 
-    test('auditor-loop prompt requires conditional, non-overlapping delegation after finding reconciliation', () => {
+    test('auditor-loop prompt permits scoped delegation and requires confirming the evidence', () => {
       const prompt = auditorLoopAgent.systemPrompt
-      expect(prompt).toContain('Delegation is optional, never a task checklist')
-      expect(prompt).toContain('review-finding flow')
-      expect(prompt).toContain('keep the existing review-finding order unchanged')
-      expect(prompt).toContain('Zero subtasks is always acceptable')
-      expect(prompt).toContain('Never ask multiple subtasks to re-review the entire diff')
-      expect(prompt).toContain('independently rerun full verification')
-      expect(prompt).toContain('redundant broad rediscovery is prohibited, evidence checking is not')
+      expect(prompt).toContain('You may use subagents for concrete, independent questions, such as tracing one contract or reviewing one separate area of a large diff.')
+      expect(prompt).toContain('Give each an exact scope, never the whole diff, and confirm the evidence yourself before storing a finding.')
+      expect(prompt).toContain('6. Store each finding with `review-write`, then call `loop-handoff`.')
       expect(prompt).not.toContain('use short-lived Task subtasks')
     })
 
     test('auditor-loop prompt includes the loop addendum content', () => {
       const prompt = auditorLoopAgent.systemPrompt
-      expect(prompt).toContain('<!-- forge-section -->')
-      expect(prompt).toContain('loop-handoff')
-      expect(prompt).toContain('summary` { done, deviations, followUps }')
-      expect(prompt).toContain('never parses your response text')
-      expect(prompt.toLowerCase()).toContain('deviation acceptance')
+      expect(prompt).toContain('## Loop review context')
+      expect(prompt).toContain('## Order of work')
+      expect(prompt).toContain('## Evidence')
+      expect(prompt).toContain('## Findings')
+      expect(prompt).toContain('## Recurring findings')
+      expect(prompt).toContain('## Output')
+      expect(prompt).toContain('Findings and `loop-handoff` are your only deliverables; nothing reads your reply.')
+      expect(prompt).toContain("A lead's reported deviation or decision is context, not a waiver.")
+      expect(prompt).toContain('This replaces the base prompt\'s "Output Format".')
     })
 
     test('auditor-loop system prompt does not hand-roll a section marker protocol', () => {
       expect(auditorLoopAgent.systemPrompt).not.toContain('<!-- section')
-    })
-
-    test('auditor-loop prompt blocks a section on bugs in its dependency scope, uniformly for every section', () => {
-      const prompt = auditorLoopAgent.systemPrompt
-      expect(prompt).toContain('A clean section means no outstanding bugs in its dependency scope')
-      expect(prompt).toContain('attributed to this section or any section it depends on, directly or through other sections')
-      expect(prompt).toContain('findings attributed to other sections it does not depend on do not block unless it is the last open section')
-      expect(prompt).toContain("`review-read` returns the current dependency scope's findings")
-      expect(prompt).toContain('Every section follows this same rule')
-      expect(prompt).toContain('post-action phase')
-      expect(prompt).not.toContain('Last open section')
-      expect(prompt).not.toContain("Confirm the master plan's top-level Verification commands")
-      expect(prompt).not.toContain('Final Audit Rules')
-      expect(prompt).not.toContain('Whole-Change Impact Analysis')
-      expect(prompt).not.toContain('AUDIT_SCOPE:1')
-    })
-
-    test('auditor-loop prompt documents session continuation for same-section retries', () => {
-      const prompt = auditorLoopAgent.systemPrompt
-      expect(prompt).toContain('**Follow-up turns.**')
-      expect(prompt).toContain('possibly stale')
-      expect(prompt).toContain('Re-read every changed file')
-      expect(prompt).toContain('audit the delta plus anything it affects')
-      expect(prompt).toContain('apply to every turn')
-      expect(prompt).not.toContain('single-iteration')
-      expect(prompt).not.toContain('deleted by the loop runner')
     })
 
     test('auditor-loop combined prompt does not reference impact-reviewer or a separate impact agent', () => {
@@ -238,25 +263,22 @@ describe('Agent definitions', () => {
       expect(prompt).toContain('relevant configuration or environment')
       expect(prompt).toContain('commit hash alone')
       expect(prompt).toContain('missing, stale, ambiguous, or invalidated')
-      // The last open section audit confirms top-level verification through evidence
-      // reuse, never an unconditional second full run.
-      expect(prompt).not.toContain("Run the master plan's top-level verification commands against the final state")
+      // The whole-branch review trusts recorded loop-check results instead of rerunning them.
+      expect(prompt).toContain('Forge records every check that ran through `loop-check`, with its real exit code and the code it ran on.')
+      expect(prompt).toContain('It refuses a lead\'s `pass` unless the command succeeded on the final code, so do not repeat those checks.')
+      expect(prompt).toContain('Run a check yourself, with `loop-check`, when a finding depends on it')
       // Current-code proof conditions must remain for finding deletion.
-      expect(prompt).toContain('current code plus')
-      expect(prompt).toContain('reliable verification')
+      expect(prompt).toContain('Delete it only when the current code and evidence for that scenario prove it is fixed.')
+      expect(prompt).toContain('Check every open finding against the current code.')
     })
 
     test('auditor-loop recurring-findings policy demands exact-scenario proof and forbids duplicate-as-update', () => {
       const prompt = auditorLoopAgent.systemPrompt
-      expect(prompt).toContain('## Recurring Findings')
-      expect(prompt).toContain('open until proven resolved')
-      expect(prompt).toContain('exact reported scenario')
-      expect(prompt).toContain('passing unrelated command never deletes a finding')
-      expect(prompt).toContain('regression coverage')
-      expect(prompt).toContain('current code plus reproduced or reliable verification')
-      expect(prompt).toContain('Do not blindly rewrite an unchanged finding')
-      expect(prompt).toContain('duplicates are not an update mechanism')
-      expect(prompt).toContain('stay open')
+      expect(prompt).toContain('## Recurring findings')
+      expect(prompt).toContain('When your prompt lists findings that keep coming back, check the exact scenario of each one, not a nearby passing command.')
+      expect(prompt).toContain('Delete it only when the current code and evidence for that scenario prove it is fixed.')
+      expect(prompt).toContain('Otherwise rewrite it with the reason the last fix failed and a more precise solution.')
+      expect(prompt).toContain('Writing the same file, line, and section again is rejected. To revise a finding, delete it and write it again.')
     })
 
     test('architect agent retains plan-authoring tools', () => {
@@ -269,7 +291,9 @@ describe('Agent definitions', () => {
       expect(minionAgent.id).toBe('opencode-minion')
       expect(minionAgent.displayName).toBe('minion')
       expect(minionAgent.mode).toBe('subagent')
-      expect(minionAgent.description).toContain('batches of up to eight')
+      expect(minionAgent.description).toContain('Several can run in parallel.')
+      expect(minionAgent.description).not.toContain('batches')
+      expect(minionAgent.description).not.toContain('eight')
     })
 
     test('minion agent replaces the default prompt with a full system prompt', () => {
@@ -316,12 +340,13 @@ describe('Agent definitions', () => {
       expect(variantOnly.variant).toBeUndefined()
     })
 
-    test('buildAgents returns all 6 agent roles', () => {
+    test('buildAgents returns all 7 agent roles', () => {
       const agents = buildAgents()
       const roles = Object.keys(agents)
-      expect(roles).toHaveLength(6)
+      expect(roles).toHaveLength(7)
       expect(roles).toContain('code')
       expect(roles).toContain('code-loop')
+      expect(roles).toContain('lead-loop')
       expect(roles).toContain('architect')
       expect(roles).toContain('auditor')
       expect(roles).toContain('auditor-loop')
@@ -376,7 +401,9 @@ describe('Agent definitions', () => {
         '`plan-edit` like Edit',
         'one phase or a small related phase group per call',
         'Do not send the entire multi-phase plan in one tool call',
-        'at most 24 executable phases',
+        'Every phase costs a new lead session that has to read its way in',
+        'one coherent outcome that can be verified on its own',
+        '24 is the hard limit',
         'repository-mandated full check',
         'final report is warning-free',
       ]) {
@@ -401,10 +428,11 @@ describe('Agent definitions', () => {
         'never a vague "update related code"',
         'callers converge on the single point of truth',
         'targeted reference/search assertions',
-        'searching for a stale symbol',
+        'write a search that must find nothing with a leading `! `',
         'current repository directory as the complete execution boundary',
         'execution sandbox will not expose them',
-        'unattended coding agent inside an isolated sandbox',
+        'The plan is executed unattended inside an isolated sandbox.',
+        'Each phase runs in its own new session, where a capable lead model reads the code, directs coding subagents, and checks the result; one review of the whole branch follows the last phase.',
         'Docker for local services',
         '`chromium` headless browser (Playwright)',
         'Not available: host environment variables, API keys, credentials, secrets, cloud or SaaS accounts',

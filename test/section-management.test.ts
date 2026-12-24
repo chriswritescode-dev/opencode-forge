@@ -151,89 +151,26 @@ describe('LoopService section management', () => {
       expect(sectionPlansRepo.get(projectId, 'test-loop', 1)!.status).toBe('pending')
     })
 
-    test('includes prior section summaries in the next section prompt', () => {
+    test('includes prior section summaries in the next section lead prompt', () => {
       insertLoop('test-loop')
       insertSections('test-loop', 2)
 
       loopService.completeSection('test-loop', 0, {
         done: 'Implemented the storage layer',
-        deviations: null,
-        followUps: null,
+        deviations: 'None',
+        followUps: 'Add telemetry later',
       })
       loopService.setCurrentSectionIndex('test-loop', 1)
 
       const state = loopService.getActiveState('test-loop')!
-      const prompt = loopService.buildSectionInitialPrompt(state)
+      const prompt = loopService.buildLeadPrompt(state)
 
-      expect(prompt).toContain("Prior Sections' Summaries")
-      expect(prompt).toContain('Implemented the storage layer')
-    })
-  })
-
-  describe('incrementSectionAttempts', () => {
-    test('increments attempt counter', () => {
-      insertLoop('test-loop')
-      insertSections('test-loop', 1)
-
-      expect(sectionPlansRepo.get(projectId, 'test-loop', 0)?.attempts).toBe(0)
-
-      loopService.incrementSectionAttempts('test-loop', 0)
-      expect(sectionPlansRepo.get(projectId, 'test-loop', 0)?.attempts).toBe(1)
-
-      loopService.incrementSectionAttempts('test-loop', 0)
-      expect(sectionPlansRepo.get(projectId, 'test-loop', 0)?.attempts).toBe(2)
-    })
-
-    test('does not change the current section index', () => {
-      insertLoop('test-loop')
-      insertSections('test-loop', 3)
-      sectionPlansRepo.setStatus(projectId, 'test-loop', 0, 'completed')
-      sectionPlansRepo.setStatus(projectId, 'test-loop', 1, 'in_progress')
-      loopsRepo.setCurrentSectionIndex(projectId, 'test-loop', 1)
-
-      loopService.incrementSectionAttempts('test-loop', 1)
-
-      const state = loopService.getActiveState('test-loop')!
-      expect(state.currentSectionIndex).toBe(1)
-      expect(state.totalSections).toBe(3)
-    })
-
-    test('incrementing a non-existent section does not touch existing sections', () => {
-      insertLoop('test-loop')
-      insertSections('test-loop', 1)
-
-      loopService.incrementSectionAttempts('test-loop', 5)
-
-      expect(sectionPlansRepo.get(projectId, 'test-loop', 0)!.attempts).toBe(0)
-    })
-  })
-
-  describe('resetSectionForRewind', () => {
-    test('resets section to in_progress with cleared summaries', () => {
-      insertLoop('test-loop')
-      insertSections('test-loop', 1)
-      sectionPlansRepo.setSummary(projectId, 'test-loop', 0, { done: 'old done', deviations: 'old dev', followUps: 'old follow' })
-      sectionPlansRepo.setCompletedAt(projectId, 'test-loop', 0, Date.now())
-
-      loopService.resetSectionForRewind('test-loop', 0)
-
-      const section = sectionPlansRepo.get(projectId, 'test-loop', 0)
-      expect(section).not.toBeNull()
-      expect(section!.status).toBe('in_progress')
-      expect(section!.attempts).toBe(0)
-      expect(section!.summaryDone).toBeNull()
-      expect(section!.summaryDeviations).toBeNull()
-      expect(section!.summaryFollowUps).toBeNull()
-      expect(section!.completedAt).toBeNull()
-    })
-
-    test('resetting a non-existent section leaves existing sections unchanged', () => {
-      insertLoop('test-loop')
-      insertSections('test-loop', 1)
-
-      loopService.resetSectionForRewind('test-loop', 5)
-
-      expect(sectionPlansRepo.get(projectId, 'test-loop', 0)!.status).toBe('pending')
+      expect(prompt).toContain('[Loop section 2/2 | iteration 1/10]')
+      expect(prompt).toContain('## Finished sections')
+      expect(prompt).toContain('### Section 1: Section 1')
+      expect(prompt).toContain('Done:\nImplemented the storage layer')
+      expect(prompt).toContain('Deviations:\nNone')
+      expect(prompt).toContain('Follow-ups:\nAdd telemetry later')
     })
   })
 
@@ -271,104 +208,107 @@ describe('LoopService section management', () => {
     })
   })
 
-  describe('isLastOpenSection', () => {
-    test('is true when every other section is completed', () => {
+  describe('isCurrentSectionOpen', () => {
+    test('is true while the current section is pending or in_progress', () => {
+      insertLoop('test-loop')
+      insertSections('test-loop', 2)
+
+      expect(loopService.isCurrentSectionOpen(loopService.getActiveState('test-loop')!)).toBe(true)
+
+      sectionPlansRepo.setStatus(projectId, 'test-loop', 0, 'in_progress')
+      expect(loopService.isCurrentSectionOpen(loopService.getActiveState('test-loop')!)).toBe(true)
+    })
+
+    test('is false when the current section is completed', () => {
       insertLoop('test-loop')
       insertSections('test-loop', 2)
       sectionPlansRepo.setStatus(projectId, 'test-loop', 0, 'completed')
-      sectionPlansRepo.setStatus(projectId, 'test-loop', 1, 'in_progress')
+      loopsRepo.setCurrentSectionIndex(projectId, 'test-loop', 1)
+      sectionPlansRepo.setStatus(projectId, 'test-loop', 1, 'completed')
+
+      const state = loopService.getActiveState('test-loop')!
+      expect(loopService.isCurrentSectionOpen(state)).toBe(false)
+    })
+
+    test('is false for a non-sectioned loop or when the section row is missing', () => {
+      insertLoop('no-sections')
+      loopsRepo.setTotalSections(projectId, 'no-sections', 0)
+      expect(loopService.isCurrentSectionOpen(loopService.getActiveState('no-sections')!)).toBe(false)
+
+      insertLoop('missing-row')
+      loopsRepo.setTotalSections(projectId, 'missing-row', 2)
+      expect(loopService.isCurrentSectionOpen(loopService.getActiveState('missing-row')!)).toBe(false)
+    })
+  })
+
+  describe('getRequiredChecks', () => {
+    test('returns the checks from the current section plan for a sectioned loop', () => {
+      insertLoop('test-loop')
+      sectionPlansRepo.bulkInsert({
+        projectId,
+        loopName: 'test-loop',
+        sections: [
+          { index: 0, title: 'First', content: '### Verification\n- `pnpm typecheck`' },
+          { index: 1, title: 'Second', content: '### Verification\n- `pnpm test`\n- `pnpm run build`' },
+        ],
+      })
+      loopsRepo.setTotalSections(projectId, 'test-loop', 2)
       loopsRepo.setCurrentSectionIndex(projectId, 'test-loop', 1)
 
       const state = loopService.getActiveState('test-loop')!
-      expect(loopService.isLastOpenSection(state)).toBe(true)
+      expect(loopService.getRequiredChecks(state)).toEqual(['pnpm test', 'pnpm run build'])
     })
 
-    test('is false while another section is still open', () => {
-      insertLoop('test-loop')
-      insertSections('test-loop', 2)
-      sectionPlansRepo.setStatus(projectId, 'test-loop', 0, 'in_progress')
-
-      const state = loopService.getActiveState('test-loop')!
-      expect(loopService.isLastOpenSection(state)).toBe(false)
-    })
-
-    test('is true for an earlier index after a rewind', () => {
-      insertLoop('test-loop')
-      insertSections('test-loop', 3)
-      sectionPlansRepo.setStatus(projectId, 'test-loop', 0, 'in_progress')
-      sectionPlansRepo.setStatus(projectId, 'test-loop', 1, 'completed')
-      sectionPlansRepo.setStatus(projectId, 'test-loop', 2, 'completed')
-      loopsRepo.setCurrentSectionIndex(projectId, 'test-loop', 0)
-
-      const state = loopService.getActiveState('test-loop')!
-      expect(loopService.isLastOpenSection(state)).toBe(true)
-    })
-
-    test('is false for a non-sectioned loop', () => {
+    test('returns the checks from the whole plan for a non-sectioned loop', () => {
       insertLoop('no-sections')
       loopsRepo.setTotalSections(projectId, 'no-sections', 0)
+      plansRepo.writeForLoop(projectId, 'no-sections', '# Plan\n### Verification\n- `pnpm test`\n- `pnpm lint`')
 
       const state = loopService.getActiveState('no-sections')!
-      expect(loopService.isLastOpenSection(state)).toBe(false)
+      expect(loopService.getRequiredChecks(state)).toEqual(['pnpm test', 'pnpm lint'])
+    })
+
+    test('returns an empty list when the plan or section is missing', () => {
+      insertLoop('no-sections')
+      loopsRepo.setTotalSections(projectId, 'no-sections', 0)
+      expect(loopService.getRequiredChecks(loopService.getActiveState('no-sections')!)).toEqual([])
+
+      insertLoop('missing-row')
+      loopsRepo.setTotalSections(projectId, 'missing-row', 2)
+      expect(loopService.getRequiredChecks(loopService.getActiveState('missing-row')!)).toEqual([])
     })
   })
 
-  describe('buildAuditPrompt routing', () => {
-    test('uses section audit prompt for sectioned loops', () => {
+  describe('buildReviewPrompt routing', () => {
+    test('uses the section plans block for a sectioned first review', () => {
       insertLoop('test-loop')
       insertSections('test-loop', 3)
 
       const state = loopService.getActiveState('test-loop')!
-      const prompt = loopService.buildAuditPrompt(state)
+      const prompt = loopService.buildReviewPrompt(state)
 
-      expect(prompt).toContain('Loop section audit 1/3')
+      expect(prompt).toContain('[Loop review of the whole branch | iteration 1/10]')
+      expect(prompt).toContain('## Section plans, as executed')
+      expect(prompt).toContain('<section index="0" title="Section 1">\nContent for section 1\n</section>')
+      expect(prompt).not.toContain('## Plan\n')
     })
 
-    test('uses legacy audit prompt for non-sectioned loops', () => {
-      // Insert a loop with no sections
-      loopsRepo.insert({
-        projectId,
-        loopName: 'no-sections',
-        status: 'running',
-        currentSessionId: 'no-sections-session',
-        worktree: false,
-        worktreeDir: tempDir,
-        worktreeBranch: null,
-        projectDir: tempDir,
-        maxIterations: 10,
-        iteration: 1,
-        auditCount: 0,
-        errorCount: 0,
-        phase: 'coding',
-        executionModel: null,
-        auditorModel: null,
-        modelFailed: false,
-        sandbox: false,
-        sandboxContainer: null,
-        startedAt: Date.now(),
-        completedAt: null,
-        terminationReason: null,
-        completionSummary: null,
-        workspaceId: null,
-        hostSessionId: null,
-        currentSectionIndex: 0,
-        totalSections: 0,
-        executionVariant: null,
-        auditorVariant: null,
-        baseCommit: null,
-        standbySessionId: null,
-      }, { lastAuditResult: null })
+    test('uses the plain plan block for a non-sectioned review', () => {
+      insertLoop('no-sections')
+      loopsRepo.setTotalSections(projectId, 'no-sections', 0)
+      plansRepo.writeForLoop(projectId, 'no-sections', '# Objective\nDo the whole thing')
 
       const state = loopService.getActiveState('no-sections')!
-      const prompt = loopService.buildAuditPrompt(state)
+      const prompt = loopService.buildReviewPrompt(state)
 
-      expect(prompt).toContain('Post-iteration')
-      expect(prompt).not.toContain('Loop section audit')
+      expect(prompt).toContain('[Loop review of the whole branch | iteration 1/10]')
+      expect(prompt).toContain('## Plan\n# Objective\nDo the whole thing')
+      expect(prompt).not.toContain('## Section plans, as executed')
     })
   })
 
-  describe('buildSectionAuditPrompt section scope', () => {
-    test('includes the section-wide blocking rule and prior section summaries', () => {
+  describe('buildReviewPrompt section summaries', () => {
+    test('includes finished section summaries and plan amendments', () => {
       insertLoop('test-loop')
       insertSections('test-loop', 2)
       sectionPlansRepo.setStatus(projectId, 'test-loop', 0, 'completed')
@@ -378,13 +318,13 @@ describe('LoopService section management', () => {
       loopsRepo.setCurrentSectionIndex(projectId, 'test-loop', 1)
 
       const state = loopService.getActiveState('test-loop')!
-      const prompt = loopService.buildSectionAuditPrompt(state)
+      const prompt = loopService.buildReviewPrompt(state)
 
-      expect(prompt).toContain('Loop section audit 2/2')
-      expect(prompt).toContain('Section 1: Section 1')
-      expect(prompt).toContain('Feature A implemented')
-      expect(prompt).toContain('This section is clean only when this section, every section it depends on (directly or through other sections), and the cross-section findings are free of outstanding bugs')
-      expect(prompt).not.toContain('Last open section:')
+      expect(prompt).toContain('## Finished sections')
+      expect(prompt).toContain('### Section 1: Section 1')
+      expect(prompt).toContain('Done:\nFeature A implemented')
+      expect(prompt).toContain('## What to decide')
+      expect(prompt).toContain('## Finish with a handoff')
     })
   })
 
@@ -558,85 +498,6 @@ describe('LoopService section management', () => {
     })
   })
 
-  describe('getSectionScope', () => {
-    function scopeIndexes(scope: ReturnType<typeof loopService.getSectionScope>): number[] {
-      if (scope.kind === 'all') return [-1]
-      return [...scope.indexes].sort((a, b) => a - b)
-    }
-
-    function seedDiamond(loopName: string) {
-      insertLoop(loopName)
-      insertGraphSections(loopName, [
-        { id: 'a', after: [] },
-        { id: 'b', after: ['a'] },
-        { id: 'c', after: ['a'] },
-        { id: 'd', after: ['b', 'c'] },
-      ])
-      sectionPlansRepo.setStatus(projectId, loopName, 0, 'completed')
-      sectionPlansRepo.setStatus(projectId, loopName, 1, 'completed')
-      sectionPlansRepo.setStatus(projectId, loopName, 2, 'in_progress')
-      loopsRepo.setCurrentSectionIndex(projectId, loopName, 2)
-    }
-
-    test('includes the current section and its transitive dependencies', () => {
-      insertLoop('chain-scope')
-      insertGraphSections('chain-scope', [
-        { id: 'a', after: [] },
-        { id: 'b', after: ['a'] },
-        { id: 'c', after: ['b'] },
-      ])
-      sectionPlansRepo.setStatus(projectId, 'chain-scope', 0, 'completed')
-      sectionPlansRepo.setStatus(projectId, 'chain-scope', 1, 'in_progress')
-      loopsRepo.setCurrentSectionIndex(projectId, 'chain-scope', 1)
-
-      const state = loopService.getActiveState('chain-scope')!
-      expect(scopeIndexes(loopService.getSectionScope(state))).toEqual([0, 1])
-    })
-
-    test('scopes out a sibling section in a diamond', () => {
-      seedDiamond('diamond-scope')
-      const state = loopService.getActiveState('diamond-scope')!
-
-      expect(scopeIndexes(loopService.getSectionScope(state))).toEqual([0, 2])
-    })
-
-    test('a sibling bug does not block while auditing a dependency-scoped section', () => {
-      seedDiamond('diamond-blocking')
-      reviewFindingsRepo.write({ projectId, loopName: 'diamond-blocking', file: 'src/a.ts', line: 1, severity: 'bug', description: 'A bug', sectionIndex: 0 })
-      reviewFindingsRepo.write({ projectId, loopName: 'diamond-blocking', file: 'src/b.ts', line: 2, severity: 'bug', description: 'B bug', sectionIndex: 1 })
-
-      const state = loopService.getActiveState('diamond-blocking')!
-      expect(loopService.getBlockingBugFindings(state).map(f => f.sectionIndex)).toEqual([0])
-    })
-
-    test('the last open section blocks on every finding', () => {
-      insertLoop('last-open-scope')
-      insertGraphSections('last-open-scope', [
-        { id: 'a', after: [] },
-        { id: 'b', after: ['a'] },
-        { id: 'c', after: ['a'] },
-        { id: 'd', after: ['b', 'c'] },
-      ])
-      sectionPlansRepo.setStatus(projectId, 'last-open-scope', 0, 'completed')
-      sectionPlansRepo.setStatus(projectId, 'last-open-scope', 1, 'completed')
-      sectionPlansRepo.setStatus(projectId, 'last-open-scope', 2, 'completed')
-      sectionPlansRepo.setStatus(projectId, 'last-open-scope', 3, 'in_progress')
-      loopsRepo.setCurrentSectionIndex(projectId, 'last-open-scope', 3)
-      reviewFindingsRepo.write({ projectId, loopName: 'last-open-scope', file: 'src/b.ts', line: 2, severity: 'bug', description: 'B bug', sectionIndex: 1 })
-
-      const state = loopService.getActiveState('last-open-scope')!
-      expect(loopService.getSectionScope(state).kind).toBe('all')
-      expect(loopService.getBlockingBugFindings(state)).toHaveLength(1)
-    })
-
-    test('falls back to the current and earlier indexes without rows', () => {
-      insertLoop('no-rows-scope')
-      loopsRepo.setCurrentSectionIndex(projectId, 'no-rows-scope', 2)
-
-      const state = loopService.getActiveState('no-rows-scope')!
-      expect(scopeIndexes(loopService.getSectionScope(state))).toEqual([0, 1, 2])
-    })
-  })
 })
 
 describe('section-read tool contract', () => {

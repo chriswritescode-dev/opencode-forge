@@ -1,5 +1,5 @@
 import type { Plugin } from '@opencode/plugin'
-import { LOOP_PHASE_TOOL_NAMES } from '../constants/loop'
+import { LOOP_CHECK_TOOL_NAME, LOOP_PHASE_TOOL_NAMES } from '../constants/loop'
 import { canonicalizePath } from '../sandbox/path'
 import { TEAM_TOOL_NAMES } from '../services/team-board'
 import { createToolManifest } from '../tools'
@@ -48,7 +48,7 @@ function formatIssues(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; 
 }
 
 function toolOptions(name: string) {
-  if (LOOP_PHASE_TOOL_NAMES.some((phaseName) => phaseName === name)) return { codemode: false as const }
+  if (name === LOOP_CHECK_TOOL_NAME || LOOP_PHASE_TOOL_NAMES.some((phaseName) => phaseName === name)) return { codemode: false as const }
   if (TEAM_TOOL_NAMES.some((teamTool) => teamTool === name)) return { codemode: true as const }
   return { codemode: { pinned: true } }
 }

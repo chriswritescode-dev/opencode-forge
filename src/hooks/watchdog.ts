@@ -2,7 +2,7 @@ import { z } from 'zod'
 import type { SessionStatus } from '../client/port'
 import type { LoopService, LoopState, TerminationReason } from '../loop'
 import { classifyProviderLimit } from '../loop/provider-limit'
-import { isAuditorPhase } from '../utils/loop-helpers'
+import { usesAuditorModel } from '../utils/loop-helpers'
 import type { Logger } from '../types'
 import type { ForgeClient } from '../client/port'
 import type { ActiveToolCall, PendingBackgroundWork } from '../loop/idle-gate'
@@ -254,7 +254,7 @@ export function createLoopWatchdog(input: {
             if (limitReason) {
               const freshState = input.loopService.getActiveState(loopName)
               if (!freshState?.active) return
-              if (input.handleAuditorProviderLimit && isAuditorPhase(freshState.phase)) {
+              if (input.handleAuditorProviderLimit && usesAuditorModel(freshState.phase)) {
                 const absorbed = await input.handleAuditorProviderLimit(loopName, limitReason)
                 if (absorbed) {
                   resetActivity(loopName, 'status:retry')

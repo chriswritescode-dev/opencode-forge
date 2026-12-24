@@ -42,8 +42,19 @@ const MODE_API = {
 const MODE_DESCRIPTIONS = {
   'New session': 'Create a new session and send the plan to the code agent',
   'Execute here': 'Execute the plan in the current session using the code agent',
-  Loop: 'Run an iterative coding/auditing loop in an isolated git worktree, using the loop settings above',
+  Loop: 'Run the plan section by section in an isolated git worktree, then review the whole branch, using the loop settings above',
 } satisfies Record<PlanExecutionLabel, string>
+
+const ROLE_DESCRIPTIONS = {
+  execution: {
+    agent: 'Leads each section of a loop; runs the plan in the other modes',
+    model: 'Writes the code: the minions of a loop, the code agent in the other modes',
+  },
+  auditor: {
+    agent: 'Reviews the whole branch of a loop',
+    model: 'Leads each section of a loop and reviews the whole branch',
+  },
+} satisfies Record<ModelRole, { agent: string; model: string }>
 
 export function formatExecutePlanToast(result: { loopName?: string }): string {
   return result.loopName ? `Loop started: ${result.loopName}` : 'Plan execution started'
@@ -391,8 +402,8 @@ export function ExecutePlanPanel(props: ExecutePlanPanelProps) {
     const agent = role === 'execution' ? executionAgent() : auditorAgent()
     const defaultAgent = role === 'execution' ? defaultExecutionAgent() : defaultAuditorAgent()
     return [
-      { name: `${label} agent: ${agent || `${defaultAgent} (default)`}`, description: 'Press enter to change', value: `agent:${role}` },
-      { name: `${label} model: ${getModelDisplayLabel(modelOf(role), models(), openCodeDefaultModel())}`, description: 'Press enter to change', value: `model:${role}` },
+      { name: `${label} agent: ${agent || `${defaultAgent} (default)`}`, description: ROLE_DESCRIPTIONS[role].agent, value: `agent:${role}` },
+      { name: `${label} model: ${getModelDisplayLabel(modelOf(role), models(), openCodeDefaultModel())}`, description: ROLE_DESCRIPTIONS[role].model, value: `model:${role}` },
       { name: `${label} variant: ${getVariantDisplayLabel(variantOf(role), modelInfoFor(modelOf(role)))}`, description: 'Press enter to change', value: `variant:${role}` },
     ]
   })

@@ -8,7 +8,7 @@ const nonBlankString = z.string().refine((value) => value.trim().length > 0, { e
 
 export function createPlanAdjustTool(ctx: ToolContext): ToolDefinition {
   return tool({
-    description: 'Adjust the active loop plan during a section audit. Only callable by the loop auditor. Revises the executable section instructions — the section currently being audited (currentSection) and/or the pending suffix (sections). The stored master plan row is unchanged, so the master objective and top-level Verification remain authoritative. Amendments are logged; the tool does not semantically validate the adjusted instructions.',
+    description: 'Adjust the active loop plan while the lead is working on a section. Only callable by the current lead session. Revises the executable section instructions — the section it is working on (currentSection) and/or the pending suffix (sections). The stored master plan row is unchanged, so the master objective and top-level Verification remain authoritative. Amendments are logged; the tool does not semantically validate the adjusted instructions.',
     args: {
       sections: z.array(z.object({
         title: nonBlankString,
@@ -25,8 +25,8 @@ export function createPlanAdjustTool(ctx: ToolContext): ToolDefinition {
       currentSection: z.object({
         title: nonBlankString,
         content: nonBlankString,
-      }).optional().describe('Revised plan for the section currently under audit, edited in place (its progress is preserved). If the revision requires code, write severity: bug findings in the same audit so it is re-coded. Revisions must not weaken acceptance criteria or verification merely to obtain a clean audit.'),
-      rationale: z.string().min(1).describe('Why the plan needs adjustment. Revisions must not weaken acceptance criteria or verification merely to obtain a clean audit.'),
+      }).optional().describe('Revised plan for the section the lead is working on, edited in place (its progress is preserved). Revisions must not weaken acceptance criteria or verification to make a section pass.'),
+      rationale: z.string().min(1).describe('Why the plan needs adjustment. Revisions must not weaken acceptance criteria or verification to make a section pass.'),
     },
     execute: async (args, toolCtx) => {
       const loop = ctx.loop
@@ -43,7 +43,7 @@ export function createPlanAdjustTool(ctx: ToolContext): ToolDefinition {
         confirmRemoveIds: args.confirmRemoveIds,
         currentSection: args.currentSection,
         rationale: args.rationale,
-        auditorSessionId: sessionId,
+        sessionId,
       })
 
       if (!result.ok) {

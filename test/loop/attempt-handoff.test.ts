@@ -76,7 +76,7 @@ async function busyTick(loop: Loop, sessionId: string): Promise<void> {
   await loop.tick({ type: 'session.status', properties: { status: { type: 'busy' }, sessionID: sessionId } })
 }
 
-function promptsTo(calls: RecordedCall[], sessionId: string, agent?: 'code-loop' | 'auditor-loop'): string[] {
+function promptsTo(calls: RecordedCall[], sessionId: string, agent?: 'lead-loop' | 'auditor-loop'): string[] {
   return calls
     .filter(c => c.method === 'session.promptAsync'
       && (c.params as { sessionID?: string })?.sessionID === sessionId
@@ -266,8 +266,8 @@ describe('durable attempt handoff', () => {
 
       const firstAuditPrompt = auditorPrompts(harness.calls).at(-1)!
       expect(firstAuditPrompt).toContain('chose the append-only ledger approach')
-      expect(firstAuditPrompt).toContain('Audit attempt history (scope: plan)')
-      expect(firstAuditPrompt).toContain('No usable snapshot delta on the latest attempt')
+      expect(firstAuditPrompt).toContain('## Review history')
+      expect(firstAuditPrompt).toContain('No usable change record since an earlier review')
       expect(firstAuditPrompt).toContain(FIRST_AUDIT_FALLBACK)
 
       harness.messagesBySession.set(auditSessionId, [
@@ -293,15 +293,16 @@ describe('durable attempt handoff', () => {
 
       const afterAudit = harness.service.getActiveState(loopName)!
       expect(afterAudit.phase).toBe('coding')
-      // The dirty audit resumes the coder session kept as standby for this section.
+      expect(afterAudit.iteration).toBe(2)
       const coderBId = afterAudit.sessionId
-      expect(coderBId).toBe('coder-a')
-      expect(afterAudit.standbySessionId).toBe(auditSessionId)
+      expect(coderBId).not.toBe('coder-a')
+      expect(coderBId).not.toBe(auditSessionId)
 
-      const continuationPrompt = promptsTo(harness.calls, coderBId, 'code-loop').at(-1)!
-      expect(continuationPrompt).toContain('(follow-up)')
-      expect(continuationPrompt).toContain('Retry handler drops the second event')
-      expect(continuationPrompt).not.toContain('Coder decisions from latest attempt 1')
+      const fixPrompt = promptsTo(harness.calls, coderBId, 'lead-loop').at(-1)!
+      expect(fixPrompt).toContain('[Loop fix round | iteration 2/5]')
+      expect(fixPrompt).toContain('Retry handler drops the second event')
+      expect(fixPrompt).toContain('## Review history')
+      expect(fixPrompt).toContain('chose the append-only ledger approach')
     })
 
     test('subsequent code pass records the exact snapshot delta and the audit prompt carries latest notes and prior hypotheses', async () => {
@@ -333,14 +334,13 @@ describe('durable attempt handoff', () => {
 
       const auditState = harness.service.getActiveState(loopName)!
       expect(auditState.phase).toBe('auditing')
-      // The same audit session is reused across attempts, so attempt 2 carries the
-      // same auditor session id as attempt 1.
-      expect(auditState.sessionId).toBe(auditSessionId)
+      expect(auditState.sessionId).not.toBe(auditSessionId)
+      expect(auditState.sessionId).not.toBe(coderBId)
       expect(row2.auditorSessionId).toBe(auditState.sessionId)
 
       const secondAuditPrompt = auditorPrompts(harness.calls).at(-1)!
       expect(secondAuditPrompt).toContain('second pass guards replay idempotency')
-      expect(secondAuditPrompt).toContain('Prior attempted coder decisions')
+      expect(secondAuditPrompt).toContain('### Earlier lead reports (excerpts)')
       expect(secondAuditPrompt).toContain('chose the append-only ledger approach')
       expect(secondAuditPrompt).toContain(`git diff --no-ext-diff --no-textconv ${COMMIT_A} ${COMMIT_B} --`)
     })
@@ -598,7 +598,7 @@ describe('durable attempt handoff', () => {
       expect(harness.service.getAttemptHistory(loopName)).toHaveLength(0)
       expect(auditorPrompts(harness.calls)).toHaveLength(0)
 
-      const codePrompts = promptsTo(harness.calls, 'nudge-coder', 'code-loop')
+      const codePrompts = promptsTo(harness.calls, 'nudge-coder', 'lead-loop')
       expect(codePrompts).toHaveLength(1)
       expect(codePrompts[0]).toContain('You ended your turn without calling `loop-handoff`.')
     })
@@ -614,7 +614,7 @@ describe('durable attempt handoff', () => {
 
       for (let attempt = 1; attempt <= 3; attempt++) {
         await idleTick(harness.loop, 'exhausted-coder')
-        expect(promptsTo(harness.calls, 'exhausted-coder', 'code-loop')).toHaveLength(attempt)
+        expect(promptsTo(harness.calls, 'exhausted-coder', 'lead-loop')).toHaveLength(attempt)
         await busyTick(harness.loop, 'exhausted-coder')
       }
 
@@ -624,31 +624,7 @@ describe('durable attempt handoff', () => {
       expect(finished.active).toBe(false)
       expect(finished.status).toBe('errored')
       expect(finished.terminationReason).toBe('handoff_missing')
-      expect(promptsTo(harness.calls, 'exhausted-coder', 'code-loop')).toHaveLength(3)
-    })
-
-    test('a detected assistant error rotates to audit without a handoff nudge', async () => {
-      const loopName = 'handoff-assistant-error'
-      const harness = createRuntimeHarness({})
-
-      harness.service.setState(loopName, makeLoopState({ ...STATE_DEFAULTS, loopName, sessionId: 'error-coder' }))
-      harness.messagesBySession.set('error-coder', [
-        {
-          info: { id: 'msg-e1', role: 'assistant', finish: 'stop', error: { name: 'UnknownError', data: { message: 'harness crashed' } } },
-          parts: [],
-        },
-      ])
-      await idleTick(harness.loop, 'error-coder')
-
-      const state = harness.service.getActiveState(loopName)!
-      expect(state.active).toBe(true)
-      expect(state.phase).toBe('auditing')
-
-      const rows = harness.service.getAttemptHistory(loopName, 'plan')
-      expect(rows).toHaveLength(1)
-      expect(rows[0].coderDecisions).toBeNull()
-
-      expect(promptsTo(harness.calls, 'error-coder', 'code-loop').some(prompt => prompt.includes('loop-handoff'))).toBe(false)
+      expect(promptsTo(harness.calls, 'exhausted-coder', 'lead-loop')).toHaveLength(3)
     })
 
     test('a second idle after an applied coder handoff does not run the audit again', async () => {
@@ -727,11 +703,16 @@ describe('durable attempt handoff', () => {
 
       const state = harness.service.getActiveState(loopName)!
       expect(state.active).toBe(true)
-      expect(state.phase).toBe('coding')
+      expect(state.phase).toBe('auditing')
+      expect(state.sessionId).not.toBe('audit-error')
       expect(promptsTo(harness.calls, 'audit-error', 'auditor-loop').some(prompt => prompt.includes('You ended your turn without calling `loop-handoff`.'))).toBe(false)
 
       const rows = loopTransitionsRepo.listForLoop(PROJECT_ID, loopName)
-      expect(rows.some(row => row.eventType === 'audit-error' && row.fromPhase === 'auditing' && row.toPhase === 'coding')).toBe(true)
+      expect(rows.some(row => row.eventType === 'audit-error' && row.transitionKind === 'error-recovery' && row.fromPhase === 'auditing' && row.toPhase === 'auditing')).toBe(true)
+
+      const reviewPrompts = auditorPrompts(harness.calls)
+      expect(reviewPrompts).toHaveLength(1)
+      expect(reviewPrompts[0]).toContain('[Loop review of the whole branch')
     })
 
     test('a duplicate audit idle after the applied handoff changes nothing and does not terminate the loop', async () => {
@@ -771,7 +752,7 @@ describe('durable attempt handoff', () => {
       expect(loopTransitionsRepo.listForLoop(PROJECT_ID, loopName)).toHaveLength(transitionCount)
     })
 
-    test('a clean auditor handoff with a summary stays listed as applied after the section completes', async () => {
+    test('a clean auditor handoff with notes stays listed as applied and completes the loop', async () => {
       const loopName = 'handoff-audit-clean-record'
       const harness = createRuntimeHarness({})
 
@@ -787,13 +768,12 @@ describe('durable attempt handoff', () => {
         sections: [{ index: 0, title: 'Only section', content: 'Only section content' }],
       })
       harness.service.startSection(loopName, 0)
+      harness.service.completeSection(loopName, 0, { done: '- Implemented the section', deviations: null, followUps: null })
       harness.messagesBySession.set('audit-clean', [
         assistantMessage('msg-ac1', 'Section is clean.'),
       ])
 
-      await recordAuditorHandoff(harness.loop, 'audit-clean', {
-        summary: { done: ['Implemented the section'], deviations: [], followUps: [] },
-      })
+      await recordAuditorHandoff(harness.loop, 'audit-clean', { notes: 'Reviewed the whole branch.' })
       await idleTick(harness.loop, 'audit-clean')
 
       const handoffs = harness.service.listHandoffs(loopName)
@@ -801,23 +781,25 @@ describe('durable attempt handoff', () => {
       expect(handoffs[0].role).toBe('auditor')
       expect(handoffs[0].status).toBe('applied')
       if (handoffs[0].role !== 'auditor') throw new Error('expected auditor handoff')
-      expect(handoffs[0].payload.summary?.done).toEqual(['Implemented the section'])
+      expect(handoffs[0].payload.notes).toBe('Reviewed the whole branch.')
 
-      const section = harness.service.getSectionPlan(harness.service.getAnyState(loopName)!, 0)!
+      const finalState = harness.service.getAnyState(loopName)!
+      expect(finalState.active).toBe(false)
+      expect(finalState.terminationReason).toBe('completed')
+      const section = harness.service.getSectionPlan(finalState, 0)!
       expect(section.status).toBe('completed')
     })
 
-    test('rejects a clean section handoff with empty deviations after the current section was amended, then accepts recorded deviations', async () => {
+    test('rejects a lead handoff with empty deviations after the current section was amended, then accepts recorded deviations', async () => {
       const loopName = 'handoff-amended-section'
       const harness = createRuntimeHarness({})
-      const sessionId = 'audit-amended'
+      const sessionId = 'lead-amended'
 
       harness.service.setState(loopName, makeLoopState({
         ...STATE_DEFAULTS,
         loopName,
         sessionId,
-        phase: 'auditing',
-        auditCount: 1,
+        phase: 'coding',
         totalSections: 2,
         currentSectionIndex: 0,
       }))
@@ -830,30 +812,40 @@ describe('durable attempt handoff', () => {
         ],
       })
       harness.service.startSection(loopName, 0)
-      harness.messagesBySession.set(sessionId, [assistantMessage('msg-am1', 'Section reviewed.')])
 
       const amendment = await harness.service.adjustRemainingSections(loopName, {
         currentSection: { title: 'Section one', content: 'Revised content one' },
         rationale: 'tightened the current section acceptance criteria',
-        auditorSessionId: sessionId,
+        sessionId,
       })
       expect(amendment.ok).toBe(true)
 
       const rejected = await harness.loop.recordHandoff({
         sessionId,
         tool: LOOP_HANDOFF_TOOL_NAME,
-        args: { summary: { done: ['Implemented the section'], deviations: [], followUps: [] } },
+        args: {
+          changes: [{ summary: 'Implemented the section', reason: 'Satisfies the revised acceptance criteria' }],
+          deviations: [],
+          verification: [{ command: 'pnpm typecheck', cwd: '.', outcome: 'pass' }],
+          followUps: [],
+        },
       })
       expect(rejected.ok).toBe(false)
       if (!rejected.ok) {
-        expect(rejected.error).toContain('This section was amended during audit')
-        expect(rejected.error).toContain('summary.deviations')
+        expect(rejected.error).toContain('Handoff rejected:')
+        expect(rejected.error).toContain("This section's plan was amended")
+        expect(rejected.error).toContain('deviations')
       }
 
       const accepted = await harness.loop.recordHandoff({
         sessionId,
         tool: LOOP_HANDOFF_TOOL_NAME,
-        args: { summary: { done: ['Implemented the section'], deviations: ['Amended acceptance criterion satisfied by the revised implementation'], followUps: [] } },
+        args: {
+          changes: [{ summary: 'Implemented the section', reason: 'Satisfies the revised acceptance criteria' }],
+          deviations: [{ planItem: 'Revised content one', actual: 'Amended acceptance criterion satisfied by the revised implementation', reason: 'Current section was amended' }],
+          verification: [{ command: 'pnpm typecheck', cwd: '.', outcome: 'pass' }],
+          followUps: [],
+        },
       })
       expect(accepted.ok).toBe(true)
     })
@@ -968,8 +960,8 @@ describe('durable attempt handoff', () => {
       expect(vi.mocked(deleteAuditSnapshot)).toHaveBeenCalledWith(state.worktreeDir, capturedRef, silentLogger)
     })
 
-    test('section-scoped capture stores the section scope and only that section findings as findingsBefore', async () => {
-      const loopName = 'handoff-section-scope'
+    test('capture stores the plan scope and every loop finding as findingsBefore', async () => {
+      const loopName = 'handoff-plan-scope'
       queueSnapshotCommits([COMMIT_A])
       const service = createDurableService()
       const state = makeLoopState({
@@ -1001,16 +993,16 @@ describe('durable attempt handoff', () => {
 
       expect(await service.captureAttempt(state, 'ss:key-1', null)).toBe(true)
 
-      const rows = service.getAttemptHistory(loopName, 'section:0')
+      const rows = service.getAttemptHistory(loopName, 'plan')
       expect(rows.length).toBe(1)
-      expect(rows[0].scope).toBe('section:0')
-      expect(rows[0].findingsBefore.map(f => f.file)).toEqual(['src/a.ts'])
+      expect(rows[0].scope).toBe('plan')
+      expect(rows[0].findingsBefore.map(f => f.file).sort()).toEqual(['src/a.ts', 'src/b.ts'])
       expect(rows[0].fallbackReason).toBe(FIRST_AUDIT_FALLBACK)
-      expect(service.getAttemptHistory(loopName, 'section:1')).toHaveLength(0)
+      expect(service.getAttemptHistory(loopName, 'section:0')).toHaveLength(0)
     })
 
-    test('section-scoped attempts count cross-section and earlier-section bugs toward recurrence escalation', async () => {
-      const loopName = 'handoff-section-recurrence'
+    test('attempts count every loop bug toward recurrence escalation in the lead prompt', async () => {
+      const loopName = 'handoff-plan-recurrence'
       const service = createDurableService()
       const state = makeLoopState({
         ...STATE_DEFAULTS,
@@ -1041,19 +1033,21 @@ describe('durable attempt handoff', () => {
 
       for (let iteration = 1; iteration <= 3; iteration++) {
         expect(await service.captureAttempt({ ...state, iteration }, `sr:key-${iteration}`, null)).toBe(true)
-        service.replaceSession(loopName, { newSessionId: `sr-auditor-${iteration}`, phase: 'auditing' })
+        service.replaceSession(loopName, { newSessionId: `sr-auditor-${iteration}`, phase: 'auditing', iteration })
         service.finishAttempt(service.getActiveState(loopName)!, 'dirty')
         service.replaceSession(loopName, { newSessionId: state.sessionId, phase: 'coding', iteration })
       }
 
-      const rows = service.getAttemptHistory(loopName, 'section:1')
+      const rows = service.getAttemptHistory(loopName, 'plan')
       expect(rows.length).toBe(3)
       for (const row of rows) {
         expect((row.findingsAfter ?? []).map(f => f.file).sort()).toEqual(['src/cross.ts', 'src/earlier.ts'])
       }
       const active = service.getActiveState(loopName)!
-      expect(service.hasEscalatedBugFindings(active)).toBe(true)
-      expect(service.buildCoderFollowUpPrompt(active)).toContain('recurred 3×')
+      const prompt = service.buildLeadPrompt(active)
+      expect(prompt).toContain('## Findings that keep coming back')
+      expect(prompt).toContain('`src/cross.ts:3` (3×)')
+      expect(prompt).toContain('`src/earlier.ts:4` (3×)')
     })
 
     test('attempt history and finding recurrence survive recreating the service over the same storage', async () => {
@@ -1087,8 +1081,9 @@ describe('durable attempt handoff', () => {
       const rows = serviceB.getAttemptHistory(loopName)
       expect(rows.map(r => r.coderDecisions)).toEqual(['first fix notes', 'second fix notes', 'third fix notes'])
       expect(rows.map(r => r.outcome)).toEqual(['dirty', 'dirty', 'dirty'])
-      const prompt = serviceB.buildContinuationPrompt(serviceB.getActiveState(loopName)!)
-      expect(prompt).toContain('recurred 3×')
+      const prompt = serviceB.buildLeadPrompt(serviceB.getActiveState(loopName)!)
+      expect(prompt).toContain('## Findings that keep coming back')
+      expect(prompt).toContain('`src/race.ts:9` (3×)')
       expect(prompt).toContain('third fix notes')
     })
 
@@ -1099,7 +1094,7 @@ describe('durable attempt handoff', () => {
       legacy.setState(loopName, state)
 
       expect(await legacy.captureAttempt(state, 'legacy:key-1', 'legacy decisions')).toBe(true)
-      expect(legacy.buildAuditPrompt(state)).toContain('legacy decisions')
+      expect(legacy.buildReviewPrompt(state)).toContain('legacy decisions')
       expect(legacy.getAttemptHistory(loopName)).toHaveLength(0)
     })
   })

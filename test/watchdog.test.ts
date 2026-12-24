@@ -599,7 +599,7 @@ describe('createLoopWatchdog', () => {
   })
 
   it('does not absorb provider-limit retry in a non-auditor phase', async () => {
-    const stateRef = { current: makeLoopState({ ...WATCHDOG_STATE_DEFAULTS, phase: 'coding' }) }
+    const stateRef = { current: makeLoopState({ ...WATCHDOG_STATE_DEFAULTS, phase: 'post_action' }) }
     const terminateCalls: unknown[] = []
     let fallbackCalls = 0
 

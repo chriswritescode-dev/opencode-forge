@@ -28,8 +28,6 @@ describe('createAuditSession', () => {
       client,
       loopName: 'test-loop',
       iteration: 1,
-      currentSectionIndex: 0,
-      totalSections: 0,
       worktreeDir: '/tmp/test',
       prompt: 'test prompt',
       logger,
@@ -58,8 +56,6 @@ describe('createAuditSession', () => {
       client,
       loopName: 'test-loop',
       iteration: 1,
-      currentSectionIndex: 0,
-      totalSections: 0,
       worktreeDir: '/tmp/test',
       prompt: 'test prompt',
       logger,
@@ -76,8 +72,6 @@ describe('createAuditSession', () => {
       client,
       loopName: 'test-loop',
       iteration: 2,
-      currentSectionIndex: 0,
-      totalSections: 0,
       worktreeDir: '/tmp/test',
       workspaceId: 'workspace-1',
       prompt: 'test prompt',
@@ -87,25 +81,6 @@ describe('createAuditSession', () => {
     const callArgs = (sessionCreate as any).mock.calls[0][0]
     expect(callArgs.workspaceID).toBe('workspace-1')
     expect(callArgs).not.toHaveProperty('parentID')
-  })
-
-  test('formats title with section context for sectioned loops', async () => {
-    const { client, sessionCreate } = createMockClient()
-    const logger = { log: vi.fn(), error: vi.fn() } as unknown as Logger
-
-    await createAuditSession({
-      client,
-      loopName: 'test-loop',
-      iteration: 3,
-      currentSectionIndex: 1,
-      totalSections: 4,
-      worktreeDir: '/tmp/test',
-      prompt: 'test prompt',
-      logger,
-    })
-
-    const callArgs = (sessionCreate as any).mock.calls[0][0]
-    expect(callArgs.title).toBe('audit: test-loop 2/4 #3')
   })
 })
 

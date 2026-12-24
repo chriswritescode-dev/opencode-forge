@@ -3,6 +3,7 @@ import type { PluginConfig, Logger } from '../types'
 import type { LoopService, LoopState } from '../loop'
 import { parseModelString } from './model-fallback'
 import { DEFAULT_LOOP_AUDITOR_AGENT, DEFAULT_LOOP_EXECUTION_AGENT, DEFAULT_LOOP_POST_ACTION_AGENT } from '../constants/loop'
+import type { UsageRole } from '../loop/token-usage'
 
 const fallbackModelRefSchema = z.looseObject({
   model: z.string(),
@@ -28,12 +29,17 @@ export function normalizeAgentName(value?: string | null): string | undefined {
   return trimmed ? trimmed : undefined
 }
 
+function leadAgentName(value?: string | null): string | undefined {
+  const name = normalizeAgentName(value)
+  return name && name !== DEFAULT_LOOP_POST_ACTION_AGENT ? name : undefined
+}
+
 export function resolveLoopExecutionAgent(
   config: PluginConfig,
   state?: Pick<LoopState, 'executionAgent'> | null,
 ): string {
-  return normalizeAgentName(state?.executionAgent)
-    ?? normalizeAgentName(config.loop?.executionAgent)
+  return leadAgentName(state?.executionAgent)
+    ?? leadAgentName(config.loop?.executionAgent)
     ?? DEFAULT_LOOP_EXECUTION_AGENT
 }
 
@@ -117,10 +123,6 @@ function resolveLoopModelSelection(
   state: LoopState | null | undefined,
   role: LoopModelRole,
 ): LoopModelSelection {
-  if (state?.modelFailed) {
-    return { model: undefined, source: 'default/session model (configured model previously failed)' }
-  }
-
   let candidates: Array<[string, string | undefined]>
 
   switch (role) {
@@ -168,16 +170,14 @@ export function resolveLoopAuditorChoice(
   return choice
 }
 
-export function isAuditorPhase(phase: LoopState['phase'] | undefined): boolean {
-  return phase === 'auditing'
+export function usesAuditorModel(phase: LoopState['phase'] | undefined): boolean {
+  return phase === 'coding' || phase === 'auditing'
 }
 
-export function usageRoleForPhase(phase: LoopState['phase'] | undefined): 'code' | 'auditor' {
-  return isAuditorPhase(phase) ? 'auditor' : 'code'
-}
-
-export function standbyPhaseFor(phase: LoopState['phase']): LoopState['phase'] {
-  return phase === 'auditing' ? 'coding' : 'auditing'
+export function usageRoleForPhase(phase: LoopState['phase'] | undefined): UsageRole {
+  if (phase === 'coding') return 'lead'
+  if (phase === 'auditing') return 'auditor'
+  return 'code'
 }
 
 export function resolveUsageFallbackModelLabel(
@@ -185,7 +185,7 @@ export function resolveUsageFallbackModelLabel(
   state: LoopState,
   phase: LoopState['phase'],
 ): string | undefined {
-  if (isAuditorPhase(phase)) {
+  if (usesAuditorModel(phase)) {
     const choice = auditorModelChoiceAt(buildAuditorModelChain(config, state), state.auditorFallbackIndex ?? 0)
     if (choice.model) {
       return `${choice.model.providerID}/${choice.model.modelID}`

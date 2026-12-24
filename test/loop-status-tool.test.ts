@@ -8,7 +8,7 @@ import { createLoopSessionUsageRepo } from '../src/storage/repos/loop-session-us
 import { createLoopTools } from '../src/tools/loop'
 import { createLogger } from '../src/utils/logger'
 import { createLoopEventHandler } from '../src/hooks/loop'
-import { buildLoopPermissionRuleset, resolveLoopPermissionOptions } from '../src/constants/loop'
+import { buildPermissionRulesetForPhase, resolveLoopPermissionOptions } from '../src/constants/loop'
 import { Database } from 'bun:sqlite'
 import { createTestDb } from './helpers/test-db'
 import { createFakeForgeClient } from './helpers/fake-client'
@@ -408,7 +408,7 @@ describe('loop-status tool restart path', () => {
       call[0]?.permission !== undefined
     )
     expect(callWithPermission).toBeDefined()
-    expect(callWithPermission![0].permission).toEqual(buildLoopPermissionRuleset(resolveLoopPermissionOptions(undefined)))
+    expect(callWithPermission![0].permission).toEqual(buildPermissionRulesetForPhase('coding', resolveLoopPermissionOptions(undefined)))
   })
 
   test('auditor model label clamps persisted fallback index to the chain', async () => {
@@ -1796,9 +1796,10 @@ describe('loop-status restartability display', () => {
     } as any)
 
     const activeResult = await tools['loop-status'].execute({ name: loopName }, { sessionID: 'test-session' } as any)
-    expect(activeResult).toContain('Agent: custom-coder')
-    expect(activeResult).toContain('Auditor agent: custom-auditor')
-    expect(activeResult).not.toContain('Agent: code-loop')
+    expect(activeResult).toContain('Lead agent: custom-coder')
+    expect(activeResult).toContain('Reviewer agent: custom-auditor')
+    expect(activeResult).not.toContain('Lead agent: lead-loop')
+    expect(activeResult).not.toContain('Reviewer agent: auditor-loop')
 
     loopService.setState(
       'inactive-custom-agents-loop',
@@ -1822,9 +1823,10 @@ describe('loop-status restartability display', () => {
     )
 
     const inactiveResult = await tools['loop-status'].execute({ name: 'inactive-custom-agents-loop' }, { sessionID: 'test-session' } as any)
-    expect(inactiveResult).toContain('Agent: custom-coder')
-    expect(inactiveResult).toContain('Auditor agent: custom-auditor')
-    expect(inactiveResult).not.toContain('Agent: code-loop')
+    expect(inactiveResult).toContain('Lead agent: custom-coder')
+    expect(inactiveResult).toContain('Reviewer agent: custom-auditor')
+    expect(inactiveResult).not.toContain('Lead agent: lead-loop')
+    expect(inactiveResult).not.toContain('Reviewer agent: auditor-loop')
   })
 })
 

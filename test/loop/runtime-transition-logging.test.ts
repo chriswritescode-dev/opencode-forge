@@ -77,8 +77,8 @@ describe('Runtime transition logging', () => {
     return loopTransitionsRepo.listForLoop(projectId, loopName)
   }
 
-  describe('Bug 2a: rewind completion produces exactly one terminal row', () => {
-    test('rewind-all-completed clean audit completes the loop with one terminate row', async () => {
+  describe('Bug 2a: clean audit completion produces exactly one terminal row', () => {
+    test('clean whole-branch audit completes the loop with one terminate row', async () => {
       const state = makeLoopState({
         ...STATE_DEFAULTS,
         loopName,
@@ -105,9 +105,7 @@ describe('Runtime transition logging', () => {
         )
       }
 
-      await recordAuditorHandoff(loopInstance, 'audit-sess', {
-        summary: { done: ['completed section 1 cleanly'], deviations: [], followUps: [] },
-      })
+      await recordAuditorHandoff(loopInstance, 'audit-sess')
 
       await tickIdle(loopInstance, 'audit-sess')
 
@@ -123,7 +121,7 @@ describe('Runtime transition logging', () => {
   })
 
   describe('Bug 2b: audit-error continuation records the recovery row', () => {
-    test('audit-error branch in runAuditingPhase logs auditing → coding error-recovery row', async () => {
+    test('audit-error branch in runAuditingPhase starts a fresh review and logs auditing → auditing error-recovery row', async () => {
       const state = makeLoopState({
         ...STATE_DEFAULTS,
         loopName,
@@ -158,12 +156,15 @@ describe('Runtime transition logging', () => {
       expect(rows[0].eventType).toBe('audit-error')
       expect(rows[0].transitionKind).toBe('error-recovery')
       expect(rows[0].fromPhase).toBe('auditing')
-      expect(rows[0].toPhase).toBe('coding')
+      expect(rows[0].toPhase).toBe('auditing')
+      const afterState = loopInstance.service.getActiveState(loopName)!
+      expect(afterState.phase).toBe('auditing')
+      expect(afterState.sessionId).not.toBe('audit-sess')
     })
   })
 
   describe('Bug 2c: session-error recovery logs the recovery row', () => {
-    test('auditing session.error event rolls back to coding and logs the recovery row', async () => {
+    test('auditing session.error event starts a fresh review and logs the recovery row', async () => {
       const state = makeLoopState({
         ...STATE_DEFAULTS,
         loopName,
@@ -191,7 +192,10 @@ describe('Runtime transition logging', () => {
       expect(rows[0].eventType).toBe('audit-session-error')
       expect(rows[0].transitionKind).toBe('error-recovery')
       expect(rows[0].fromPhase).toBe('auditing')
-      expect(rows[0].toPhase).toBe('coding')
+      expect(rows[0].toPhase).toBe('auditing')
+      const afterState = loopInstance.service.getActiveState(loopName)!
+      expect(afterState.phase).toBe('auditing')
+      expect(afterState.sessionId).not.toBe('audit-sess')
     })
   })
 
@@ -287,10 +291,10 @@ describe('Runtime transition logging', () => {
       expect(rows[0].eventType).toBe('audit-error')
       expect(rows[0].transitionKind).toBe('error-recovery')
       expect(rows[0].fromPhase).toBe('auditing')
-      expect(rows[0].toPhase).toBe('coding')
+      expect(rows[0].toPhase).toBe('auditing')
       expect(rows[1].eventType).toBe('provider_limit')
       expect(rows[1].transitionKind).toBe('terminate')
-      expect(rows[1].fromPhase).toBe('coding')
+      expect(rows[1].fromPhase).toBe('auditing')
       expect(rows[1].toPhase).toBeNull()
       // Strict id ordering: recovery row was inserted before the terminate row.
       expect(rows[0].id).toBeLessThan(rows[1].id)
@@ -527,21 +531,16 @@ describe('Runtime transition logging', () => {
 
       const rows = getRows()
       expect(rows).toHaveLength(2)
-      // Chronological order: rotate row first, terminal row second.
       expect(rows[0].eventType).toBe('audit-error')
       expect(rows[0].transitionKind).toBe('error-recovery')
       expect(rows[0].fromPhase).toBe('auditing')
-      expect(rows[0].toPhase).toBe('coding')
+      expect(rows[0].toPhase).toBe('auditing')
       expect(rows[1].eventType).toBe('user_aborted')
       expect(rows[1].transitionKind).toBe('terminate')
       expect(rows[1].toPhase).toBeNull()
-      // Terminal fromPhase matches the persisted post-rotation phase, not the
-      // stale caller-supplied phase (`auditing`).
-      expect(rows[1].fromPhase).toBe('coding')
-      // The persisted loops row's phase is `coding` — terminal fromPhase
-      // matches it exactly.
+      expect(rows[1].fromPhase).toBe('auditing')
       const persisted = loopInstance.service.getAnyState(loopName)!
-      expect(persisted.phase).toBe('coding')
+      expect(persisted.phase).toBe('auditing')
       expect(rows[1].fromPhase).toBe(persisted.phase)
       // Strict id ordering: rotate row precedes the terminal row chronologically.
       expect(rows[0].id).toBeLessThan(rows[1].id)
@@ -769,28 +768,21 @@ describe('Runtime transition logging', () => {
 
       const rows = getRows()
       expect(rows).toHaveLength(2)
-      // Chronological order: rotate row first, shutdown row second.
       expect(rows[0].eventType).toBe('audit-error')
       expect(rows[0].transitionKind).toBe('error-recovery')
       expect(rows[0].fromPhase).toBe('auditing')
-      expect(rows[0].toPhase).toBe('coding')
+      expect(rows[0].toPhase).toBe('auditing')
       expect(rows[1].eventType).toBe('shutdown')
       expect(rows[1].transitionKind).toBe('terminate')
       expect(rows[1].toPhase).toBeNull()
       expect(rows[1].status).toBe('cancelled')
       expect(rows[1].reason).toBe('shutdown')
-      // The shutdown row's fromPhase matches the authoritative post-rotation
-      // phase (coding), proving terminateAll re-read state under the lock
-      // rather than using the pre-rotation snapshot phase (`auditing`).
-      expect(rows[1].fromPhase).toBe('coding')
-      // Strict id ordering: rotate row precedes shutdown row chronologically.
+      expect(rows[1].fromPhase).toBe('auditing')
       expect(rows[0].id).toBeLessThan(rows[1].id)
 
-      // The persisted loops row's phase is `coding` (cancelled). The shutdown
-      // row's fromPhase matches it exactly.
       const persisted = loopInstance.service.getAnyState(loopName)!
       expect(persisted.active).toBe(false)
-      expect(persisted.phase).toBe('coding')
+      expect(persisted.phase).toBe('auditing')
       expect(rows[1].fromPhase).toBe(persisted.phase)
     })
   })
@@ -840,7 +832,7 @@ describe('Runtime transition logging', () => {
         iteration: 1,
         maxIterations: 10,
         totalSections: 0,
-        errorCount: 1,
+        errorCount: 0,
         auditCount: 1,
       })
 
@@ -858,7 +850,7 @@ describe('Runtime transition logging', () => {
               },
             ],
             promptAsync: async (params: any) => {
-              if (params?.agent === 'code-loop') {
+              if (params?.agent === 'auditor-loop') {
                 codePromptAttempts++
                 // getConfig returns {} (no loop model configured), so
                 // retryWithModelFallback takes the `!model` fast-path and
@@ -925,20 +917,17 @@ describe('Runtime transition logging', () => {
       expect(rows[0].eventType).toBe('audit-error')
       expect(rows[0].transitionKind).toBe('error-recovery')
       expect(rows[0].fromPhase).toBe('auditing')
-      expect(rows[0].toPhase).toBe('coding')
+      expect(rows[0].toPhase).toBe('auditing')
       expect(rows[1].eventType).toBe('error_max_retries')
       expect(rows[1].transitionKind).toBe('terminate')
-      expect(rows[1].fromPhase).toBe('coding')
+      expect(rows[1].fromPhase).toBe('auditing')
       expect(rows[1].toPhase).toBeNull()
       expect(rows[1].status).toBe('errored')
-      // Strict id ordering: recovery row precedes the terminal row chronologically.
       expect(rows[0].id).toBeLessThan(rows[1].id)
 
-      // Persisted loops row reflects the retry's termination (coding phase,
-      // errored). The terminal row's fromPhase matches it exactly.
       const persisted = loopInstance.service.getAnyState(loopName)!
       expect(persisted.active).toBe(false)
-      expect(persisted.phase).toBe('coding')
+      expect(persisted.phase).toBe('auditing')
       expect(persisted.status).toBe('errored')
       expect(rows[1].fromPhase).toBe(persisted.phase)
     })
@@ -1035,20 +1024,17 @@ describe('Runtime transition logging', () => {
       const rowsA = loopTransitionsRepo.listForLoop(projectId, 'gap-loop-A')
       const rowsB = loopTransitionsRepo.listForLoop(projectId, 'gap-loop-B')
 
-      // A: rotate row + exactly one shutdown terminate row.
       expect(rowsA).toHaveLength(2)
       expect(rowsA[0].eventType).toBe('audit-error')
       expect(rowsA[0].transitionKind).toBe('error-recovery')
       expect(rowsA[0].fromPhase).toBe('auditing')
-      expect(rowsA[0].toPhase).toBe('coding')
+      expect(rowsA[0].toPhase).toBe('auditing')
       expect(rowsA[1].eventType).toBe('shutdown')
       expect(rowsA[1].transitionKind).toBe('terminate')
       expect(rowsA[1].toPhase).toBeNull()
       expect(rowsA[1].status).toBe('cancelled')
       expect(rowsA[1].reason).toBe('shutdown')
-      // Shutdown row's fromPhase matches the authoritative post-rotation
-      // phase (coding), proving terminateAll re-read state under the lock.
-      expect(rowsA[1].fromPhase).toBe('coding')
+      expect(rowsA[1].fromPhase).toBe('auditing')
 
       // B (the snapshot-gap loop): exactly one shutdown terminate row.
       expect(rowsB).toHaveLength(1)

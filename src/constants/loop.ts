@@ -1,16 +1,10 @@
 import { z } from 'zod'
-import type { PluginConfig, LoopPermissionRuleConfig, LoopPermissionsConfig, LoopSessionReuseConfig } from '../types'
+import type { PluginConfig, LoopPermissionRuleConfig, LoopPermissionsConfig } from '../types'
 import type { LoopHandoffPhase } from '../loop/handoff'
-
-export const DEFAULT_CODER_SESSION_REUSE_CONTEXT_PERCENT = 50
-
-export const DEFAULT_AUDITOR_SESSION_REUSE_CONTEXT_PERCENT = 50
-
-export type LoopSessionReuseRole = 'code' | 'auditor'
 
 export const CODE_GRAPH_LINK_NAME = '.codegraph'
 
-export const DEFAULT_LOOP_EXECUTION_AGENT = 'code-loop'
+export const DEFAULT_LOOP_EXECUTION_AGENT = 'lead-loop'
 
 export const DEFAULT_LOOP_AUDITOR_AGENT = 'auditor-loop'
 
@@ -30,6 +24,8 @@ export type PermissionRule = { permission: string; pattern: string; action: 'all
 
 export const MAX_TOTAL_SECTIONS = 24
 
+export const LOOP_MODEL_INPUT_LIMIT = 280_000
+
 export const PLAN_AUTHORING_TOOL_NAMES = ['plan-write', 'plan-edit'] as const
 
 export const SHARED_STRUCTURAL_DENY_PERMISSIONS = [
@@ -42,15 +38,16 @@ export const SHARED_STRUCTURAL_DENY_PERMISSIONS = [
 
 export const LOOP_ONLY_STRUCTURAL_DENY_PERMISSIONS = ['review-write', 'review-delete'] as const
 
-export const AUDIT_ONLY_STRUCTURAL_DENY_PERMISSIONS = ['edit', 'write'] as const
+export const READ_ONLY_SESSION_DENY_PERMISSIONS = ['edit', 'write'] as const
 
 export const LOOP_HANDOFF_TOOL_NAME = 'loop-handoff'
 export const LOOP_COMPLETE_TOOL_NAME = 'loop-complete'
+export const LOOP_CHECK_TOOL_NAME = 'loop-check'
 export const LOOP_PHASE_TOOL_NAMES = [LOOP_HANDOFF_TOOL_NAME, LOOP_COMPLETE_TOOL_NAME] as const
 export type LoopPhaseToolName = (typeof LOOP_PHASE_TOOL_NAMES)[number]
 
 export const AUDIT_SESSION_DENIED_TOOL_NAMES = [
-  ...AUDIT_ONLY_STRUCTURAL_DENY_PERMISSIONS,
+  ...READ_ONLY_SESSION_DENY_PERMISSIONS,
   ...SHARED_STRUCTURAL_DENY_PERMISSIONS,
   LOOP_COMPLETE_TOOL_NAME,
 ] as const
@@ -59,7 +56,7 @@ export const FORGE_MANAGED_PERMISSIONS: ReadonlySet<string> = new Set([
   '*',
   'external_directory',
   ...LOOP_ONLY_STRUCTURAL_DENY_PERMISSIONS,
-  ...AUDIT_ONLY_STRUCTURAL_DENY_PERMISSIONS,
+  ...READ_ONLY_SESSION_DENY_PERMISSIONS,
   ...SHARED_STRUCTURAL_DENY_PERMISSIONS,
   ...LOOP_PHASE_TOOL_NAMES,
 ])
@@ -186,70 +183,6 @@ export function resolveLoopAllowedDirectories(config: PluginConfig | undefined):
   return config?.loop?.allowExternalDirectories ?? []
 }
 
-export interface ParsedSessionReuseConfig {
-  coderContextPercent: number
-  auditorContextPercent: number
-  warnings: string[]
-}
-
-function parseSessionReusePercent(
-  raw: number | undefined,
-  key: string,
-  fallback: number,
-  warnings: string[],
-): number {
-  if (raw === undefined) return fallback
-  const parsed = z.number().min(0).max(100).safeParse(raw)
-  if (parsed.success) return parsed.data
-  warnings.push(`${key} is ignored: expected a finite number between 0 and 100, using the default ${fallback}`)
-  return fallback
-}
-
-const sessionReuseInputSchema = z.looseObject({
-  coderContextPercent: z.unknown().optional(),
-  auditorContextPercent: z.unknown().optional(),
-})
-
-export function parseSessionReuseConfig(raw: LoopSessionReuseConfig | null | undefined): ParsedSessionReuseConfig {
-  const warnings: string[] = []
-  const defaults = {
-    coderContextPercent: DEFAULT_CODER_SESSION_REUSE_CONTEXT_PERCENT,
-    auditorContextPercent: DEFAULT_AUDITOR_SESSION_REUSE_CONTEXT_PERCENT,
-  }
-  if (raw === undefined || raw === null) return { ...defaults, warnings }
-  if (!sessionReuseInputSchema.safeParse(raw).success) {
-    warnings.push('loop.sessionReuse is ignored: expected an object with "coderContextPercent" and "auditorContextPercent"')
-    return { ...defaults, warnings }
-  }
-  return {
-    coderContextPercent: parseSessionReusePercent(
-      raw.coderContextPercent,
-      'loop.sessionReuse.coderContextPercent',
-      defaults.coderContextPercent,
-      warnings,
-    ),
-    auditorContextPercent: parseSessionReusePercent(
-      raw.auditorContextPercent,
-      'loop.sessionReuse.auditorContextPercent',
-      defaults.auditorContextPercent,
-      warnings,
-    ),
-    warnings,
-  }
-}
-
-export function resolveSessionReuseContextPercent(
-  config: PluginConfig | undefined,
-  role: LoopSessionReuseRole,
-): number {
-  const parsed = parseSessionReuseConfig(config?.loop?.sessionReuse)
-  return role === 'auditor' ? parsed.auditorContextPercent : parsed.coderContextPercent
-}
-
-export function collectSessionReuseConfigWarnings(config: PluginConfig | undefined): string[] {
-  return parseSessionReuseConfig(config?.loop?.sessionReuse).warnings
-}
-
 export function isCodeGraphEnabled(config: PluginConfig | undefined): boolean {
   return config?.codeGraph?.enabled !== false
 }
@@ -285,6 +218,12 @@ export function buildPermissionRulesetForPhase(
   phase: LoopHandoffPhase,
   options: LoopPermissionRulesetOptions = {},
 ): PermissionRule[] {
+  if (phase === 'coding') {
+    return [
+      ...buildLoopPermissionRuleset(options),
+      ...denyRulesFor(READ_ONLY_SESSION_DENY_PERMISSIONS),
+    ]
+  }
   return buildWorktreePermissionRuleset(
     options,
     phase === 'post_action' ? LOOP_HANDOFF_TOOL_NAME : LOOP_COMPLETE_TOOL_NAME,
@@ -292,7 +231,7 @@ export function buildPermissionRulesetForPhase(
 }
 
 export function buildLoopPermissionRuleset(options: LoopPermissionRulesetOptions = {}): PermissionRule[] {
-  return buildPermissionRulesetForPhase('coding', options)
+  return buildWorktreePermissionRuleset(options, LOOP_COMPLETE_TOOL_NAME)
 }
 
 export function buildPostActionPermissionRuleset(options: LoopPermissionRulesetOptions = {}): PermissionRule[] {

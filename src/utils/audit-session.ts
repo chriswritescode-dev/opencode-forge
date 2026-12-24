@@ -8,8 +8,6 @@ interface RunAuditSessionInput {
   client: ForgeClient
   loopName: string
   iteration: number
-  currentSectionIndex: number
-  totalSections: number
   worktreeDir: string
   workspaceId?: string
   auditorModel?: { providerID: string; modelID: string }
@@ -32,11 +30,7 @@ export async function createAuditSession(
   const permission = buildAuditSessionPermissionRuleset(input.permissionOptions)
   const created = await createLoopSessionWithWorkspace({
     client,
-    title: formatAuditSessionTitle(input.loopName, {
-      iteration: input.iteration,
-      currentSectionIndex: input.currentSectionIndex,
-      totalSections: input.totalSections,
-    }),
+    title: formatAuditSessionTitle(input.loopName, input.iteration),
     directory: input.worktreeDir,
     permission,
     workspaceId: input.workspaceId,

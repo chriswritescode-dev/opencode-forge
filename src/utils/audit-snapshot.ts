@@ -1,5 +1,5 @@
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'fs'
-import { isAbsolute, join } from 'path'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'fs'
+import { isAbsolute, join, resolve } from 'path'
 import { tmpdir } from 'os'
 import type { Logger } from '../types'
 import { CODE_GRAPH_LINK_NAME } from '../constants/loop'
@@ -215,6 +215,22 @@ async function removeIndexEntries(toplevel: string, paths: string[], env: Record
   await runGitCommand(toplevel, ['update-index', '--force-remove', '--', ...paths], env, logger, 'update-index')
 }
 
+async function buildSnapshotPathspecs(
+  toplevel: string,
+  tracked: Set<string>,
+  logger: Logger,
+): Promise<{ pathspecs: string[]; excludeCodeGraph: boolean }> {
+  const excludedPaths = ['.forge']
+  const excludeCodeGraph = isForgeCodeGraphLink(toplevel)
+  if (excludeCodeGraph) excludedPaths.push(CODE_GRAPH_LINK_NAME)
+  if (!tracked.has(WORKTREE_OPENCODE_CONFIG_FILENAME)) excludedPaths.push(WORKTREE_OPENCODE_CONFIG_FILENAME)
+  const pathspecs = ['.']
+  for (const path of excludedPaths) {
+    if (!(await isPathIgnored(toplevel, path, logger))) pathspecs.push(`:(exclude)${path}`)
+  }
+  return { pathspecs, excludeCodeGraph }
+}
+
 async function buildSnapshotTree(
   toplevel: string,
   tempDir: string,
@@ -233,14 +249,7 @@ async function buildSnapshotTree(
   }
   const indexEnv = gitEnv({ GIT_INDEX_FILE: altIndex })
   await assertNoUntrackedSecrets(toplevel, logger)
-  const excludedPaths = ['.forge']
-  const excludeCodeGraph = isForgeCodeGraphLink(toplevel)
-  if (excludeCodeGraph) excludedPaths.push(CODE_GRAPH_LINK_NAME)
-  if (!originalTracked.has(WORKTREE_OPENCODE_CONFIG_FILENAME)) excludedPaths.push(WORKTREE_OPENCODE_CONFIG_FILENAME)
-  const pathspecs = ['.']
-  for (const path of excludedPaths) {
-    if (!(await isPathIgnored(toplevel, path, logger))) pathspecs.push(`:(exclude)${path}`)
-  }
+  const { pathspecs, excludeCodeGraph } = await buildSnapshotPathspecs(toplevel, originalTracked, logger)
   const untrackedOut = await runGitCommand(
     toplevel,
     ['ls-files', '--others', '--exclude-standard', '-z', '--', ...pathspecs],
@@ -309,6 +318,46 @@ async function createSnapshotCommit(toplevel: string, tree: string, parent: stri
     : ['commit-tree', tree, '-m', SNAPSHOT_COMMIT_MESSAGE]
   const commit = (await runGitCommand(toplevel, args, gitEnv(SNAPSHOT_IDENTITY), logger, 'commit-tree')).trim()
   return validateCommitSha(commit, 'snapshot commit SHA')
+}
+
+export async function computeWorktreeState(cwd: string, logger: Logger): Promise<string> {
+  const toplevel = await resolveWorktreeRoot(cwd, logger)
+  const realIndexPath = join(await resolveGitDir(toplevel, logger), 'index')
+  const rawObjectsDir = (await runGitCommand(toplevel, ['rev-parse', '--git-path', 'objects'], gitEnv({}), logger, 'objects-dir')).trim()
+  const realObjectsDir = isAbsolute(rawObjectsDir) ? rawObjectsDir : resolve(toplevel, rawObjectsDir)
+  const tracked = new Set(await listTrackedFiles(toplevel, logger))
+  const tempDir = mkdtempSync(join(tmpdir(), 'forge-worktree-state-'))
+  try {
+    const tempIndex = join(tempDir, 'index')
+    const tempObjects = join(tempDir, 'objects')
+    mkdirSync(tempObjects, { recursive: true })
+    if (existsSync(realIndexPath)) {
+      copyFileSync(realIndexPath, tempIndex)
+    } else {
+      await runGitCommand(toplevel, ['read-tree', '--empty'], gitEnv({ GIT_INDEX_FILE: tempIndex }), logger, 'read-tree')
+    }
+    const indexEnv = gitEnv({
+      GIT_INDEX_FILE: tempIndex,
+      GIT_OBJECT_DIRECTORY: tempObjects,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: realObjectsDir,
+    })
+    const { pathspecs, excludeCodeGraph } = await buildSnapshotPathspecs(toplevel, tracked, logger)
+    await runGitCommand(toplevel, ['-c', 'core.fileMode=false', 'add', '-A', '--', ...pathspecs], indexEnv, logger, 'state-add')
+    const entries = (await runGitCommand(toplevel, ['ls-files', '-z'], indexEnv, logger, 'ls-files'))
+      .split('\0')
+      .filter((entry) => entry.length > 0)
+    const removals = entries.filter(
+      (entry) =>
+        isForgeTransientPath(entry) ||
+        (excludeCodeGraph && isCodeGraphPath(entry)) ||
+        (entry === WORKTREE_OPENCODE_CONFIG_FILENAME && !tracked.has(entry)),
+    )
+    await removeIndexEntries(toplevel, removals, indexEnv, logger)
+    const tree = (await runGitCommand(toplevel, ['write-tree'], indexEnv, logger, 'write-tree')).trim()
+    return validateCommitSha(tree, 'tree SHA')
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
 }
 
 export async function captureAuditSnapshot(

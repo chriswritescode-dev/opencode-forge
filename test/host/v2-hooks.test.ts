@@ -86,6 +86,7 @@ interface StubCoreOptions {
   syncSandboxInstructions?: ForgeHooksV2Core['syncSandboxInstructions']
   syncTeamInstructions?: ForgeHooksV2Core['syncTeamInstructions']
   compacting?: ForgeHooksV2Core['compacting']
+  loopMinionModel?: ForgeHooksV2Core['loopMinionModel']
   logger?: Logger
 }
 
@@ -154,6 +155,7 @@ function createStubCore(options: StubCoreOptions = {}): StubCore {
     autoApproveDenyRules: options.autoApproveDenyRules ?? [],
     sandboxModeDenyRules: options.sandboxModeDenyRules ?? { sandboxed: [], host: [] },
     shellShimPath: options.shellShimPath ?? null,
+    loopMinionModel: options.loopMinionModel ?? (async () => null),
     logger,
   }
   return { core, before, after, prompts, instructionSyncs, teamInstructionSyncs, toolCompletions, sequence }
@@ -1111,6 +1113,146 @@ describe('registerForgeHooksV2 subagent default model', () => {
     await invokeHook(hooks, 'tool', 'execute.before', event)
 
     expect(event.input).toEqual({ agent: 'minion', prompt: 'do work' })
+  })
+})
+
+describe('registerForgeHooksV2 loop minion model', () => {
+  function subagentEvent(input: Record<string, unknown> = {}) {
+    return {
+      tool: 'subagent',
+      sessionID: 'ses_lead',
+      agent: 'lead-loop',
+      messageID: 'msg_1',
+      id: 'call_1',
+      input: { agent: 'minion', prompt: 'do work', ...input },
+    }
+  }
+
+  function agentLookup(model?: { id: string; providerID: string }) {
+    return async () => ({
+      location: { directory: WORKTREE },
+      data: {
+        id: 'minion',
+        name: 'minion',
+        mode: 'subagent',
+        hidden: false,
+        request: { settings: {}, headers: {}, body: {} },
+        permissions: [],
+        ...(model ? { model } : {}),
+      },
+    })
+  }
+
+  const defaultModel = async () => ({
+    location: { directory: WORKTREE },
+    data: { id: 'default-model', modelID: 'default-model', providerID: 'default-provider' },
+  })
+
+  test('applies the loop model with its variant to a new minion launch', async () => {
+    const loopMinionModel = vi.fn(async () => 'prov/loop#high')
+    const { ctx, hooks } = createFakeV2Context({
+      agent: { get: agentLookup() },
+      model: { default: defaultModel },
+    })
+    const { core, before } = createStubCore({ loopMinionModel })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent()
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(loopMinionModel).toHaveBeenCalledWith('ses_lead')
+    expect(event.input).toEqual({ agent: 'minion', prompt: 'do work', model: 'prov/loop#high' })
+    expect(before).toEqual([{ tool: 'task', args: event.input }])
+  })
+
+  test('replaces a caller-passed model for a minion in a loop', async () => {
+    const loopMinionModel = vi.fn(async () => 'prov/loop#high')
+    const { ctx, hooks, calls } = createFakeV2Context({
+      agent: { get: agentLookup() },
+      model: { default: defaultModel },
+    })
+    const { core, before } = createStubCore({ loopMinionModel })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent({ model: 'other-provider/other-model' })
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(calls.map((call) => call.method)).not.toContain('agent.get')
+    expect(event.input).toEqual({ agent: 'minion', prompt: 'do work', model: 'prov/loop#high' })
+    expect(before).toEqual([{ tool: 'task', args: event.input }])
+  })
+
+  test('leaves a resumed minion session alone', async () => {
+    const loopMinionModel = vi.fn(async () => 'prov/loop#high')
+    const { ctx, hooks } = createFakeV2Context({
+      agent: { get: agentLookup() },
+      model: { default: defaultModel },
+    })
+    const { core, before } = createStubCore({ loopMinionModel })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent({ sessionID: 'ses_child' })
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(loopMinionModel).not.toHaveBeenCalled()
+    expect(event.input).toEqual({ agent: 'minion', prompt: 'do work', sessionID: 'ses_child' })
+    expect(before).toEqual([{ tool: 'task', args: event.input }])
+  })
+
+  test('leaves other subagents alone', async () => {
+    const loopMinionModel = vi.fn(async () => 'prov/loop#high')
+    const { ctx, hooks } = createFakeV2Context({
+      agent: { get: agentLookup() },
+      model: { default: defaultModel },
+    })
+    const { core } = createStubCore({ loopMinionModel })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent({ agent: 'explore' })
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(loopMinionModel).not.toHaveBeenCalled()
+    expect(event.input).toEqual({ agent: 'explore', prompt: 'do work' })
+  })
+
+  test('leaves a minion launch outside a loop untouched', async () => {
+    const loopMinionModel = vi.fn(async () => null)
+    const { ctx, hooks } = createFakeV2Context({
+      agent: { get: agentLookup({ id: 'pinned-model', providerID: 'pinned-provider' }) },
+      model: { default: defaultModel },
+    })
+    const { core, before } = createStubCore({ loopMinionModel })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent()
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(loopMinionModel).toHaveBeenCalledWith('ses_lead')
+    expect(event.input).toEqual({ agent: 'minion', prompt: 'do work' })
+    expect(before).toEqual([{ tool: 'task', args: event.input }])
+  })
+
+  test('leaves the input unchanged when the loop model lookup throws', async () => {
+    const { logger: capturingLogger, logs } = createCapturingLogger()
+    const loopMinionModel = vi.fn(async () => {
+      throw new Error('loop lookup failed')
+    })
+    const { ctx, hooks } = createFakeV2Context({
+      agent: { get: agentLookup({ id: 'pinned-model', providerID: 'pinned-provider' }) },
+      model: { default: defaultModel },
+    })
+    const { core, before } = createStubCore({ loopMinionModel, logger: capturingLogger })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent()
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(event.input).toEqual({ agent: 'minion', prompt: 'do work' })
+    expect(before).toEqual([{ tool: 'task', args: event.input }])
+    expect(logs).toContainEqual({
+      level: 'log',
+      message: '[forge] Failed to resolve the loop model for a minion launch: loop lookup failed',
+    })
   })
 })
 

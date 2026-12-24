@@ -83,7 +83,6 @@ describe('loop pause and resume', () => {
       expect(row.phase).toBe('coding')
       expect(row.iteration).toBe(state.iteration)
       expect(row.currentSectionIndex).toBe(state.currentSectionIndex)
-      expect(row.standbySessionId).toBe('standby-session-id')
       expect(loopsRepo.getPendingHandoff(PROJECT_ID, state.loopName)).not.toBeNull()
       expect(loopService.getActiveState(state.loopName)).toBeNull()
     })
@@ -226,7 +225,7 @@ describe('loop pause and resume', () => {
       const aborted = calls
         .filter(c => c.method === 'session.abort')
         .map(c => (c.params as { sessionID: string }).sessionID)
-      expect(aborted).toEqual([state.sessionId, 'busy-child-one', 'busy-child-two'])
+      expect(aborted).toEqual(['busy-child-one', 'busy-child-two', state.sessionId])
       expect(loopService.getAnyState(state.loopName)!.status).toBe('paused')
     })
   })
@@ -305,7 +304,7 @@ describe('loop pause and resume', () => {
       const prompts = calls.filter(c => c.method === 'session.promptAsync')
       expect(prompts).toHaveLength(1)
       const params = prompts[0]!.params as { parts: Array<{ text: string }> }
-      expect(params.parts[0]!.text).toBe(loopService.buildAuditPrompt(state))
+      expect(params.parts[0]!.text).toBe(loopService.buildReviewPrompt(state))
     })
 
     test('returns failed when the resume prompt fails and the loop ends', async () => {

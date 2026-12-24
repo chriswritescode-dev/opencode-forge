@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest'
-import { mkdtempSync, rmSync } from 'fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { FORGE_EVENT_TYPES, V2_EVENT_TYPES } from '../../src/host/v2-events'
@@ -204,6 +204,24 @@ describe('V2 server setup', () => {
         'session.compaction',
       ]),
     )
+  })
+
+  test('does not register a model transform outside a forge worktree', async () => {
+    const fake = createFakeV2Context()
+
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    expect(fake.calls.filter((call) => call.method === 'model.transform')).toHaveLength(0)
+  })
+
+  test('registers the model settings transform inside a forge worktree directory', async () => {
+    const worktreeDir = join(process.env['XDG_DATA_HOME']!, 'opencode', 'forge', 'worktrees', 'loop-one')
+    mkdirSync(worktreeDir, { recursive: true })
+    const fake = createFakeV2Context({ location: { directory: worktreeDir } })
+
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    expect(fake.calls.filter((call) => call.method === 'model.transform')).toHaveLength(1)
   })
 
   test('completes every registration while the core is still starting', async () => {

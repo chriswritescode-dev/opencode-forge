@@ -10,12 +10,6 @@ const STATE_DEFAULTS = {
 
 describe('nextTransition', () => {
   describe('coding phase', () => {
-    it('rotates to auditing on coder-handoff', () => {
-      const state = makeLoopState({ ...STATE_DEFAULTS, phase: 'coding' })
-      const transition = nextTransition(state, { type: 'coder-handoff' })
-      expect(transition).toEqual({ kind: 'rotate' })
-    })
-
     it('terminates with missing_worktree_dir on missing-worktree-dir event', () => {
       const state = makeLoopState({ ...STATE_DEFAULTS, phase: 'coding' })
       const transition = nextTransition(state, { type: 'missing-worktree-dir' })
@@ -65,62 +59,27 @@ describe('nextTransition', () => {
     })
   })
 
-  describe('auditing phase (sectioned)', () => {
-    it('advances section on middle section clean', () => {
-      const state = makeLoopState({
-        ...STATE_DEFAULTS,
-        phase: 'auditing',
-        totalSections: 3,
-        currentSectionIndex: 1,
-      })
-      const transition = nextTransition(state, { type: 'section-clean', isLastOpenSection: false })
-      expect(transition).toEqual({ kind: 'advance-section' })
-    })
-
-    it('terminates with completed on last open section clean', () => {
+  describe('auditing phase', () => {
+    it('terminates with completed on audit-clear', () => {
       const state = makeLoopState({
         ...STATE_DEFAULTS,
         phase: 'auditing',
         totalSections: 3,
         currentSectionIndex: 2,
       })
-      const transition = nextTransition(state, { type: 'section-clean', isLastOpenSection: true })
-      expect(transition).toEqual({ kind: 'terminate', reason: { kind: 'completed' } })
-    })
-
-    it('rotates to coding on dirty section', () => {
-      const state = makeLoopState({
-        ...STATE_DEFAULTS,
-        phase: 'auditing',
-        totalSections: 3,
-        currentSectionIndex: 1,
-      })
-      const transition = nextTransition(state, { type: 'section-dirty' })
-      expect(transition).toEqual({ kind: 'rotate' })
-    })
-  })
-
-  describe('auditing phase (non-sectioned)', () => {
-    it('terminates with completed on audit-clear', () => {
-      const state = makeLoopState({
-        ...STATE_DEFAULTS,
-        phase: 'auditing',
-        totalSections: 0,
-        currentSectionIndex: 0,
-      })
       const transition = nextTransition(state, { type: 'audit-clear' })
       expect(transition).toEqual({ kind: 'terminate', reason: { kind: 'completed' } })
     })
 
-    it('continues on audit-dirty', () => {
+    it('rotates to coding on audit-dirty', () => {
       const state = makeLoopState({
         ...STATE_DEFAULTS,
         phase: 'auditing',
-        totalSections: 0,
-        currentSectionIndex: 0,
+        totalSections: 3,
+        currentSectionIndex: 2,
       })
       const transition = nextTransition(state, { type: 'audit-dirty' })
-      expect(transition).toEqual({ kind: 'continue' })
+      expect(transition).toEqual({ kind: 'rotate' })
     })
   })
 
@@ -206,8 +165,6 @@ describe('nextTransition', () => {
     })
   })
 
-
-
   describe('unhandled events in each phase', () => {
     it('returns noop for unhandled events in coding phase', () => {
       const state = makeLoopState({ ...STATE_DEFAULTS, phase: 'coding' })
@@ -244,7 +201,7 @@ describe('nextTransition', () => {
     it('does not modify the input state', () => {
       const state = makeLoopState({ ...STATE_DEFAULTS, phase: 'coding' })
       const original = JSON.stringify(state)
-      nextTransition(state, { type: 'coder-handoff' })
+      nextTransition(state, { type: 'user-abort' })
       expect(JSON.stringify(state)).toBe(original)
     })
   })

@@ -32,3 +32,6 @@ export type { TeamBoardRepo, TeamBoardEntryRecord } from './repos/team-board-rep
 
 export { createLoopAttemptsRepo } from './repos/loop-attempts-repo'
 export type { LoopAttemptRow, LoopAttemptRecordInput, LoopAttemptOutcome, LoopAttemptsRepo } from './repos/loop-attempts-repo'
+
+export { createLoopChecksRepo } from './repos/loop-checks-repo'
+export type { LoopCheckRow, LoopCheckRecordInput, LoopChecksRepo } from './repos/loop-checks-repo'

@@ -23,7 +23,7 @@ import { readFlagValue } from '../src/utils/cli-flags'
 import { errorMessage } from '../src/utils/error-message'
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
-const FORGE_AGENTS: readonly AgentRole[] = ['architect', 'auditor', 'auditor-loop', 'code', 'code-loop', 'minion']
+const FORGE_AGENTS: readonly AgentRole[] = ['architect', 'auditor', 'auditor-loop', 'code', 'code-loop', 'lead-loop', 'minion']
 
 export interface VerifyArgs {
   version?: string

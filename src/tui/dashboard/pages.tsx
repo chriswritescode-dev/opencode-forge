@@ -1161,8 +1161,8 @@ function LoopHeader(props: { detail: ForgeLoopDetail; colors: DashboardColors })
       </box>
       <box flexDirection="row" gap={2}>
         <text flexShrink={0} fg={findingsTone()}>{findingsSummary()}</text>
-        <text flexShrink={0} fg={props.colors.muted}>{`exec ${loop().executionModel ?? '—'}`}</text>
-        <text flexShrink={0} fg={props.colors.muted}>{`audit ${auditor()}`}</text>
+        <text flexShrink={0} fg={props.colors.muted}>{`minions ${loop().executionModel ?? '—'}`}</text>
+        <text flexShrink={0} fg={props.colors.muted}>{`lead ${auditor()}`}</text>
         <text flexShrink={0} fg={props.colors.muted}>{`branch ${loop().worktreeBranch ?? '—'}`}</text>
         <text flexShrink={0} fg={props.colors.muted}>{`sandbox ${loop().sandbox ? 'on' : 'off'}`}</text>
         <text flexShrink={0} fg={props.colors.muted}>{`audits ${loop().auditCount} · errors ${loop().errorCount}`}</text>

@@ -15,7 +15,7 @@ import { createTestDb } from '../helpers/test-db'
 
 const mockLogger = createMockLogger()
 
-describe('review section scoping', () => {
+describe('review tools loop-wide findings', () => {
   let db: Database
   let testDb: ReturnType<typeof createTestDb>
   let tempDir: string
@@ -121,12 +121,12 @@ describe('review section scoping', () => {
     return { sessionID, directory: tempDir } as any
   }
 
-  describe('review-read: section-scoped reading', () => {
+  describe('review-read: loop-wide reading', () => {
     beforeEach(() => {
       insertLoop('scoped-loop', { currentSectionIndex: 0, totalSections: 2 })
     })
 
-    test('scoped to current section by default', async () => {
+    test('lists every finding of the loop by default', async () => {
       reviewFindingsRepo.write({
         projectId,
         file: 'src/a.ts',
@@ -148,7 +148,7 @@ describe('review section scoping', () => {
 
       const result = await tools['review-read'].execute({}, makeToolContext('scoped-loop-session'))
       expect(result).toContain('Section 0 bug')
-      expect(result).not.toContain('Section 1 warning')
+      expect(result).toContain('Section 1 warning')
     })
 
     test('crossSection=true returns null-section findings', async () => {
@@ -176,31 +176,6 @@ describe('review section scoping', () => {
       expect(result).not.toContain('Section 0 warning')
     })
 
-    test('allSections=true returns all findings', async () => {
-      reviewFindingsRepo.write({
-        projectId,
-        file: 'src/a.ts',
-        line: 10,
-        severity: 'bug',
-        description: 'Section 0 bug',
-        loopName: 'scoped-loop',
-        sectionIndex: 0,
-      })
-      reviewFindingsRepo.write({
-        projectId,
-        file: 'src/b.ts',
-        line: 20,
-        severity: 'warning',
-        description: 'Section 1 warning',
-        loopName: 'scoped-loop',
-        sectionIndex: 1,
-      })
-
-      const result = await tools['review-read'].execute({ allSections: true }, makeToolContext('scoped-loop-session'))
-      expect(result).toContain('Section 0 bug')
-      expect(result).toContain('Section 1 warning')
-    })
-
     test('explicit empty loopName falls back to session scope, not the non-loop bucket', async () => {
       reviewFindingsRepo.write({
         projectId,
@@ -225,7 +200,7 @@ describe('review section scoping', () => {
       expect(result).not.toContain('Orphaned non-loop finding')
     })
 
-    test('handles different current section index', async () => {
+    test('reads findings from every section regardless of current section index', async () => {
       insertLoop('scoped-loop-2', { currentSectionIndex: 1, totalSections: 2, sessionId: 'scoped-loop-2-session' })
       seedSections('scoped-loop-2', ['pending', 'in_progress'])
 
@@ -249,12 +224,11 @@ describe('review section scoping', () => {
       })
 
       const result = await tools['review-read'].execute({}, makeToolContext('scoped-loop-2-session'))
-      // Current section 1 plus the earlier section 0 are in the blocking scope.
       expect(result).toContain('Section 0 bug')
       expect(result).toContain('Section 1 warning')
     })
 
-    test('excludes a sibling section in a diamond dependency graph', async () => {
+    test('includes every section in a diamond dependency graph', async () => {
       const loopName = 'diamond-read'
       insertLoop(loopName, { currentSectionIndex: 2, totalSections: 4, sessionId: `${loopName}-session` })
       sectionPlansRepo.bulkInsert({
@@ -277,8 +251,8 @@ describe('review section scoping', () => {
 
       const result = await tools['review-read'].execute({}, makeToolContext(`${loopName}-session`))
       expect(result).toContain('A bug')
+      expect(result).toContain('B bug')
       expect(result).toContain('C bug')
-      expect(result).not.toContain('B bug')
     })
 
     test('explicit loopName returns all sections when read from outside the loop', async () => {
@@ -372,12 +346,12 @@ describe('review section scoping', () => {
     })
   })
 
-  describe('review-delete: scoped to current section', () => {
+  describe('review-delete: section label resolution', () => {
     beforeEach(() => {
       insertLoop('delete-loop', { currentSectionIndex: 0, totalSections: 2 })
     })
 
-    test('scoped to current section', async () => {
+    test('without a section deletes the highest section label first', async () => {
       reviewFindingsRepo.write({
         projectId,
         file: 'src/a.ts',
@@ -406,8 +380,34 @@ describe('review section scoping', () => {
 
       const remaining = reviewFindingsRepo.listByLoopName(projectId, 'delete-loop')
       expect(remaining).toHaveLength(1)
-      expect(remaining[0].sectionIndex).toBe(1)
-      expect(remaining[0].description).toBe('Section 1 warning')
+      expect(remaining[0].sectionIndex).toBe(0)
+      expect(remaining[0].description).toBe('Section 0 bug')
+    })
+
+    test('without a section deletes findings in order: no section, highest label, then earlier labels', async () => {
+      for (const [description, sectionIndex] of [
+        ['Section 0 bug', 0],
+        ['Section 1 bug', 1],
+        ['Unsectioned bug', null],
+      ] as const) {
+        reviewFindingsRepo.write({
+          projectId,
+          file: 'src/a.ts',
+          line: 10,
+          severity: 'bug',
+          description,
+          loopName: 'delete-loop',
+          sectionIndex,
+        })
+      }
+
+      const context = makeToolContext('delete-loop-session')
+      await tools['review-delete'].execute({ file: 'src/a.ts', line: 10 }, context)
+      expect(reviewFindingsRepo.listByLoopName(projectId, 'delete-loop').map(f => f.description)).toEqual(['Section 0 bug', 'Section 1 bug'])
+      await tools['review-delete'].execute({ file: 'src/a.ts', line: 10 }, context)
+      expect(reviewFindingsRepo.listByLoopName(projectId, 'delete-loop').map(f => f.description)).toEqual(['Section 0 bug'])
+      await tools['review-delete'].execute({ file: 'src/a.ts', line: 10 }, context)
+      expect(reviewFindingsRepo.listByLoopName(projectId, 'delete-loop')).toHaveLength(0)
     })
 
     test('explicit sectionIndex override', async () => {
@@ -444,7 +444,7 @@ describe('review section scoping', () => {
     })
   })
 
-  describe('later-section findings are out of scope for an earlier section', () => {
+  describe('whole-branch review reads and deletes findings across all sections', () => {
     beforeEach(() => {
       insertLoop('last-open-loop', { currentSectionIndex: 4, totalSections: 5, phase: 'auditing' })
       seedSections('last-open-loop', ['completed', 'completed', 'completed', 'completed', 'in_progress'])
@@ -475,7 +475,7 @@ describe('review section scoping', () => {
       expect(result).toContain('Cross-section bug')
     })
 
-    test('deletes a finding from an earlier section the auditor can see', async () => {
+    test('deletes a finding from an earlier section', async () => {
       reviewFindingsRepo.write({
         projectId,
         file: 'src/a.ts',
@@ -516,8 +516,8 @@ describe('review section scoping', () => {
     })
   })
 
-  describe('section blocking scope', () => {
-    test('review-read includes the current and earlier sections but excludes later sections', async () => {
+  describe('loop-wide reading and deletion', () => {
+    test('review-read includes findings from every section', async () => {
       insertLoop('scoped-blocking-loop', { currentSectionIndex: 1, totalSections: 3, phase: 'auditing' })
       seedSections('scoped-blocking-loop', ['completed', 'in_progress', 'pending'])
       reviewFindingsRepo.write({
@@ -560,8 +560,8 @@ describe('review section scoping', () => {
       const result = await tools['review-read'].execute({}, makeToolContext('scoped-blocking-loop-session'))
       expect(result).toContain('Section 0 bug')
       expect(result).toContain('Section 1 bug')
+      expect(result).toContain('Section 2 bug')
       expect(result).toContain('Cross-section bug')
-      expect(result).not.toContain('Section 2 bug')
     })
 
     test('review-delete removes an earlier-section finding without an explicit section index', async () => {
@@ -586,7 +586,7 @@ describe('review section scoping', () => {
       expect(reviewFindingsRepo.listByLoopName(projectId, 'delete-earlier-loop')).toHaveLength(0)
     })
 
-    test('review-delete leaves a later-section finding alone without an explicit section index', async () => {
+    test('review-delete removes a later-section finding without an explicit section index', async () => {
       insertLoop('delete-later-loop', { currentSectionIndex: 1, totalSections: 3, phase: 'auditing' })
       seedSections('delete-later-loop', ['completed', 'in_progress', 'pending'])
       reviewFindingsRepo.write({
@@ -604,8 +604,8 @@ describe('review section scoping', () => {
         makeToolContext('delete-later-loop-session')
       )
 
-      expect(result).toContain('No review finding found')
-      expect(reviewFindingsRepo.listByLoopName(projectId, 'delete-later-loop')).toHaveLength(1)
+      expect(result).toContain('Deleted review finding')
+      expect(reviewFindingsRepo.listByLoopName(projectId, 'delete-later-loop')).toHaveLength(0)
     })
   })
 
@@ -672,12 +672,12 @@ describe('review section scoping', () => {
     })
   })
 
-  describe('section-scoped reading with file filter', () => {
+  describe('loop-wide reading with file filter', () => {
     beforeEach(() => {
       insertLoop('filter-loop', { currentSectionIndex: 0, totalSections: 2 })
     })
 
-    test('file filter works within section scope', async () => {
+    test('file filter works across the loop findings', async () => {
       reviewFindingsRepo.write({
         projectId,
         file: 'src/a.ts',

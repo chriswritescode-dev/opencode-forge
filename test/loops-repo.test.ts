@@ -435,17 +435,6 @@ describe('LoopsRepo', () => {
     })
   })
 
-  describe('setModelFailed', () => {
-    test('should set model_failed flag', () => {
-      repo.insert(testRow, testLarge)
-      
-      repo.setModelFailed(testRow.projectId, testRow.loopName, true)
-      
-      const retrieved = repo.get(testRow.projectId, testRow.loopName)
-      expect(retrieved!.modelFailed).toBe(true)
-    })
-  })
-
   describe('auditorFallbackIndex', () => {
     test('a freshly inserted row reads back auditorFallbackIndex === 0', () => {
       repo.insert(testRow, testLarge)
@@ -1042,7 +1031,8 @@ describe('LoopsRepo', () => {
     const coderPayload = (summary: string) => ({
       changes: [{ summary, reason: 'because the plan said so' }],
       deviations: [],
-      verification: [{ command: 'pnpm test', cwd: 'repo', outcome: 'pass' as const, changedAfter: false }],
+      verification: [{ command: 'pnpm test', cwd: 'repo', outcome: 'pass' as const }],
+      followUps: [],
     })
 
     const handoffInput = (
@@ -1151,6 +1141,40 @@ describe('LoopsRepo', () => {
 
       expect(repo.getPendingHandoff(testRow.projectId, testRow.loopName)).toBeNull()
       expect(repo.listHandoffs(testRow.projectId, testRow.loopName)).toEqual([])
+    })
+
+    test('parses legacy stored payloads with changedAfter and summary, stripping unknown keys', () => {
+      repo.insert(testRow, testLarge)
+      db.prepare(`
+        INSERT INTO loop_handoffs (
+          project_id, loop_name, session_id, role, phase, section_index, iteration, payload, status, created_at, resolved_at
+        ) VALUES (?, ?, ?, 'coder', 'coding', 0, 1, ?, 'pending', ?, NULL)
+      `).run(testRow.projectId, testRow.loopName, 'legacy-coder', JSON.stringify({
+        changes: [{ summary: 'old change', reason: 'old reason' }],
+        deviations: [],
+        verification: [{ command: 'pnpm test', cwd: 'repo', outcome: 'pass', changedAfter: false }],
+      }), Date.now())
+      db.prepare("UPDATE loop_handoffs SET status = 'applied', resolved_at = ? WHERE project_id = ? AND loop_name = ?").run(Date.now(), testRow.projectId, testRow.loopName)
+      db.prepare(`
+        INSERT INTO loop_handoffs (
+          project_id, loop_name, session_id, role, phase, section_index, iteration, payload, status, created_at, resolved_at
+        ) VALUES (?, ?, ?, 'auditor', 'auditing', 0, 1, ?, 'pending', ?, NULL)
+      `).run(testRow.projectId, testRow.loopName, 'legacy-auditor', JSON.stringify({
+        summary: { done: ['old done'], deviations: [], followUps: [] },
+        notes: 'old notes',
+      }), Date.now() + 1)
+
+      const records = repo.listHandoffs(testRow.projectId, testRow.loopName)
+      expect(records).toHaveLength(2)
+      const coder = records.find((record) => record.role === 'coder')
+      const auditor = records.find((record) => record.role === 'auditor')
+      if (coder?.role !== 'coder' || auditor?.role !== 'auditor') throw new Error('expected coder and auditor records')
+      expect(coder.payload.changes[0].summary).toBe('old change')
+      expect(coder.payload.followUps).toEqual([])
+      expect(coder.payload.verification[0]).toEqual({ command: 'pnpm test', cwd: 'repo', outcome: 'pass' })
+      expect(coder.payload.verification[0]).not.toHaveProperty('changedAfter')
+      expect(auditor.payload).toEqual({ notes: 'old notes' })
+      expect(auditor.payload).not.toHaveProperty('summary')
     })
   })
 })

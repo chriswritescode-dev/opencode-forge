@@ -6,31 +6,25 @@ import type { SectionPlansRepo, SectionPlanRow } from '../storage/repos/section-
 import type { LoopTransitionsRepo } from '../storage/repos/loop-transitions-repo'
 import type { PlanAmendmentRow, PlanAmendmentsRepo } from '../storage/repos/plan-amendments-repo'
 import type { LoopState } from './state'
-import { auditScope, loopRowToState, loopStateToRow } from './state'
+import { REVIEW_SCOPE, loopRowToState, loopStateToRow } from './state'
 import { createHash, randomUUID } from 'node:crypto'
 import type { LoopAttemptsRepo, LoopAttemptRow } from '../storage/repos/loop-attempts-repo'
 import { captureAuditSnapshot, compareAuditSnapshots, deleteAuditSnapshot } from '../utils/audit-snapshot'
 import {
-  buildContinuationPrompt as _buildContinuationPrompt,
-  buildPlanInitialPrompt as _buildPlanInitialPrompt,
-  buildAuditPrompt as _buildAuditPrompt,
-  buildSectionInitialPrompt as _buildSectionInitialPrompt,
-  buildSectionAuditPrompt as _buildSectionAuditPrompt,
-  buildSectionContinuationPrompt as _buildSectionContinuationPrompt,
-  buildCoderFollowUpPrompt as _buildCoderFollowUpPrompt,
-  buildAuditFollowUpPrompt as _buildAuditFollowUpPrompt,
+  buildLeadPrompt as _buildLeadPrompt,
+  buildReviewPrompt as _buildReviewPrompt,
   buildPostActionPrompt as _buildPostActionPrompt,
   type PostActionPromptOptions,
   type PromptContext,
 } from './prompts'
 import { terminationStatusFor, terminationReasonToString, type TerminationReason } from './termination'
-import { bumpRecurrence, findingRecurrenceKey, hasEscalatedFindings } from './finding-recurrence'
+import { bumpRecurrence, findingRecurrenceKey } from './finding-recurrence'
 import { MAX_TOTAL_SECTIONS, LOOP_STATUSES, type LoopStatus } from '../constants/loop'
 import { canonicalizePath } from '../sandbox/path'
 import { resolveSandboxExecutableContext, type SandboxExecutableManager } from '../sandbox/executable-modes'
 import { errorMessage } from '../utils/error-message'
-import { blockingBugFindings, isFindingInSectionScope, resolveSectionScope, type SectionScope } from './section-scope'
-import { generatedSectionId, isLastOpenSectionIndex, selectNextSection, validateSectionGraph, type SectionGraphNode } from './section-graph'
+import { extractRequiredCheckCommands } from './checks'
+import { generatedSectionId, selectNextSection, validateSectionGraph, type SectionGraphNode } from './section-graph'
 import type { PlanSection } from '../services/deterministic-decomposer'
 import { attemptCodeGraphReportPath, buildCodeGraphPromptBlock, sectionCodeGraphReportPath, summarizeCodeGraphReport } from './code-graph'
 import type { LoopHandoffRecord, LoopHandoffRecordFor, LoopHandoffRole, LoopHandoffWriteInput } from './handoff'
@@ -60,6 +54,11 @@ export type LoopChangeReason =
 
 export type LoopChangeNotifier = (reason: LoopChangeReason, loopName: string, hint?: { projectDir?: string; worktreeDir?: string }) => void
 
+export interface LoopResumePoint {
+  phase: 'coding' | 'auditing'
+  sectionIndex: number
+}
+
 export interface LoopService {
   getActiveState(name: string): LoopState | null
   getAnyState(name: string): LoopState | null
@@ -70,10 +69,11 @@ export interface LoopService {
   resolveLoopName(sessionId: string): string | null
   resolveActiveLoopForSession(sessionId: string): LoopState | null
   findActiveByWorktreeDir(directory: string, options?: { worktreeOnly?: boolean }): LoopState | null
-  buildContinuationPrompt(state: LoopState, notice?: string, outstandingBugs?: ReviewFindingRow[]): string
-  buildCoderFollowUpPrompt(state: LoopState, outstandingBugs?: ReviewFindingRow[], notice?: string): string
-  buildAuditFollowUpPrompt(state: LoopState): string
-  buildAuditPrompt(state: LoopState): string
+  buildLeadPrompt(state: LoopState, notice?: string): string
+  buildReviewPrompt(state: LoopState): string
+  getRequiredChecks(state: LoopState): string[]
+  isCurrentSectionOpen(state: LoopState): boolean
+  resolveResumePoint(state: LoopState): LoopResumePoint
   listActive(): LoopState[]
   listRecent(): LoopState[]
   findMatchByName(name: string): { match: LoopState | null; candidates: LoopState[] }
@@ -83,15 +83,11 @@ export interface LoopService {
   terminateAll(): Promise<void>
   hasOutstandingFindings(loopName?: string, severity?: 'bug' | 'warning'): boolean
   getOutstandingFindings(loopName?: string, severity?: 'bug' | 'warning'): ReviewFindingRow[]
-  getBlockingBugFindings(state: LoopState): ReviewFindingRow[]
-  getSectionScope(state: LoopState): SectionScope
-  hasEscalatedBugFindings(state: LoopState): boolean
   setCoderDecisions(name: string, decisions: string | null): void
   captureAttempt(state: LoopState, completionKey: string, decisions: string | null): Promise<boolean>
   finishAttempt(state: LoopState, outcome: 'clean' | 'dirty'): void
   getAttemptHistory(name: string, scope?: string, limit?: number, beforeId?: number): LoopAttemptRow[]
   bumpFindingRecurrence(name: string, findings: ReviewFindingRow[]): void
-  resetSectionRecurrence(name: string, sectionIndex: number): void
   getPlanText(loopName: string, sessionId: string): string | null
   incrementError(name: string): number
   resetError(name: string): void
@@ -99,12 +95,11 @@ export interface LoopService {
   resetAuditorFallbackIndex(name: string): boolean
   setPhase(name: string, phase: LoopState['phase']): void
   setPhaseAndResetError(name: string, phase: LoopState['phase']): void
-  setModelFailed(name: string, failed: boolean): void
+  setAuditCount(name: string, auditCount: number): void
   setLastAuditResult(name: string, text: string): void
   clearLastAuditResult(name: string): void
   setPostActionReport(name: string, text: string): void
   setSandboxContainer(name: string, containerName: string | null): void
-  setStandbySessionId(name: string, sessionId: string | null): void
   setStatus(name: string, status: LoopStatus): void
   recordFirstPromptSent(name: string): void
   clearWorkspaceId(name: string): void
@@ -121,16 +116,9 @@ export interface LoopService {
   getNextReadySectionPlan(state: LoopState): SectionPlanRow | null
   getCompletedSectionDigest(state: LoopState): { index: number; title: string; summaryDone: string | null; summaryDeviations: string | null; summaryFollowUps: string | null }[]
 
-  buildPlanInitialPrompt(planText: string): string
-  buildSectionInitialPrompt(state: LoopState): string
-  buildSectionAuditPrompt(state: LoopState): string
-  buildSectionContinuationPrompt(state: LoopState, notice?: string, outstandingBugs?: ReviewFindingRow[]): string
   buildPostActionPrompt(state: LoopState, opts: PostActionPromptOptions): string
   completeSection(loopName: string, index: number, summary: { done: string | null; deviations: string | null; followUps: string | null }): void
-  incrementSectionAttempts(loopName: string, index: number): void
-  resetSectionForRewind(loopName: string, index: number): void
   setCurrentSectionIndex(loopName: string, index: number): void
-  isLastOpenSection(state: LoopState): boolean
   startSection(loopName: string, index: number): void
   bulkInsertSections(loopName: string, sections: PlanSection[]): void
   setTotalSections(loopName: string, total: number): void
@@ -162,7 +150,7 @@ export interface LoopService {
     confirmRemoveIds?: string[]
     currentSection?: { title: string; content: string }
     rationale: string
-    auditorSessionId: string
+    sessionId: string
   }): Promise<{ ok: true; totalSections: number } | { ok: false; error: string }>
 }
 
@@ -314,7 +302,7 @@ export function createLoopService(
       lastAuditResult: opts.lastAuditResult,
     })
     if (state && loopAttemptsRepo && opts.phase === 'auditing') {
-      loopAttemptsRepo.bindAudit(projectId, name, auditScope({ ...state, phase: opts.phase }), state.sessionId, opts.newSessionId, replace)
+      loopAttemptsRepo.bindAudit(projectId, name, REVIEW_SCOPE, state.sessionId, opts.newSessionId, replace)
     } else replace()
     notifyLoopChange('rotate', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
   }
@@ -328,7 +316,7 @@ export function createLoopService(
       let candidates: Set<string> | undefined
       let beforeId: number | undefined
       for (;;) {
-        const rows = loopAttemptsRepo.list(projectId, loopName, auditScope(state), 100, beforeId)
+        const rows = loopAttemptsRepo.list(projectId, loopName, REVIEW_SCOPE, 100, beforeId)
         for (const row of rows.slice().reverse()) {
           if (!row.outcome) continue
           if (row.outcome === 'clean') return counts
@@ -344,18 +332,46 @@ export function createLoopService(
     return findingRecurrenceByLoop.get(loopName) ?? new Map()
   }
 
-  const _promptCtx: PromptContext = { getPlanTextForState, getOutstandingFindings, getSectionPlan, getSectionPlans, getPlanAmendments, getCompletedSectionDigest, getCoderDecisions, getFindingRecurrence, getAttemptHistory: getPromptAttemptHistory, getBlockingBugFindings, getSectionScope, getSectionCodeGraphBlock, getAttemptCodeGraphBlock }
+  const _promptCtx: PromptContext = { getPlanTextForState, getOutstandingFindings, getSectionPlan, getSectionPlans, getPlanAmendments, getCompletedSectionDigest, getCoderDecisions, getFindingRecurrence, getAttemptHistory: getPromptAttemptHistory, getRequiredChecks, getSectionCodeGraphBlock, getAttemptCodeGraphBlock }
 
-  function buildContinuationPrompt(state: LoopState, notice?: string, outstandingBugs?: ReviewFindingRow[]): string {
-    return _buildContinuationPrompt(_promptCtx, state, notice, outstandingBugs)
+  function buildLeadPrompt(state: LoopState, notice?: string): string {
+    return _buildLeadPrompt(_promptCtx, state, notice)
   }
 
-  function buildCoderFollowUpPrompt(state: LoopState, outstandingBugs?: ReviewFindingRow[], notice?: string): string {
-    return _buildCoderFollowUpPrompt(_promptCtx, state, outstandingBugs, notice)
+  function buildReviewPrompt(state: LoopState): string {
+    return _buildReviewPrompt(_promptCtx, state)
   }
 
-  function buildAuditFollowUpPrompt(state: LoopState): string {
-    return _buildAuditFollowUpPrompt(_promptCtx, state)
+  function getRequiredChecks(state: LoopState): string[] {
+    if (state.totalSections > 0) {
+      const section = getSectionPlan(state, state.currentSectionIndex)
+      return section ? extractRequiredCheckCommands(section.content) : []
+    }
+    const planText = getPlanTextForState(state)
+    return planText ? extractRequiredCheckCommands(planText) : []
+  }
+
+  function isCurrentSectionOpen(state: LoopState): boolean {
+    if (state.totalSections <= 0) return false
+    const row = getSectionPlan(state, state.currentSectionIndex)
+    return row !== null && row.status !== 'completed'
+  }
+
+  function resolveResumePoint(state: LoopState): LoopResumePoint {
+    if (state.totalSections > 0) {
+      if (isCurrentSectionOpen(state)) {
+        return { phase: 'coding', sectionIndex: state.currentSectionIndex }
+      }
+      const next = getNextReadySectionPlan(state)
+      if (next) {
+        return { phase: 'coding', sectionIndex: next.sectionIndex }
+      }
+      if (state.phase === 'auditing' || getOutstandingFindings(state.loopName, 'bug').length === 0) {
+        return { phase: 'auditing', sectionIndex: state.currentSectionIndex }
+      }
+      return { phase: 'coding', sectionIndex: state.currentSectionIndex }
+    }
+    return { phase: state.phase === 'auditing' ? 'auditing' : 'coding', sectionIndex: state.currentSectionIndex }
   }
 
   function getPlanTextForState(state: LoopState): string | null {
@@ -370,10 +386,6 @@ export function createLoopService(
     if (!loopName) return null
     if (loopAttemptsRepo) return loopAttemptsRepo.list(projectId, loopName, undefined, 1)[0]?.coderDecisions ?? null
     return coderDecisionsByLoop.get(loopName) ?? null
-  }
-
-  function buildAuditPrompt(state: LoopState): string {
-    return _buildAuditPrompt(_promptCtx, state)
   }
 
   function listActive(): LoopState[] {
@@ -442,21 +454,6 @@ export function createLoopService(
     return severity ? rows.filter((r) => r.severity === severity) : rows
   }
 
-  function getSectionScope(state: LoopState): SectionScope {
-    return resolveSectionScope(getSectionPlans(state), state.currentSectionIndex)
-  }
-
-  function getBlockingBugFindings(state: LoopState): ReviewFindingRow[] {
-    return blockingBugFindings(getOutstandingFindings(state.loopName), state, getSectionScope(state))
-  }
-
-  function hasEscalatedBugFindings(state: LoopState): boolean {
-    const bugs = state.totalSections > 0
-      ? getBlockingBugFindings(state)
-      : getOutstandingFindings(state.loopName, 'bug')
-    return hasEscalatedFindings(bugs, getFindingRecurrence(state.loopName))
-  }
-
   function hasOutstandingFindings(loopName?: string, severity?: 'bug' | 'warning'): boolean {
     return getOutstandingFindings(loopName, severity).length > 0
   }
@@ -475,17 +472,17 @@ export function createLoopService(
 
   function getLatestAttempt(state: LoopState): LoopAttemptRow | null {
     if (!loopAttemptsRepo) return null
-    return loopAttemptsRepo.latest(projectId, state.loopName, auditScope(state))
+    return loopAttemptsRepo.latest(projectId, state.loopName, REVIEW_SCOPE)
   }
 
   function attemptPlanHash(state: LoopState): string {
     const plan = getPlanTextForState(state)
     const sections = getSectionPlans(state).map(s => [s.sectionIndex, s.content])
-    return createHash('sha256').update(JSON.stringify([auditScope(state), plan, sections])).digest('hex')
+    return createHash('sha256').update(JSON.stringify([REVIEW_SCOPE, plan, sections])).digest('hex')
   }
 
   function getPromptAttemptHistory(state: LoopState, limit = 4): LoopAttemptRow[] {
-    const rows = getAttemptHistory(state.loopName, auditScope(state), limit)
+    const rows = getAttemptHistory(state.loopName, REVIEW_SCOPE, limit)
     const latest = rows.at(-1)
     if (latest && (latest.planHash !== attemptPlanHash(state) || latest.worktreeDir !== state.worktreeDir ||
       (latest.sourceSessionId !== state.sessionId && latest.auditorSessionId !== state.sessionId))) {
@@ -501,7 +498,7 @@ export function createLoopService(
     }
     const source = getActiveState(state.loopName)
     if (!source || source.sessionId !== state.sessionId) return false
-    const scope = auditScope(state)
+    const scope = REVIEW_SCOPE
     const previous = loopAttemptsRepo.latest(projectId, state.loopName, scope)
     if (previous?.completionKey === completionKey) return true
     const planHash = attemptPlanHash(state)
@@ -551,17 +548,14 @@ export function createLoopService(
   }
 
   function attemptFindings(state: LoopState): ReviewFindingRow[] {
-    const findings = getOutstandingFindings(state.loopName)
-    if (!auditScope(state).startsWith('section:')) return findings
-    const sectionScope = getSectionScope(state)
-    return findings.filter(f => isFindingInSectionScope(f, sectionScope))
+    return getOutstandingFindings(state.loopName)
   }
 
   function finishAttempt(state: LoopState, outcome: 'clean' | 'dirty'): void {
     if (!loopAttemptsRepo || state.phase !== 'auditing') return
-    const scope = auditScope(state)
+    const scope = REVIEW_SCOPE
     const active = getActiveState(state.loopName)
-    if (!active || active.sessionId !== state.sessionId || active.phase !== state.phase || auditScope(active) !== scope) return
+    if (!active || active.sessionId !== state.sessionId || active.phase !== state.phase) return
     const latest = loopAttemptsRepo.latest(projectId, state.loopName, scope)
     if (!latest || latest.auditorSessionId !== state.sessionId) {
       loopAttemptsRepo.record({
@@ -581,20 +575,6 @@ export function createLoopService(
     const prev = findingRecurrenceByLoop.get(name) ?? new Map()
     const keys = findings.map(f => findingRecurrenceKey(f))
     findingRecurrenceByLoop.set(name, bumpRecurrence(prev, keys))
-  }
-
-  function resetSectionRecurrence(name: string, sectionIndex: number): void {
-    if (loopAttemptsRepo) return
-    const prev = findingRecurrenceByLoop.get(name)
-    if (!prev) return
-    const prefix = `${sectionIndex}:`
-    const next = new Map<string, number>()
-    for (const [key, count] of prev) {
-      if (!key.startsWith(prefix)) {
-        next.set(key, count)
-      }
-    }
-    findingRecurrenceByLoop.set(name, next)
   }
 
   function incrementError(name: string): number {
@@ -640,10 +620,10 @@ export function createLoopService(
     notifyLoopChange('phase', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
   }
 
-  function setModelFailed(name: string, failed: boolean): void {
+  function setAuditCount(name: string, auditCount: number): void {
     const state = getAnyState(name)
-    loopsRepo.setModelFailed(projectId, name, failed)
-    notifyLoopChange('model-failed', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
+    loopsRepo.setAuditCount(projectId, name, auditCount)
+    notifyLoopChange('audit-result', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
   }
 
   function setLastAuditResult(name: string, text: string): void {
@@ -678,12 +658,6 @@ export function createLoopService(
     const state = getAnyState(name)
     loopsRepo.setSandboxContainer(projectId, name, containerName)
     notifyLoopChange('sandbox', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
-  }
-
-  function setStandbySessionId(name: string, sessionId: string | null): void {
-    const state = getAnyState(name)
-    loopsRepo.setStandbySessionId(projectId, name, sessionId)
-    notifyLoopChange('session', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
   }
 
   function clearWorkspaceId(name: string): void {
@@ -745,15 +719,6 @@ export function createLoopService(
     return selectNextSection(getSectionPlans(state))
   }
 
-  function isLastOpenSection(state: LoopState): boolean {
-    if (state.totalSections <= 0) return false
-    const sections = getSectionPlans(state)
-    if (sections.length === 0) return state.currentSectionIndex >= state.totalSections - 1
-    const completed = sections.filter(s => s.status === 'completed').length
-    if (completed < state.totalSections - 1) return false
-    return isLastOpenSectionIndex(sections, state.currentSectionIndex)
-  }
-
   function getCompletedSectionDigest(state: LoopState): { index: number; title: string; summaryDone: string | null; summaryDeviations: string | null; summaryFollowUps: string | null }[] {
     if (!sectionPlansRepo) return []
     const completed = sectionPlansRepo.listCompleted(projectId, state.loopName)
@@ -764,22 +729,6 @@ export function createLoopService(
       summaryDeviations: s.summaryDeviations,
       summaryFollowUps: s.summaryFollowUps,
     }))
-  }
-
-  function buildPlanInitialPrompt(planText: string): string {
-    return _buildPlanInitialPrompt(planText)
-  }
-
-  function buildSectionInitialPrompt(state: LoopState): string {
-    return _buildSectionInitialPrompt(_promptCtx, state)
-  }
-
-  function buildSectionAuditPrompt(state: LoopState): string {
-    return _buildSectionAuditPrompt(_promptCtx, state)
-  }
-
-  function buildSectionContinuationPrompt(state: LoopState, notice?: string, outstandingBugs?: ReviewFindingRow[]): string {
-    return _buildSectionContinuationPrompt(_promptCtx, state, notice, outstandingBugs)
   }
 
   function buildPostActionPrompt(state: LoopState, opts: PostActionPromptOptions): string {
@@ -795,16 +744,6 @@ export function createLoopService(
       followUps: summary.followUps ?? undefined,
     })
     sectionPlansRepo.setCompletedAt(projectId, loopName, index, Date.now())
-  }
-
-  function incrementSectionAttempts(loopName: string, index: number): void {
-    if (!sectionPlansRepo) return
-    sectionPlansRepo.incrementAttempts(projectId, loopName, index)
-  }
-
-  function resetSectionForRewind(loopName: string, index: number): void {
-    if (!sectionPlansRepo) return
-    sectionPlansRepo.resetForRewind(projectId, loopName, index)
   }
 
   function setCurrentSectionIndex(loopName: string, index: number): void {
@@ -914,7 +853,7 @@ export function createLoopService(
     confirmRemoveIds?: string[]
     currentSection?: { title: string; content: string }
     rationale: string
-    auditorSessionId: string
+    sessionId: string
   }): Promise<{ ok: true; totalSections: number } | { ok: false; error: string }> {
     if (!sectionPlansRepo) {
       return { ok: false, error: 'section plans repository is not configured' }
@@ -927,8 +866,8 @@ export function createLoopService(
     if (!args.rationale || isBlank(args.rationale)) {
       return { ok: false, error: 'rationale must not be empty' }
     }
-    if (isBlank(args.auditorSessionId ?? '')) {
-      return { ok: false, error: 'auditorSessionId must not be empty' }
+    if (isBlank(args.sessionId ?? '')) {
+      return { ok: false, error: 'sessionId must not be empty' }
     }
     if (args.currentSection) {
       if (isBlank(args.currentSection.title)) {
@@ -998,14 +937,18 @@ export function createLoopService(
           if (row.totalSections === 0) {
             return { ok: false as const, error: 'loop has no sectioned plan' }
           }
-          if (row.phase !== 'auditing') {
-            return { ok: false as const, error: `adjustments are only allowed during auditing (current phase: ${row.phase})` }
+          if (row.phase !== 'coding') {
+            return { ok: false as const, error: `adjustments are only allowed while a lead is working on a section (current phase: ${row.phase})` }
           }
-          if (row.currentSessionId !== args.auditorSessionId) {
-            return { ok: false as const, error: `session mismatch: only the current auditor session may adjust the plan for loop ${name}` }
+          if (row.currentSessionId !== args.sessionId) {
+            return { ok: false as const, error: `session mismatch: only the current session may adjust the plan for loop ${name}` }
           }
 
           const currentIndex = row.currentSectionIndex
+          const currentRowAtStart = sectionsRepo.get(projectId, name, currentIndex)
+          if (!currentRowAtStart || currentRowAtStart.status === 'completed') {
+            return { ok: false as const, error: 'every section is complete; the plan can no longer be adjusted' }
+          }
           const fromIndex = currentIndex + 1
 
           if (args.currentSection) {
@@ -1194,10 +1137,11 @@ export function createLoopService(
     findActiveByWorktreeDir,
     setStatus,
     recordFirstPromptSent,
-    buildContinuationPrompt,
-    buildCoderFollowUpPrompt,
-    buildAuditFollowUpPrompt,
-    buildAuditPrompt,
+    buildLeadPrompt,
+    buildReviewPrompt,
+    getRequiredChecks,
+    isCurrentSectionOpen,
+    resolveResumePoint,
     listActive,
     listRecent,
     findMatchByName,
@@ -1207,15 +1151,11 @@ export function createLoopService(
     terminateAll,
     hasOutstandingFindings,
     getOutstandingFindings,
-    getBlockingBugFindings,
-    getSectionScope,
-    hasEscalatedBugFindings,
     setCoderDecisions,
     captureAttempt,
     finishAttempt,
     getAttemptHistory,
     bumpFindingRecurrence,
-    resetSectionRecurrence,
     getPlanText,
     incrementError,
     resetError,
@@ -1223,12 +1163,11 @@ export function createLoopService(
     resetAuditorFallbackIndex,
     setPhase,
     setPhaseAndResetError,
-    setModelFailed,
+    setAuditCount,
     setLastAuditResult,
     clearLastAuditResult,
     setPostActionReport,
     setSandboxContainer,
-    setStandbySessionId,
     terminate,
     clearWorkspaceId,
     setWorkspaceId,
@@ -1243,16 +1182,9 @@ export function createLoopService(
     getNextReadySectionPlan,
     getCompletedSectionDigest,
 
-    buildPlanInitialPrompt,
-    buildSectionInitialPrompt,
-    buildSectionAuditPrompt,
-    buildSectionContinuationPrompt,
     buildPostActionPrompt,
     completeSection,
-    incrementSectionAttempts,
-    resetSectionForRewind,
     setCurrentSectionIndex,
-    isLastOpenSection,
     startSection,
     bulkInsertSections,
     setTotalSections,

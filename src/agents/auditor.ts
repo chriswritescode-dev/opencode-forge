@@ -1,12 +1,13 @@
 import type { AgentDefinition } from './types'
 import { loadPrompt } from '../prompts/loader'
-import { AUDIT_SESSION_DENIED_TOOL_NAMES, LOOP_HANDOFF_TOOL_NAME } from '../constants/loop'
+import { AUDIT_SESSION_DENIED_TOOL_NAMES, LOOP_CHECK_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME } from '../constants/loop'
 
 export const AUDITOR_TOOL_EXCLUDES = [...AUDIT_SESSION_DENIED_TOOL_NAMES]
 
 const AUDITOR_SUBAGENT_TOOL_EXCLUDES = [
   ...AUDITOR_TOOL_EXCLUDES,
   LOOP_HANDOFF_TOOL_NAME,
+  LOOP_CHECK_TOOL_NAME,
 ]
 
 function buildBasePrompt(promptsDir?: string): string {

@@ -8,7 +8,6 @@ import { createPlansRepo } from '../../src/storage/repos/plans-repo'
 import { createReviewFindingsRepo } from '../../src/storage/repos/review-findings-repo'
 import { createSectionPlansRepo } from '../../src/storage/repos/section-plans-repo'
 import { createLoopTransitionsRepo } from '../../src/storage/repos/loop-transitions-repo'
-import { createLoopSessionUsageRepo } from '../../src/storage/repos/loop-session-usage-repo'
 import { createLoopAttemptsRepo } from '../../src/storage/repos/loop-attempts-repo'
 import { createLoopService } from '../../src/loop/service'
 import type { LoopsRepo } from '../../src/storage/repos/loops-repo'
@@ -25,10 +24,41 @@ import { createFakeForgeClient } from '../helpers/fake-client'
 import { buildExecutionDeps, buildLoopRuntime } from '../helpers/loop-fixtures'
 import { createMockLogger } from '../helpers/logger'
 import { isStartInFlight } from '../../src/loop/start-owner'
+import { buildAuditSessionPermissionRuleset, resolveLoopPermissionOptions } from '../../src/constants/loop'
+import { formatAuditSessionTitle } from '../../src/utils/session-titles'
 
 const mockLogger = createMockLogger()
 
 const PROJECT_ID = 'test-project'
+
+function mockLoopServiceFor(
+  loopService: LoopService,
+  overrides: Partial<LoopService> = {},
+): Partial<LoopService> {
+  return {
+    listActive: () => loopService.listActive(),
+    listRecent: () => loopService.listRecent(),
+    getActiveState: (name) => loopService.getActiveState(name),
+    getAnyState: (name) => loopService.getAnyState(name),
+    registerLoopSession: () => {},
+    setState: (name, state) => loopService.setState(name, state),
+    deleteState: (name) => loopService.deleteState(name),
+    setPhase: () => {},
+    recordFirstPromptSent: () => {},
+    terminate: (name, opts) => loopService.terminate(name, opts),
+    buildLeadPrompt: (state, notice) => loopService.buildLeadPrompt(state, notice),
+    buildReviewPrompt: (state) => loopService.buildReviewPrompt(state),
+    buildPostActionPrompt: (state, opts) => loopService.buildPostActionPrompt(state, opts),
+    resolveResumePoint: (state) => loopService.resolveResumePoint(state),
+    startSection: (name, index) => loopService.startSection(name, index),
+    recordTransition: (name, entry) => loopService.recordTransition(name, entry),
+    discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
+    recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
+    restoreState: (name, state) => loopService.restoreState(name, state),
+    getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
+    ...overrides,
+  }
+}
 
 /**
  * Minimal non-reentrant mutex emulating the runtime's per-loop state lock
@@ -202,7 +232,7 @@ describe('handleLoopRestart from stall_timeout', () => {
     }, { lastAuditResult: null })
   }
 
-  test('restart from stall_timeout resumes at persisted section/iteration with coding phase', async () => {
+  test('restart from stall_timeout keeps an open section in coding with a lead prompt on the auditor model', async () => {
     insertLoop({
       loopName: 'stall-loop',
       status: 'stalled',
@@ -211,6 +241,8 @@ describe('handleLoopRestart from stall_timeout', () => {
       iteration: 4,
       totalSections: 5,
       phase: 'coding',
+      auditorModel: 'prov/aud',
+      auditorVariant: 'audit-high',
     })
 
     sectionPlansRepo.bulkInsert({
@@ -226,6 +258,8 @@ describe('handleLoopRestart from stall_timeout', () => {
     })
     sectionPlansRepo.setStatus(PROJECT_ID, 'stall-loop', 0, 'completed')
     sectionPlansRepo.setStatus(PROJECT_ID, 'stall-loop', 1, 'completed')
+    sectionPlansRepo.setStatus(PROJECT_ID, 'stall-loop', 3, 'pending')
+    sectionPlansRepo.setStatus(PROJECT_ID, 'stall-loop', 4, 'pending')
     sectionPlansRepo.setStatus(PROJECT_ID, 'stall-loop', 2, 'in_progress')
 
     reviewFindingsRepo.write({
@@ -238,28 +272,12 @@ describe('handleLoopRestart from stall_timeout', () => {
       sectionIndex: 2,
     })
 
-    const noopFn = () => {}
-    const buildSectionInitialPromptSpy = vi.fn()
+    const buildLeadPromptSpy = vi.fn((state, notice) => loopService.buildLeadPrompt(state, notice))
 
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
+    const mockLoopService = mockLoopServiceFor(loopService, {
       recordFirstPromptSent: (name) => loopService.recordFirstPromptSent(name),
-      buildSectionInitialPrompt: buildSectionInitialPromptSpy,
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+      buildLeadPrompt: buildLeadPromptSpy,
+    })
 
     const { client } = createFakeForgeClient({
       session: {
@@ -304,7 +322,20 @@ describe('handleLoopRestart from stall_timeout', () => {
     expect(newState.iteration).toBe(1)
     expect(newState.totalSections).toBe(5)
 
-    expect(buildSectionInitialPromptSpy).toHaveBeenCalledTimes(1)
+    expect(buildLeadPromptSpy).toHaveBeenCalledTimes(1)
+    expect(buildLeadPromptSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ phase: 'coding', currentSectionIndex: 2 }),
+      expect.stringContaining('restarted'),
+    )
+
+    const promptCall = (client.session.promptAsync as any).mock.calls[0][0]
+    expect(promptCall.agent).toBe('lead-loop')
+    expect(promptCall.model).toEqual({ providerID: 'prov', modelID: 'aud' })
+    expect(promptCall.variant).toBe('audit-high')
+    const promptText = promptCall.parts[0].text as string
+    expect(promptText).toContain('Run tests')
+    expect(promptText).toContain('This loop was restarted')
+    expect(promptText).not.toContain('Warning on the current section')
 
     const retained = reviewFindingsRepo.listByLoopName(PROJECT_ID, 'stall-loop')
     expect(retained).toHaveLength(1)
@@ -312,91 +343,6 @@ describe('handleLoopRestart from stall_timeout', () => {
     const row = loopsRepo.get(PROJECT_ID, 'stall-loop')!
     expect(row.firstPromptSentAt).not.toBeNull()
     expect(row.startOwner).toMatch(/^.+:\d+:.+$/)
-  })
-
-  test('restart captures usage for and deletes the standby session before starting fresh', async () => {
-    insertLoop({
-      loopName: 'standby-restart-loop',
-      phase: 'auditing',
-      status: 'stalled',
-      terminationReason: 'stall_timeout',
-      standbySessionId: 'session-standby',
-    })
-
-    const loopSessionUsageRepo = createLoopSessionUsageRepo(db)
-    const noopFn = () => {}
-
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
-
-    const { client, calls } = createFakeForgeClient({
-      session: {
-        create: async () => ({ id: 'new-session-standby' }),
-        get: async () => ({}),
-        promptAsync: async () => {},
-        abort: async () => {},
-        delete: async () => {},
-        messages: async (params: any) => params.sessionID === 'session-standby'
-          ? [{
-              info: {
-                role: 'assistant',
-                finish: 'stop',
-                cost: 0.001,
-                tokens: { input: 120, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
-              },
-              parts: [{ type: 'text', text: 'Earlier coding turn.' }],
-            }]
-          : [],
-        status: async () => ({}),
-      },
-      workspace: { list: async () => [], remove: async () => {} },
-      toast: async () => {},
-    })
-
-    const { createForgeExecutionService } = await import('../../src/services/execution')
-
-    const service = createForgeExecutionService(
-      buildExecutionDeps(db, {
-        client,
-        loop: { service: mockLoopService as LoopService },
-        loopSessionUsageRepo,
-      }).deps,
-    )
-
-    const result = await service.dispatch(
-      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
-      {
-        type: 'loop.restart' as const,
-        selector: { kind: 'exact' as const, name: 'standby-restart-loop' },
-      },
-    )
-
-    expect(result.ok).toBe(true)
-
-    const usage = loopSessionUsageRepo.listSessionUsage(PROJECT_ID, 'standby-restart-loop')
-      .find((row) => row.sessionId === 'session-standby')
-    expect(usage?.role).toBe('code')
-    expect(usage?.inputTokens).toBe(120)
-    expect(
-      calls.some((call) => call.method === 'session.delete' && (call.params as any).sessionID === 'session-standby'),
-    ).toBe(true)
-    expect(loopsRepo.get(PROJECT_ID, 'standby-restart-loop')!.standbySessionId).toBeNull()
   })
 
   test('restart clears a pending handoff', async () => {
@@ -424,24 +370,7 @@ describe('handleLoopRestart from stall_timeout', () => {
 
     const noopFn = () => {}
 
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    const mockLoopService = mockLoopServiceFor(loopService)
 
     const { client } = createFakeForgeClient({
       session: {
@@ -480,7 +409,7 @@ describe('handleLoopRestart from stall_timeout', () => {
     expect((client.session.promptAsync as any).mock.calls).toHaveLength(1)
   })
 
-  test('restart of a non-sectioned loop sends the plan with the coder handoff instruction exactly once', async () => {
+  test('restart of a non-sectioned loop sends the plan with the lead handoff instruction exactly once', async () => {
     insertLoop({
       loopName: 'plan-restart-loop',
       phase: 'coding',
@@ -491,26 +420,7 @@ describe('handleLoopRestart from stall_timeout', () => {
     const planText = '# Plan Restart\n\nImplement the change.'
     plansRepo.writeForLoop(PROJECT_ID, 'plan-restart-loop', planText)
 
-    const noopFn = () => {}
-
-    const mockLoopService: Partial<LoopService> = {
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    const mockLoopService = mockLoopServiceFor(loopService)
 
     const { client } = createFakeForgeClient({
       session: {
@@ -542,12 +452,15 @@ describe('handleLoopRestart from stall_timeout', () => {
 
     expect(result.ok).toBe(true)
     expect((client.session.promptAsync as any).mock.calls).toHaveLength(1)
-    const promptText = (client.session.promptAsync as any).mock.calls[0][0].parts[0].text as string
-    expect(promptText.startsWith(planText)).toBe(true)
-    expect(promptText.match(/## Required: coder handoff/g)).toHaveLength(1)
+    const promptCall = (client.session.promptAsync as any).mock.calls[0][0]
+    expect(promptCall.agent).toBe('lead-loop')
+    const promptText = promptCall.parts[0].text as string
+    expect(promptText).toContain(planText)
+    expect(promptText).toContain('This loop was restarted')
+    expect(promptText.match(/## Finish with a handoff/g)).toHaveLength(1)
   })
 
-  test('restart with persisted current-section bug findings uses continuation prompt with remediation policy and full finding detail', async () => {
+  test('restart with persisted bug findings uses the lead prompt with full loop-wide finding detail', async () => {
     insertLoop({
       loopName: 'bug-restart-loop',
       status: 'stalled',
@@ -571,9 +484,9 @@ describe('handleLoopRestart from stall_timeout', () => {
     sectionPlansRepo.setStatus(PROJECT_ID, 'bug-restart-loop', 1, 'in_progress')
 
     const currentSectionDescription = 'Current section bug: the restart must inline this full description verbatim'
-    const currentSectionScenario = 'Scenario: restart with persisted current-section findings uses the continuation prompt'
+    const currentSectionScenario = 'Scenario: restart with persisted current-section findings uses the lead prompt'
     const earlierSectionDescription = 'Earlier section bug the restart prompt must include'
-    const laterSectionDescription = 'Later section bug that must not leak into the restart prompt'
+    const laterSectionDescription = 'Later section bug the restart prompt must also include'
     const warningDescription = 'Current section warning that must not leak into the restart prompt'
     const crossSectionDescription = 'Cross-section bug the restart prompt must include'
 
@@ -623,29 +536,10 @@ describe('handleLoopRestart from stall_timeout', () => {
       description: crossSectionDescription,
     })
 
-    const noopFn = () => {}
-    const buildSectionInitialPromptSpy = vi.fn()
-
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      buildSectionInitialPrompt: buildSectionInitialPromptSpy,
-      buildSectionContinuationPrompt: (state, notice, bugs) => loopService.buildSectionContinuationPrompt(state, notice, bugs),
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    const buildLeadPromptSpy = vi.fn((state, notice) => loopService.buildLeadPrompt(state, notice))
+    const mockLoopService = mockLoopServiceFor(loopService, {
+      buildLeadPrompt: buildLeadPromptSpy,
+    })
 
     const { client } = createFakeForgeClient({
       session: {
@@ -679,24 +573,212 @@ describe('handleLoopRestart from stall_timeout', () => {
     if (!result.ok) return
     expect(result.data.iteration).toBe(1)
 
+    expect(buildLeadPromptSpy).toHaveBeenCalledTimes(1)
+
     const promptCall = (client.session.promptAsync as any).mock.calls[0][0]
-    expect(promptCall.agent).toBe('code-loop')
+    expect(promptCall.agent).toBe('lead-loop')
     const promptText = promptCall.parts[0].text as string
 
     expect(promptText).toContain(currentSectionDescription)
     expect(promptText).toContain(currentSectionScenario)
-    expect(promptText).toContain('Remediation policy')
-    expect(promptText).toContain('[Loop section 2/3 -- iteration 1/10 (continuation)]')
+    expect(promptText).toContain('[Loop section 2/3 | iteration 1/10]')
+    expect(promptText).toContain('Open review findings (4)')
+    expect(promptText).toContain('content B')
 
     expect(promptText).toContain(earlierSectionDescription)
     expect(promptText).toContain(crossSectionDescription)
-    expect(promptText).not.toContain(laterSectionDescription)
+    expect(promptText).toContain(laterSectionDescription)
     expect(promptText).not.toContain(warningDescription)
-
-    expect(buildSectionInitialPromptSpy).not.toHaveBeenCalled()
 
     const retained = reviewFindingsRepo.listByLoopName(PROJECT_ID, 'bug-restart-loop')
     expect(retained).toHaveLength(5)
+  })
+
+  test('restart with all sections completed and open bugs starts a lead fix round', async () => {
+    insertLoop({
+      loopName: 'fix-round-loop',
+      status: 'stalled',
+      terminationReason: 'stall_timeout',
+      currentSectionIndex: 1,
+      iteration: 2,
+      totalSections: 2,
+      phase: 'coding',
+      auditorModel: 'prov/aud',
+    })
+    sectionPlansRepo.bulkInsert({
+      projectId: PROJECT_ID,
+      loopName: 'fix-round-loop',
+      sections: [
+        { index: 0, title: 'A', content: 'content A' },
+        { index: 1, title: 'B', content: 'content B' },
+      ],
+    })
+    sectionPlansRepo.setStatus(PROJECT_ID, 'fix-round-loop', 0, 'completed')
+    sectionPlansRepo.setStatus(PROJECT_ID, 'fix-round-loop', 1, 'completed')
+    const bugDescription = 'Open bug the fix round must resolve'
+    reviewFindingsRepo.write({
+      projectId: PROJECT_ID,
+      loopName: 'fix-round-loop',
+      file: 'src/fix.ts',
+      line: 12,
+      severity: 'bug',
+      description: bugDescription,
+      sectionIndex: 1,
+    })
+
+    const mockLoopService = mockLoopServiceFor(loopService)
+    const { client } = createFakeForgeClient({
+      session: {
+        create: async () => ({ id: 'fix-round-session' }),
+        get: async () => ({}),
+        promptAsync: async () => {},
+        abort: async () => {},
+        delete: async () => {},
+        messages: async () => [],
+        status: async () => ({}),
+      },
+      workspace: { list: async () => [], remove: async () => {} },
+      toast: async () => {},
+    })
+
+    const { createForgeExecutionService } = await import('../../src/services/execution')
+    const service = createForgeExecutionService(
+      buildExecutionDeps(db, { client, loop: { service: mockLoopService as LoopService } }).deps,
+    )
+    const result = await service.dispatch(
+      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
+      { type: 'loop.restart' as const, selector: { kind: 'exact' as const, name: 'fix-round-loop' } },
+    )
+
+    expect(result.ok).toBe(true)
+    const state = loopService.getActiveState('fix-round-loop')!
+    expect(state.phase).toBe('coding')
+    expect(state.currentSectionIndex).toBe(1)
+    const promptCall = (client.session.promptAsync as any).mock.calls[0][0]
+    expect(promptCall.agent).toBe('lead-loop')
+    expect(promptCall.model).toEqual({ providerID: 'prov', modelID: 'aud' })
+    const promptText = promptCall.parts[0].text as string
+    expect(promptText).toContain('[Loop fix round | iteration 1/10]')
+    expect(promptText).toContain(bugDescription)
+    expect(promptText).toContain('This loop was restarted')
+  })
+
+  test('restart with all sections completed and no bugs starts a fresh audit with the audit ruleset', async () => {
+    insertLoop({
+      loopName: 'completed-sections-loop',
+      status: 'stalled',
+      terminationReason: 'stall_timeout',
+      currentSectionIndex: 1,
+      iteration: 3,
+      totalSections: 2,
+      phase: 'coding',
+      auditorModel: 'prov/aud',
+    })
+    sectionPlansRepo.bulkInsert({
+      projectId: PROJECT_ID,
+      loopName: 'completed-sections-loop',
+      sections: [
+        { index: 0, title: 'A', content: 'content A' },
+        { index: 1, title: 'B', content: 'content B' },
+      ],
+    })
+    sectionPlansRepo.setStatus(PROJECT_ID, 'completed-sections-loop', 0, 'completed')
+    sectionPlansRepo.setStatus(PROJECT_ID, 'completed-sections-loop', 1, 'completed')
+
+    const buildReviewPromptSpy = vi.fn((state) => loopService.buildReviewPrompt(state))
+    const mockLoopService = mockLoopServiceFor(loopService, { buildReviewPrompt: buildReviewPromptSpy })
+    const { client } = createFakeForgeClient({
+      session: {
+        create: async () => ({ id: 'audit-session' }),
+        get: async () => ({}),
+        promptAsync: async () => {},
+        abort: async () => {},
+        delete: async () => {},
+        messages: async () => [],
+        status: async () => ({}),
+      },
+      workspace: { list: async () => [], remove: async () => {} },
+      toast: async () => {},
+    })
+
+    const { createForgeExecutionService } = await import('../../src/services/execution')
+    const service = createForgeExecutionService(
+      buildExecutionDeps(db, { client, loop: { service: mockLoopService as LoopService } }).deps,
+    )
+    const result = await service.dispatch(
+      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
+      { type: 'loop.restart' as const, selector: { kind: 'exact' as const, name: 'completed-sections-loop' } },
+    )
+
+    expect(result.ok).toBe(true)
+    const state = loopService.getActiveState('completed-sections-loop')!
+    expect(state.phase).toBe('auditing')
+    expect(buildReviewPromptSpy).toHaveBeenCalledTimes(1)
+    const createArgs = (client.session.create as any).mock.calls[0][0]
+    expect(createArgs.title).toBe(formatAuditSessionTitle('completed-sections-loop', 1))
+    expect(createArgs.permission).toEqual(buildAuditSessionPermissionRuleset(resolveLoopPermissionOptions(undefined)))
+    const promptCall = (client.session.promptAsync as any).mock.calls[0][0]
+    expect(promptCall.agent).toBe('auditor-loop')
+    expect(promptCall.model).toEqual({ providerID: 'prov', modelID: 'aud' })
+  })
+
+  test('restart starts a pending next section and moves currentSectionIndex to it', async () => {
+    insertLoop({
+      loopName: 'next-section-loop',
+      status: 'stalled',
+      terminationReason: 'stall_timeout',
+      currentSectionIndex: 0,
+      iteration: 2,
+      totalSections: 2,
+      phase: 'coding',
+      auditorModel: 'prov/aud',
+    })
+    sectionPlansRepo.bulkInsert({
+      projectId: PROJECT_ID,
+      loopName: 'next-section-loop',
+      sections: [
+        { index: 0, title: 'A', content: 'content A' },
+        { index: 1, title: 'B', content: 'Pending section B content' },
+      ],
+    })
+    sectionPlansRepo.setStatus(PROJECT_ID, 'next-section-loop', 0, 'completed')
+    sectionPlansRepo.setStatus(PROJECT_ID, 'next-section-loop', 1, 'pending')
+
+    const mockLoopService = mockLoopServiceFor(loopService)
+    const { client } = createFakeForgeClient({
+      session: {
+        create: async () => ({ id: 'next-section-session' }),
+        get: async () => ({}),
+        promptAsync: async () => {},
+        abort: async () => {},
+        delete: async () => {},
+        messages: async () => [],
+        status: async () => ({}),
+      },
+      workspace: { list: async () => [], remove: async () => {} },
+      toast: async () => {},
+    })
+
+    const { createForgeExecutionService } = await import('../../src/services/execution')
+    const service = createForgeExecutionService(
+      buildExecutionDeps(db, { client, loop: { service: mockLoopService as LoopService } }).deps,
+    )
+    const result = await service.dispatch(
+      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
+      { type: 'loop.restart' as const, selector: { kind: 'exact' as const, name: 'next-section-loop' } },
+    )
+
+    expect(result.ok).toBe(true)
+    const state = loopService.getActiveState('next-section-loop')!
+    expect(state.phase).toBe('coding')
+    expect(state.currentSectionIndex).toBe(1)
+    expect(sectionPlansRepo.get(PROJECT_ID, 'next-section-loop', 1)?.status).toBe('in_progress')
+    const promptCall = (client.session.promptAsync as any).mock.calls[0][0]
+    expect(promptCall.agent).toBe('lead-loop')
+    const promptText = promptCall.parts[0].text as string
+    expect(promptText).toContain('[Loop section 2/2 | iteration 1/10]')
+    expect(promptText).toContain('Pending section B content')
+    expect(promptText).toContain('This loop was restarted')
   })
 
   test('restart from stall_timeout resets iteration budget to 1', async () => {
@@ -724,27 +806,7 @@ describe('handleLoopRestart from stall_timeout', () => {
 
     const noopFn = () => {}
 
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      terminate: (name, opts) => loopService.terminate(name, opts),
-      buildSectionInitialPrompt: () => 'section prompt',
-      buildPostActionPrompt: () => 'post action prompt',
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    const mockLoopService = mockLoopServiceFor(loopService)
 
     const { client } = createFakeForgeClient({
       session: {
@@ -796,26 +858,7 @@ describe('handleLoopRestart from stall_timeout', () => {
     })
 
     const noopFn = () => {}
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      buildSectionInitialPrompt: () => 'section prompt',
-      buildPostActionPrompt: () => 'post action prompt',
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    const mockLoopService = mockLoopServiceFor(loopService)
 
     const { client } = createFakeForgeClient({
       session: {
@@ -873,26 +916,7 @@ describe('handleLoopRestart from stall_timeout', () => {
     })
 
     const noopFn = () => {}
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      buildSectionInitialPrompt: () => 'section prompt',
-      buildPostActionPrompt: () => 'post action prompt',
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    const mockLoopService = mockLoopServiceFor(loopService)
 
     const { client } = createFakeForgeClient({
       session: {
@@ -943,26 +967,7 @@ describe('handleLoopRestart from stall_timeout', () => {
     })
 
     const noopFn = () => {}
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      buildSectionInitialPrompt: () => 'section prompt',
-      buildPostActionPrompt: () => 'post action prompt',
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    const mockLoopService = mockLoopServiceFor(loopService)
 
     const { client } = createFakeForgeClient({
       session: {
@@ -1024,26 +1029,7 @@ describe('handleLoopRestart from stall_timeout', () => {
     })
 
     const noopFn = () => {}
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      buildSectionInitialPrompt: () => 'section prompt',
-      buildPostActionPrompt: () => 'post action prompt',
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    const mockLoopService = mockLoopServiceFor(loopService)
 
     const { client } = createFakeForgeClient({
       session: {
@@ -1123,30 +1109,13 @@ describe('handleLoopRestart from stall_timeout', () => {
       executionVariant: 'thinking-max',
     })
 
-    const noopFn = () => {}
     const buildPostActionPromptSpy = vi.fn()
-    const buildSectionInitialPromptSpy = vi.fn()
+    const buildLeadPromptSpy = vi.fn()
 
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
+    const mockLoopService = mockLoopServiceFor(loopService, {
       buildPostActionPrompt: buildPostActionPromptSpy,
-      buildSectionInitialPrompt: buildSectionInitialPromptSpy,
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+      buildLeadPrompt: buildLeadPromptSpy,
+    })
 
     const { client } = createFakeForgeClient({
       session: {
@@ -1193,7 +1162,7 @@ describe('handleLoopRestart from stall_timeout', () => {
 
     expect(buildPostActionPromptSpy).toHaveBeenCalledTimes(1)
     expect(buildPostActionPromptSpy).toHaveBeenCalledWith(expect.any(Object), { skill: 'pr-review', prompt: undefined })
-    expect(buildSectionInitialPromptSpy).not.toHaveBeenCalled()
+    expect(buildLeadPromptSpy).not.toHaveBeenCalled()
 
     // No configured post-action model → the auditor model is used, sent with the
     // auditor's variant (not the persisted execution variant).
@@ -1226,26 +1195,11 @@ describe('handleLoopRestart from stall_timeout', () => {
       toast: async () => {},
     })
 
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
+    const mockLoopService = mockLoopServiceFor(loopService, {
       registerLoopSession: (sid: string, name: string) => loopService.registerLoopSession(sid, name),
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
       setPhase: (name, phase) => loopService.setPhase(name, phase),
       recordFirstPromptSent: (name) => loopService.recordFirstPromptSent(name),
-      buildSectionInitialPrompt: () => 'section prompt',
-      buildPostActionPrompt: () => 'post action prompt',
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    })
 
     let capturedResolvedNew: string | null | undefined
     let capturedResolvedOld: string | null | undefined
@@ -1285,10 +1239,12 @@ describe('handleLoopRestart from stall_timeout', () => {
     // registered so concurrent observers never see the stale old session.
     expect(capturedResolvedNew).toBe('race-loop')
     expect(capturedResolvedOld).toBeNull()
-    expect(capturedPhase).toBe('coding')
+    expect(capturedPhase).toBe('auditing')
+    const promptCall = (client.session.promptAsync as any).mock.calls[0][0]
+    expect(promptCall.agent).toBe('auditor-loop')
   })
 
-  test('force-restart from auditing phase sends exactly one code prompt and detaches old session', async () => {
+  test('force-restart from auditing phase re-enters auditing with the audit ruleset and detaches old session', async () => {
     insertLoop({
       loopName: 'audit-restart-loop',
       phase: 'auditing',
@@ -1317,26 +1273,11 @@ describe('handleLoopRestart from stall_timeout', () => {
     let capturedResolvedOld: string | null | undefined
     let capturedPhase: string | null | undefined
 
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
+    const mockLoopService = mockLoopServiceFor(loopService, {
       registerLoopSession: (sid: string, name: string) => loopService.registerLoopSession(sid, name),
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
       setPhase: (name, phase) => loopService.setPhase(name, phase),
       recordFirstPromptSent: (name) => loopService.recordFirstPromptSent(name),
-      buildSectionInitialPrompt: () => 'section prompt',
-      buildPostActionPrompt: () => 'post action prompt',
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    })
 
     const { createForgeExecutionService } = await import('../../src/services/execution')
 
@@ -1371,14 +1312,18 @@ describe('handleLoopRestart from stall_timeout', () => {
     expect((client.session.create as any).mock.calls).toHaveLength(1)
     expect((client.session.promptAsync as any).mock.calls).toHaveLength(1)
 
-    // Prompt sent with code agent to new session
-    expect((client.session.promptAsync as any).mock.calls[0][0].agent).toBe('code-loop')
+    // Prompt sent with auditor agent to new session
+    expect((client.session.promptAsync as any).mock.calls[0][0].agent).toBe('auditor-loop')
     expect((client.session.promptAsync as any).mock.calls[0][0].sessionID).toBe('new-code-session')
+
+    const createArgs = (client.session.create as any).mock.calls[0][0]
+    expect(createArgs.title).toBe(formatAuditSessionTitle('audit-restart-loop', 1))
+    expect(createArgs.permission).toEqual(buildAuditSessionPermissionRuleset(resolveLoopPermissionOptions(undefined)))
 
     // At the moment runExclusive released, new session is registered and old is gone
     expect(capturedResolvedNew).toBe('audit-restart-loop')
     expect(capturedResolvedOld).toBeNull()
-    expect(capturedPhase).toBe('coding')
+    expect(capturedPhase).toBe('auditing')
 
     // Exactly one abort for the old session
     expect((client.session.abort as any).mock.calls).toHaveLength(1)
@@ -1402,27 +1347,10 @@ describe('handleLoopRestart from stall_timeout', () => {
     // loop.service.recordTransition. Delegate both to the real loopService so
     // the terminal row is persisted through the same shared path used by the
     // runtime.
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      terminate: (name, opts) => loopService.terminate(name, opts),
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
+    const mockLoopService = mockLoopServiceFor(loopService, {
       buildPostActionPrompt: () => 'should-not-be-called',
-      buildSectionInitialPrompt: () => 'should-not-be-called',
-    }
+      buildLeadPrompt: () => 'should-not-be-called',
+    })
 
     const { client } = createFakeForgeClient({
       session: {
@@ -1480,26 +1408,7 @@ describe('handleLoopRestart from stall_timeout', () => {
     configOverride?: Partial<PluginConfig>,
   ) {
     const noopFn = () => {}
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      buildSectionInitialPrompt: () => 'section prompt',
-      buildPostActionPrompt: () => 'post action prompt',
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    const mockLoopService = mockLoopServiceFor(loopService)
 
     const { client } = createFakeForgeClient({
       session: {
@@ -1599,9 +1508,9 @@ describe('handleLoopRestart from stall_timeout', () => {
     if (!result.ok) return
 
     const promptCall = (client.session.promptAsync as any).mock.calls[0][0]
-    expect(promptCall.agent).toBe('code-loop')
-    expect(promptCall.model).toEqual({ providerID: 'prov', modelID: 'exec' })
-    expect(promptCall.variant).toBeUndefined()
+    expect(promptCall.agent).toBe('lead-loop')
+    expect(promptCall.model).toEqual({ providerID: 'prov', modelID: 'oldaud' })
+    expect(promptCall.variant).toBe('high')
 
     const row = loopsRepo.get(PROJECT_ID, 'preserve-audit-loop')!
     expect(row.auditorModel).toBe('prov/oldaud')
@@ -1850,9 +1759,9 @@ describe('handleLoopRestart from stall_timeout', () => {
     if (!result.ok) return
 
     const promptCall = (client.session.promptAsync as any).mock.calls[0][0]
-    expect(promptCall.agent).toBe('code-loop')
-    expect(promptCall.model).toEqual({ providerID: 'prov', modelID: 'newexec' })
-    expect(promptCall.variant).toBe('max')
+    expect(promptCall.agent).toBe('lead-loop')
+    expect(promptCall.model).toEqual({ providerID: 'prov', modelID: 'oldaud' })
+    expect(promptCall.variant).toBe('high')
 
     const row = loopsRepo.get(PROJECT_ID, 'force-exec-override-loop')!
     expect(row.executionModel).toBe('prov/newexec')
@@ -2053,7 +1962,7 @@ describe('handleLoopRestart from stall_timeout', () => {
     expect(result.ok).toBe(true)
     if (!result.ok) return
 
-    expect((client.session.promptAsync as any).mock.calls[0][0].agent).toBe('code-loop')
+    expect((client.session.promptAsync as any).mock.calls[0][0].agent).toBe('lead-loop')
 
     const row = loopsRepo.get(PROJECT_ID, 'clear-agents-loop')!
     expect(row.executionAgent).toBeNull()
@@ -2319,28 +2228,9 @@ describe('handleLoopRestart restartability rules', () => {
 
   async function createMockService(opts?: { sandboxManager?: unknown; terminate?: (name: string, reason: any) => Promise<boolean>; config?: Record<string, any>; runExclusive?: (name: string, fn: () => Promise<any>) => Promise<any>; recordFirstPromptSent?: (name: string) => void }) {
     const noopFn = () => {}
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
+    const mockLoopService = mockLoopServiceFor(loopService, {
       recordFirstPromptSent: opts?.recordFirstPromptSent ?? noopFn,
-      terminate: (name, opts) => loopService.terminate(name, opts),
-      buildSectionInitialPrompt: () => 'section prompt',
-      buildPostActionPrompt: () => 'post action prompt',
-      buildContinuationPrompt: () => 'continuation prompt',
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    })
 
     const { client } = createFakeForgeClient({
       session: {
@@ -3137,12 +3027,19 @@ describe('handleLoopRestart restartability rules', () => {
       loopName,
       status: 'stalled',
       terminationReason: 'stall_timeout',
-      phase: 'auditing',
+      phase: 'coding',
       iteration: 3,
-      totalSections: 0,
+      totalSections: 1,
+      currentSectionIndex: 0,
     })
+    sectionPlansRepo.bulkInsert({
+      projectId: PROJECT_ID,
+      loopName,
+      sections: [{ index: 0, title: 'A', content: 'content A' }],
+    })
+    sectionPlansRepo.setStatus(PROJECT_ID, loopName, 0, 'completed')
 
-    const { service } = await createMockService()
+    const { service, client } = await createMockService()
 
     const result = await service.dispatch(
       { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
@@ -3153,14 +3050,13 @@ describe('handleLoopRestart restartability rules', () => {
     if (!result.ok) return
 
     const rows = loopTransitionsRepo.listForLoop(PROJECT_ID, loopName)
-    // Exactly one row: pre-prompt restart phase transition (auditing -> coding).
-    // The duplicate post-success log at the old line-2170 site is gone.
     expect(rows).toHaveLength(1)
     expect(rows[0].eventType).toBe('restart')
     expect(rows[0].transitionKind).toBe('phase')
-    expect(rows[0].fromPhase).toBe('auditing')
-    expect(rows[0].toPhase).toBe('coding')
-    // The loop is running again, so no terminate notify should have fired.
+    expect(rows[0].fromPhase).toBe('coding')
+    expect(rows[0].toPhase).toBe('auditing')
+    expect(loopService.getActiveState(loopName)?.phase).toBe('auditing')
+    expect((client.session.promptAsync as any).mock.calls[0][0].agent).toBe('auditor-loop')
     expect(notifySpy.mock.calls.find((c: any[]) => c[0] === 'terminate' && c[1] === loopName)).toBeUndefined()
   })
 
@@ -3197,10 +3093,17 @@ describe('handleLoopRestart restartability rules', () => {
       loopName,
       status: 'stalled',
       terminationReason: 'stall_timeout',
-      phase: 'auditing',
+      phase: 'coding',
       iteration: 2,
-      totalSections: 0,
+      totalSections: 1,
+      currentSectionIndex: 0,
     })
+    sectionPlansRepo.bulkInsert({
+      projectId: PROJECT_ID,
+      loopName,
+      sections: [{ index: 0, title: 'A', content: 'content A' }],
+    })
+    sectionPlansRepo.setStatus(PROJECT_ID, loopName, 0, 'completed')
 
     const { service, client } = await createMockService()
     ;(client.session.promptAsync as any).mockImplementation(async () => {
@@ -3216,31 +3119,24 @@ describe('handleLoopRestart restartability rules', () => {
     if (result.ok) return
 
     const rows = loopTransitionsRepo.listForLoop(PROJECT_ID, loopName)
-    // Two rows for an inactive rollback whose restart changed the phase:
-    //   1. previousPhase -> restartPhase (pre-prompt restart phase row)
-    //   2. restartPhase -> previousPhase (rollback restoration row)
-    // No terminal row — the inactive row is restored unchanged.
     expect(rows).toHaveLength(2)
     expect(rows[0].eventType).toBe('restart')
     expect(rows[0].transitionKind).toBe('phase')
-    expect(rows[0].fromPhase).toBe('auditing')
-    expect(rows[0].toPhase).toBe('coding')
+    expect(rows[0].fromPhase).toBe('coding')
+    expect(rows[0].toPhase).toBe('auditing')
     expect(rows[1].eventType).toBe('restart_prompt_failed')
     expect(rows[1].transitionKind).toBe('rollback')
-    expect(rows[1].fromPhase).toBe('coding')
-    expect(rows[1].toPhase).toBe('auditing')
+    expect(rows[1].fromPhase).toBe('auditing')
+    expect(rows[1].toPhase).toBe('coding')
     expect(rows[1].status).toBeNull()
     expect(rows[1].reason).toBeNull()
 
-    // Restore preserved the prior terminal row state — loop stays inactive.
     const restoredState = loopService.getAnyState(loopName)!
     expect(restoredState.active).toBe(false)
     expect(restoredState.status).toBe('stalled')
-    expect(restoredState.phase).toBe('auditing')
+    expect(restoredState.phase).toBe('coding')
     expect(restoredState.terminationReason).toBe('stall_timeout')
 
-    // No terminate notify fired (group orchestration must not learn about a
-    // no-op rollback on an already-stopped loop).
     expect(notifySpy.mock.calls.find((c: any[]) => c[0] === 'terminate' && c[1] === loopName)).toBeUndefined()
   })
 
@@ -3250,11 +3146,18 @@ describe('handleLoopRestart restartability rules', () => {
       loopName,
       status: 'running',
       terminationReason: null,
-      phase: 'auditing',
+      phase: 'coding',
       iteration: 4,
-      totalSections: 0,
+      totalSections: 1,
+      currentSectionIndex: 0,
       active: true,
     })
+    sectionPlansRepo.bulkInsert({
+      projectId: PROJECT_ID,
+      loopName,
+      sections: [{ index: 0, title: 'A', content: 'content A' }],
+    })
+    sectionPlansRepo.setStatus(PROJECT_ID, loopName, 0, 'completed')
 
     const { service, client } = await createMockService()
     ;(client.session.promptAsync as any).mockImplementation(async () => {
@@ -3270,26 +3173,22 @@ describe('handleLoopRestart restartability rules', () => {
     if (result.ok) return
 
     const rows = loopTransitionsRepo.listForLoop(PROJECT_ID, loopName)
-    // Ordered: previousPhase -> restartPhase (restart phase), restartPhase ->
-    // previousPhase (rollback), previousPhase -> null (terminate).
     expect(rows).toHaveLength(3)
     expect(rows[0].eventType).toBe('restart')
     expect(rows[0].transitionKind).toBe('phase')
-    expect(rows[0].fromPhase).toBe('auditing')
-    expect(rows[0].toPhase).toBe('coding')
+    expect(rows[0].fromPhase).toBe('coding')
+    expect(rows[0].toPhase).toBe('auditing')
     expect(rows[1].eventType).toBe('restart_prompt_failed')
     expect(rows[1].transitionKind).toBe('rollback')
-    expect(rows[1].fromPhase).toBe('coding')
-    expect(rows[1].toPhase).toBe('auditing')
+    expect(rows[1].fromPhase).toBe('auditing')
+    expect(rows[1].toPhase).toBe('coding')
     expect(rows[2].eventType).toBe('restart_prompt_failed')
     expect(rows[2].transitionKind).toBe('terminate')
-    expect(rows[2].fromPhase).toBe('auditing')
+    expect(rows[2].fromPhase).toBe('coding')
     expect(rows[2].toPhase).toBeNull()
     expect(rows[2].status).toBe('errored')
     expect(rows[2].reason).toBe('restart_prompt_failed')
 
-    // Active-rollback routed through loopService.terminate so group
-    // orchestration is informed via the terminate notify.
     const terminateNotify = notifySpy.mock.calls.find(
       (c: any[]) => c[0] === 'terminate' && c[1] === loopName,
     )
@@ -3299,7 +3198,7 @@ describe('handleLoopRestart restartability rules', () => {
     expect(restoredState.active).toBe(false)
     expect(restoredState.status).toBe('errored')
     expect(restoredState.terminationReason).toBe('restart_prompt_failed')
-    expect(restoredState.phase).toBe('auditing')
+    expect(restoredState.phase).toBe('coding')
   })
 
   test('provider-limit restart records only the terminal transition row and fires terminate notify', async () => {
@@ -3402,28 +3301,7 @@ describe('handleLoopRestart restartability rules', () => {
     }
 
     const noopFn = () => {}
-    const mockLoopService: Partial<LoopService> = {
-      buildPlanInitialPrompt: (text) => loopService.buildPlanInitialPrompt(text),
-      listActive: () => loopService.listActive(),
-      listRecent: () => loopService.listRecent(),
-      getActiveState: (name) => loopService.getActiveState(name),
-      getAnyState: (name) => loopService.getAnyState(name),
-      registerLoopSession: noopFn,
-      setState: (name, state) => loopService.setState(name, state),
-      deleteState: (name) => loopService.deleteState(name),
-      setPhase: noopFn,
-      recordFirstPromptSent: noopFn,
-      terminate: (name, opts) => loopService.terminate(name, opts),
-      buildSectionInitialPrompt: () => 'section prompt',
-      buildPostActionPrompt: () => 'post action prompt',
-      buildContinuationPrompt: () => 'continuation prompt',
-      recordTransition: (name, entry) => loopService.recordTransition(name, entry),
-      discardPendingHandoff: (name) => loopService.discardPendingHandoff(name),
-      recordTerminalTransition: (name, entry) => loopService.recordTerminalTransition(name, entry),
-      restoreState: (name, state) => loopService.restoreState(name, state),
-      getOutstandingFindings: (name, severity) => loopService.getOutstandingFindings(name, severity),
-      getBlockingBugFindings: (state) => loopService.getBlockingBugFindings(state),
-    }
+    const mockLoopService = mockLoopServiceFor(loopService)
 
     const { client } = createFakeForgeClient({
       session: {

@@ -4,6 +4,7 @@ import type { AgentConfig } from '../agents'
 import { DEFAULT_AGENT, USER_REPLACEABLE_AGENTS, type PluginCommand } from '../config'
 import { toV2PermissionMap } from '../client/v2-adapter'
 import { TEAM_TOOL_NAMES } from '../services/team-board'
+import { LOOP_MODEL_INPUT_LIMIT } from '../constants/loop'
 import { findLastIndex } from '../utils/array'
 import { errorMessage } from '../utils/error-message'
 import { parseModelString } from '../utils/model-fallback'
@@ -126,6 +127,27 @@ export function registerForgeAgentsV2(
       })
     }
     editor.default(DEFAULT_AGENT)
+  })
+}
+
+export function registerLoopModelSettingsV2(ctx: Pick<Plugin.Context, 'model'>) {
+  return ctx.model.transform((editor) => {
+    for (const model of editor.list()) {
+      const limits = [model.limit.input ?? 0, model.limit.context].filter((value) => value > 0)
+      const needsInputLimit = limits.length > 0 && Math.min(...limits) > LOOP_MODEL_INPUT_LIMIT
+      const hasCacheReadPrice = (model.cost ?? []).some((tier) => tier.cache.read > 0)
+      const needsWarming = hasCacheReadPrice && model.settings?.cache?.warming === undefined
+      if (!needsInputLimit && !needsWarming) continue
+      editor.update(model.providerID, model.id, (draft) => {
+        if (needsInputLimit) draft.limit.input = LOOP_MODEL_INPUT_LIMIT
+        if (needsWarming) {
+          draft.settings = {
+            ...draft.settings,
+            cache: { ...draft.settings?.cache, warming: true },
+          }
+        }
+      })
+    }
   })
 }
 

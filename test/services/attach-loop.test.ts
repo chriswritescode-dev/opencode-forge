@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
-import { buildExecutionDeps, makeLoopState } from '../helpers/loop-fixtures'
+import { buildExecutionDeps, buildLoopRuntime, makeLoopState } from '../helpers/loop-fixtures'
 import { createFakeForgeClient } from '../helpers/fake-client'
 import { createTestDb } from '../helpers/test-db'
 import { isStartInFlight } from '../../src/loop/start-owner'
@@ -40,7 +40,7 @@ describe('attachLoopToSession', () => {
     return { ...built, promptAsyncMock, fakeClient }
   }
 
-  test('disabled mode persists state and sends code-agent prompt', async () => {
+  test('disabled mode persists state and sends the lead prompt on the auditor model', async () => {
     const { deps, promptAsyncMock } = setupAttach()
 
     const { attachLoopToSession } = await import('../../src/services/execution')
@@ -58,6 +58,7 @@ describe('attachLoopToSession', () => {
         hostSessionId: 'host-sess',
         executionModel: 'prov/exec',
         auditorModel: 'prov/aud',
+        auditorVariant: 'audit-high',
         maxIterations: 50,
         sandboxEnabled: false,
         planText: '# Test Plan\n\nDo something.',
@@ -76,11 +77,13 @@ describe('attachLoopToSession', () => {
     expect(state!.phase).toBe('coding')
     expect(state!.maxIterations).toBe(50)
 
-    // Verify code-agent prompt was sent
+    // Verify the lead prompt was sent on the auditor model and variant
     await vi.waitFor(() => expect(promptAsyncMock).toHaveBeenCalledTimes(1))
     const promptCallArgs = promptAsyncMock.mock.calls[0]![0]
-    expect(promptCallArgs.agent).toBe('code-loop')
+    expect(promptCallArgs.agent).toBe('lead-loop')
     expect(promptCallArgs.sessionID).toBe('sess_abc')
+    expect(promptCallArgs.model).toEqual({ providerID: 'prov', modelID: 'aud' })
+    expect(promptCallArgs.variant).toBe('audit-high')
 
     // Verify watchdog was started
     await vi.waitFor(() => expect(deps.loopHandler!.startWatchdog).toHaveBeenCalledWith('my-loop'))
@@ -126,7 +129,7 @@ describe('attachLoopToSession', () => {
     const { deps, promptAsyncMock } = setupAttach()
 
     // Make promptAsync throw an error (port contract: throws on failure)
-    promptAsyncMock.mockImplementationOnce(async () => { throw new Error('network timeout') })
+    promptAsyncMock.mockImplementation(async () => { throw new Error('network timeout') })
     deps.loop.terminate = vi.fn(async () => true)
 
     const { attachLoopToSession } = await import('../../src/services/execution')
@@ -339,7 +342,7 @@ describe('attachLoopToSession', () => {
 
     await vi.waitFor(() => expect(promptAsyncMock).toHaveBeenCalledTimes(1))
     const promptCallArgs = promptAsyncMock.mock.calls[0]![0]
-    expect(promptCallArgs.agent).toBe('code-loop')
+    expect(promptCallArgs.agent).toBe('lead-loop')
   })
 
   test('attach falls back to single-prompt mode when no forge-section markers present', async () => {
@@ -380,8 +383,9 @@ describe('attachLoopToSession', () => {
     await waitForPrompt(promptAsyncMock)
     const promptCallArgs = promptAsyncMock.mock.calls[0]![0]
     const promptText = promptCallArgs.parts[0].text as string
-    expect(promptText.startsWith(planText)).toBe(true)
-    expect(promptText.match(/## Required: coder handoff/g)).toHaveLength(1)
+    expect(promptCallArgs.agent).toBe('lead-loop')
+    expect(promptText).toContain(planText)
+    expect(promptText).toContain('## Finish with a handoff')
   })
 
   test('attach falls back to single raw-plan dispatch when no markers and no phase headings', async () => {
@@ -416,9 +420,9 @@ describe('attachLoopToSession', () => {
 
     await vi.waitFor(() => expect(promptAsyncMock).toHaveBeenCalledTimes(1))
     const promptCallArgs = promptAsyncMock.mock.calls[0]![0]
-    expect(promptCallArgs.agent).toBe('code-loop')
+    expect(promptCallArgs.agent).toBe('lead-loop')
     expect(promptCallArgs.parts[0].text).toContain(planText)
-    expect((promptCallArgs.parts[0].text as string).match(/## Required: coder handoff/g)).toHaveLength(1)
+    expect(promptCallArgs.parts[0].text).toContain('## Finish with a handoff')
   })
 
   test('attach no longer creates a decomposer session', async () => {
@@ -447,7 +451,7 @@ describe('attachLoopToSession', () => {
 
     await vi.waitFor(() => expect(promptAsyncMock).toHaveBeenCalledTimes(1))
     const promptCallArgs = promptAsyncMock.mock.calls[0]![0]
-    expect(promptCallArgs.agent).toBe('code-loop')
+    expect(promptCallArgs.agent).toBe('lead-loop')
     expect(promptCallArgs.sessionID).toBe('sess_nodecomp')
 
     const state = (deps.loop.service as any).getActiveState('nodecomp-loop')
@@ -527,7 +531,7 @@ describe('attachLoopToSession', () => {
     expect(row!.auditorVariant).toBe('audit-high')
   })
 
-  test('attachLoopToSession uses a custom execution agent and sends the initial execution variant', async () => {
+  test('attachLoopToSession uses a custom execution agent for the lead prompt', async () => {
     const { deps, promptAsyncMock } = setupAttach()
 
     const { attachLoopToSession } = await import('../../src/services/execution')
@@ -559,7 +563,7 @@ describe('attachLoopToSession', () => {
     const promptCallArgs = promptAsyncMock.mock.calls[0]![0] as Record<string, unknown>
     expect(promptCallArgs.agent).toBe('custom-coder')
     expect(promptCallArgs.model).toEqual({ providerID: 'prov', modelID: 'exec' })
-    expect(promptCallArgs.variant).toBe('high')
+    expect(promptCallArgs.variant).toBeUndefined()
   })
 
   test('a loop cancelled during the code-graph snapshot sends no prompt and starts no watchdog', async () => {
@@ -810,27 +814,62 @@ describe('attachLoopToSession', () => {
     await vi.waitFor(() => expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false))
   })
 
-  test('terminates with provider_limit when the first prompt hits a provider limit', async () => {
-    const { deps, promptAsyncMock } = setupAttach()
+  test('a provider limit on the first prompt moves to the next auditor fallback model', async () => {
     const loopName = 'first-prompt-provider-limit'
-
-    promptAsyncMock.mockImplementation(async () => {
-      throw { name: 'APIError', data: { message: 'You have reached your usage limit', statusCode: 429 } }
+    const promptAsyncMock = vi.fn(async (args: { model?: { providerID: string; modelID: string } }) => {
+      if (args.model?.modelID !== 'fb') {
+        throw { name: 'APIError', data: { message: 'You have reached your usage limit', statusCode: 429 } }
+      }
     })
-    deps.loop.terminate = vi.fn(async () => true)
+    const { client } = createFakeForgeClient({
+      session: {
+        create: async () => ({ id: 'new-session' }),
+        get: async () => ({}),
+        promptAsync: promptAsyncMock,
+        abort: async () => {},
+        messages: async () => [],
+        status: async () => ({}),
+      },
+    })
+    const runtime = buildLoopRuntime(db, {
+      client,
+      directory: '/tmp/test',
+      config: {
+        executionModel: 'prov/exec',
+        auditorFallbackModels: [{ model: 'prov/fb', variant: 'fb-high' }],
+        loop: { enabled: true },
+      },
+    })
+    runtime.loop.snapshotSectionCodeGraph = async () => {}
+    const { deps } = buildExecutionDeps(db, { client, loop: runtime.loop as any })
+    const terminateSpy = vi.fn(async () => true)
+    deps.loop.terminate = terminateSpy
 
     const { attachLoopToSession } = await import('../../src/services/execution')
     const result = await attachLoopToSession(
       deps as any,
       { surface: 'tui', projectId: PROJECT_ID, directory: '/tmp/test' },
-      sectionedAttachInput(loopName, 'sess_provider_limit'),
+      {
+        ...sectionedAttachInput(loopName, 'sess_provider_limit'),
+        auditorModel: 'prov/aud',
+        auditorVariant: 'audit-high',
+      },
     )
 
     expect(result.ok).toBe(true)
-    await vi.waitFor(() => expect(deps.loop.terminate).toHaveBeenCalledWith(
-      loopName,
-      expect.objectContaining({ kind: 'provider_limit', message: expect.stringContaining('usage limit') }),
-    ))
+    await vi.waitFor(() => {
+      const fallbackCall = promptAsyncMock.mock.calls.find((call) => call[0].model?.modelID === 'fb')
+      expect(fallbackCall).toBeDefined()
+    })
+    const fallbackCall = promptAsyncMock.mock.calls.find((call) => call[0].model?.modelID === 'fb')![0] as Record<string, unknown>
+    expect(fallbackCall.model).toEqual({ providerID: 'prov', modelID: 'fb' })
+    expect(fallbackCall.variant).toBe('fb-high')
+    expect(fallbackCall.agent).toBe('lead-loop')
+    expect(fallbackCall.parts).toEqual([{ type: 'text', text: expect.stringContaining('provider limit') }])
+    expect(terminateSpy).not.toHaveBeenCalled()
+    const state = runtime.loop.service.getActiveState(loopName)
+    expect(state?.active).toBe(true)
+    expect(state?.auditorFallbackIndex).toBe(1)
   })
 
   test('retries recording the first prompt when the marker write fails transiently', async () => {

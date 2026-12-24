@@ -1,4 +1,4 @@
-import { collectLoopPermissionConfigWarnings, collectSessionReuseConfigWarnings } from '../constants/loop'
+import { collectLoopPermissionConfigWarnings } from '../constants/loop'
 import { isForgeWorktreeDir } from '../workspace/forge-naming'
 import type { Logger, PluginConfig } from '../types'
 
@@ -36,5 +36,9 @@ export function emitLoopSessionReuseConfigWarnings(
   directory: string,
   sink: LoopPermissionWarningSink,
 ): void {
-  emitLoopConfigWarnings(collectSessionReuseConfigWarnings(config), dataDir, directory, sink)
+  const loop = config?.loop
+  const warnings = loop && 'sessionReuse' in loop && loop.sessionReuse !== undefined
+    ? ['loop.sessionReuse is ignored: every loop section now starts in a new session']
+    : []
+  emitLoopConfigWarnings(warnings, dataDir, directory, sink)
 }

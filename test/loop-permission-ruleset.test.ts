@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, beforeEach } from 'vitest'
-import { buildLoopPermissionRuleset, buildAuditSessionPermissionRuleset, buildPostActionPermissionRuleset, parseLoopPermissionRules } from '../src/constants/loop'
+import { buildLoopPermissionRuleset, buildAuditSessionPermissionRuleset, buildPermissionRulesetForPhase, buildPostActionPermissionRuleset, parseLoopPermissionRules } from '../src/constants/loop'
 import { createLoopPermissionPatcher, __resetLoopPermissionCache } from '../src/hooks/loop-permission'
 import { createAuditSession } from '../src/utils/audit-session'
 import { createLoopSessionWithWorkspace } from '../src/utils/loop-session'
@@ -121,8 +121,6 @@ describe('createAuditSession passes audit permission rules into session creation
       client,
       loopName: 'permission-loop',
       iteration: 1,
-      currentSectionIndex: 0,
-      totalSections: 1,
       worktreeDir: '/tmp/permission-loop',
       prompt: 'audit',
       logger,
@@ -241,6 +239,76 @@ describe('createLoopPermissionPatcher (session.created path)', () => {
       sessionID: 'parent-session',
       directory: '/repo/.worktrees/active-loop',
     })
+    expect(mockUpdate).toHaveBeenCalledWith({
+      sessionID: 'child-session',
+      directory: '/repo/.worktrees/active-loop',
+      permission: parentPermission,
+    })
+  })
+
+  test('drops edit and write denies from inherited rules for a coding-phase child', async () => {
+    const parentPermission = buildPermissionRulesetForPhase('coding')
+    const mockGet = vi.fn(async () => ({ permission: parentPermission }))
+    const mockUpdate = vi.fn(async () => {})
+    const logger = createMockLogger()
+
+    const hook = createLoopPermissionPatcher({
+      client: { session: { get: mockGet, update: mockUpdate } } as any,
+      sessionLoopResolver: {
+        resolveActiveLoopForSession: vi.fn(async () => ({
+          loopName: 'active-loop',
+          active: true,
+          phase: 'coding',
+          worktreeDir: '/repo/.worktrees/active-loop',
+          sandbox: true,
+        })),
+      } as any,
+      directory: '/repo',
+      logger,
+    })
+
+    await hook.onSessionCreated({
+      event: {
+        type: 'session.created',
+        properties: { info: { id: 'child-session', parentID: 'parent-session' } },
+      },
+    })
+
+    const applied = (mockUpdate.mock.calls[0] as unknown as [{ permission: Array<{ permission: string; pattern: string; action: string }> }])[0].permission
+    expect(applied.some((r) => r.permission === 'edit' && r.action === 'deny')).toBe(false)
+    expect(applied.some((r) => r.permission === 'write' && r.action === 'deny')).toBe(false)
+    expect(applied).toContainEqual({ permission: '*', pattern: '*', action: 'allow' })
+    expect(applied).toContainEqual({ permission: 'review-write', pattern: '*', action: 'deny' })
+  })
+
+  test('keeps edit and write denies from inherited rules for an auditing-phase child', async () => {
+    const parentPermission = buildPermissionRulesetForPhase('coding')
+    const mockGet = vi.fn(async () => ({ permission: parentPermission }))
+    const mockUpdate = vi.fn(async () => {})
+    const logger = createMockLogger()
+
+    const hook = createLoopPermissionPatcher({
+      client: { session: { get: mockGet, update: mockUpdate } } as any,
+      sessionLoopResolver: {
+        resolveActiveLoopForSession: vi.fn(async () => ({
+          loopName: 'active-loop',
+          active: true,
+          phase: 'auditing',
+          worktreeDir: '/repo/.worktrees/active-loop',
+          sandbox: true,
+        })),
+      } as any,
+      directory: '/repo',
+      logger,
+    })
+
+    await hook.onSessionCreated({
+      event: {
+        type: 'session.created',
+        properties: { info: { id: 'child-session', parentID: 'parent-session' } },
+      },
+    })
+
     expect(mockUpdate).toHaveBeenCalledWith({
       sessionID: 'child-session',
       directory: '/repo/.worktrees/active-loop',

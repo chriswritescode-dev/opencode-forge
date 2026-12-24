@@ -6,12 +6,12 @@ import { statementChanges } from '../sqlite-open'
 import { LOOP_STATUSES, type LoopStatus } from '../../constants/loop'
 import { findPartialMatch } from '../../utils/partial-match'
 import {
-  auditorHandoffSchema,
-  coderHandoffSchema,
+  auditorHandoffStoredSchema,
+  coderHandoffStoredSchema,
   LOOP_HANDOFF_PHASES,
   LOOP_HANDOFF_ROLES,
   LOOP_HANDOFF_STATUSES,
-  postActionCompleteSchema,
+  postActionCompleteStoredSchema,
   type LoopHandoffPhase,
   type LoopHandoffRecord,
   type LoopHandoffRecordFor,
@@ -186,11 +186,10 @@ export interface LoopsRepo {
   advanceAuditorFallbackIndex(projectId: string, loopName: string, fromIndex: number, toIndex: number): number | null
   resetAuditorFallbackIndex(projectId: string, loopName: string): boolean
   setCurrentSessionId(projectId: string, loopName: string, sessionId: string): void
-  setStandbySessionId(projectId: string, loopName: string, sessionId: string | null): void
   setFirstPromptSentAt(projectId: string, loopName: string, at: number): void
   setWorkspaceId(projectId: string, loopName: string, workspaceId: string): void
   clearWorkspaceId(projectId: string, loopName: string): void
-  setModelFailed(projectId: string, loopName: string, failed: boolean): void
+  setAuditCount(projectId: string, loopName: string, auditCount: number): void
   setLastAuditResult(projectId: string, loopName: string, text: string): void
   clearLastAuditResult(projectId: string, loopName: string): void
   setPostActionReport(projectId: string, loopName: string, text: string): void
@@ -401,7 +400,7 @@ function mapHandoffRow(raw: z.infer<typeof loopHandoffRowSchema>, logger?: Logge
   const roleLabel = role === 'post_action' ? 'post-action' : role
   switch (role) {
     case 'coder': {
-      const parsed = coderHandoffSchema.safeParse(parsedPayload)
+      const parsed = coderHandoffStoredSchema.safeParse(parsedPayload)
       if (!parsed.success) {
         logger?.error(`LoopsRepo: invalid ${roleLabel} handoff payload for handoff ${String(raw.id)}`, parsed.error)
         return null
@@ -409,7 +408,7 @@ function mapHandoffRow(raw: z.infer<typeof loopHandoffRowSchema>, logger?: Logge
       return { ...base, role, payload: parsed.data }
     }
     case 'auditor': {
-      const parsed = auditorHandoffSchema.safeParse(parsedPayload)
+      const parsed = auditorHandoffStoredSchema.safeParse(parsedPayload)
       if (!parsed.success) {
         logger?.error(`LoopsRepo: invalid ${roleLabel} handoff payload for handoff ${String(raw.id)}`, parsed.error)
         return null
@@ -417,7 +416,7 @@ function mapHandoffRow(raw: z.infer<typeof loopHandoffRowSchema>, logger?: Logge
       return { ...base, role, payload: parsed.data }
     }
     case 'post_action': {
-      const parsed = postActionCompleteSchema.safeParse(parsedPayload)
+      const parsed = postActionCompleteStoredSchema.safeParse(parsedPayload)
       if (!parsed.success) {
         logger?.error(`LoopsRepo: invalid ${roleLabel} handoff payload for handoff ${String(raw.id)}`, parsed.error)
         return null
@@ -539,11 +538,6 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
     WHERE project_id = ? AND loop_name = ?
   `)
 
-  const setStandbySessionIdStmt = db.prepare(`
-    UPDATE loops SET standby_session_id = ?
-    WHERE project_id = ? AND loop_name = ?
-  `)
-
   const setFirstPromptSentAtStmt = db.prepare(`
     UPDATE loops SET first_prompt_sent_at = ?
     WHERE project_id = ? AND loop_name = ?
@@ -561,8 +555,8 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
     WHERE project_id = ? AND loop_name = ?
   `)
 
-  const setModelFailedStmt = db.prepare(`
-    UPDATE loops SET model_failed = ?
+  const setAuditCountStmt = db.prepare(`
+    UPDATE loops SET audit_count = ?
     WHERE project_id = ? AND loop_name = ?
   `)
 
@@ -886,10 +880,6 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
       setCurrentSessionIdStmt.run(sessionId, projectId, loopName)
     },
 
-    setStandbySessionId(projectId: string, loopName: string, sessionId: string | null): void {
-      setStandbySessionIdStmt.run(sessionId, projectId, loopName)
-    },
-
     setFirstPromptSentAt(projectId: string, loopName: string, at: number): void {
       setFirstPromptSentAtStmt.run(at, projectId, loopName)
     },
@@ -902,8 +892,8 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
       clearWorkspaceIdStmt.run(projectId, loopName)
     },
 
-    setModelFailed(projectId: string, loopName: string, failed: boolean): void {
-      setModelFailedStmt.run(failed ? 1 : 0, projectId, loopName)
+    setAuditCount(projectId: string, loopName: string, auditCount: number): void {
+      setAuditCountStmt.run(auditCount, projectId, loopName)
     },
 
     setLastAuditResult(projectId: string, loopName: string, text: string): void {

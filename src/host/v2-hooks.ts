@@ -46,6 +46,7 @@ export type ForgeHooksV2Core = Pick<
   | 'sandboxModeDenyRules'
   | 'shellShimPath'
   | 'logger'
+  | 'loopMinionModel'
 >
 
 export type ForgeHooksV2CoreGetter = () => Promise<ForgeHooksV2Core | null>
@@ -186,6 +187,7 @@ async function applySandboxModeDeny(
 
 interface ToolExecuteBeforeEvent {
   tool: string
+  sessionID: string
   input: unknown
 }
 
@@ -240,6 +242,21 @@ async function applySubagentDefaultModel(
   }
 }
 
+async function applyLoopMinionModel(core: ForgeHooksV2Core, event: ToolExecuteBeforeEvent): Promise<void> {
+  if (event.tool !== SUBAGENT_TOOL) return
+  const launchInput = subagentLaunchInputSchema.safeParse(event.input)
+  if (!launchInput.success) return
+  if (launchInput.data.agent !== 'minion') return
+  if (launchInput.data.sessionID !== undefined && launchInput.data.sessionID !== '') return
+  try {
+    const model = await core.loopMinionModel(event.sessionID)
+    if (!model) return
+    event.input = { ...launchInput.data, model }
+  } catch (err) {
+    core.logger.log(`[forge] Failed to resolve the loop model for a minion launch: ${errorMessage(err)}`)
+  }
+}
+
 async function shouldInsertSystemAddendum(ctx: Pick<Plugin.Context, 'agent'>, agentID: string): Promise<boolean> {
   try {
     const resolved = await ctx.agent.get({ agentID })
@@ -275,6 +292,7 @@ export async function registerForgeHooksV2(
       }
       return
     }
+    await applyLoopMinionModel(core, event)
     const input = { tool: toV1ToolName(event.tool), sessionID: event.sessionID, callID: event.id }
     const output = { args: toolArgsSchema.safeParse(event.input).data ?? {} }
     await core.toolBefore(input, output)

@@ -291,33 +291,6 @@ describe('LoopChangeNotifier', () => {
     })
   })
 
-  describe('setModelFailed', () => {
-    it('should be called with model-failed reason when setModelFailed is called', () => {
-      const { mockLoopsRepo, mockPlansRepo, mockReviewFindingsRepo, mockLogger } = createMockRepos()
-      const notifyCalls: Array<{ reason: string; loopName: string }> = []
-      const notify: LoopChangeNotifier = (reason, loopName, _hint) => {
-        notifyCalls.push({ reason, loopName })
-      }
-
-      const loop = createLoop({
-        loopsRepo: mockLoopsRepo,
-        plansRepo: mockPlansRepo,
-        reviewFindingsRepo: mockReviewFindingsRepo,
-        projectId: 'test-project',
-        logger: mockLogger,
-        client: {} as any,
-        getConfig: () => ({} as any),
-        notify,
-      })
-
-      loop.service.setModelFailed('test-loop', true)
-
-      expect(notifyCalls.length).toBe(1)
-      expect(notifyCalls[0].reason).toBe('model-failed')
-      expect(notifyCalls[0].loopName).toBe('test-loop')
-    })
-  })
-
   describe('setLastAuditResult', () => {
     it('should be called with audit-result reason when setLastAuditResult is called', () => {
       const { mockLoopsRepo, mockPlansRepo, mockReviewFindingsRepo, mockLogger } = createMockRepos()

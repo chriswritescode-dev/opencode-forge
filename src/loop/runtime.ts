@@ -15,13 +15,14 @@ import type { LoopTransitionsRepo } from '../storage/repos/loop-transitions-repo
 import type { PlanAmendmentsRepo } from '../storage/repos/plan-amendments-repo'
 import { didAmendmentEditSection } from '../storage/repos/plan-amendments-repo'
 import type { LoopAttemptsRepo } from '../storage/repos/loop-attempts-repo'
+import type { LoopChecksRepo } from '../storage/repos/loop-checks-repo'
 import { activeLoopSessions, createLoopWatchdog, type LoopWatchdogStallInfo, type LoopWatchdogRecoveryContext } from '../hooks/watchdog'
-import { resolveLoopModel, resolveLoopAuditorChoice, buildAuditorModelChain, nextAuditorFallbackIndex, isAuditorPhase, usageRoleForPhase, standbyPhaseFor, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../utils/loop-helpers'
+import { resolveLoopAuditorChoice, buildAuditorModelChain, nextAuditorFallbackIndex, usesAuditorModel, usageRoleForPhase, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../utils/loop-helpers'
 import { parseModelString } from '../utils/model-fallback'
 import type { createSandboxManager } from '../sandbox/manager'
 import { canonicalizePath } from '../sandbox/path'
 import { resolveSandboxExecutableContext } from '../sandbox/executable-modes'
-import { buildPermissionRulesetForPhase, isCodeGraphEnabled, LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME, resolveSessionReuseContextPercent, type LoopPermissionRulesetOptions, type LoopPhaseToolName, type LoopSessionReuseRole } from '../constants/loop'
+import { buildPermissionRulesetForPhase, isCodeGraphEnabled, LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME, type LoopPermissionRulesetOptions, type LoopPhaseToolName } from '../constants/loop'
 import { resolveLoopPermissionOptionsForWorkspace } from '../utils/loop-permission-options'
 import { createLoopSessionWithWorkspace, deleteSessionBestEffort } from '../utils/loop-session'
 import { createAuditSession, promptAuditSession } from '../utils/audit-session'
@@ -35,8 +36,9 @@ import {
 } from './in-flight-guard'
 import type { TerminationReason } from './termination'
 import { terminationStatusFor, terminationReasonToString } from './termination'
-import { nextTransition, type TransitionEvent, type Transition } from './transitions'
+import { nextTransition } from './transitions'
 import { createUsageCapture } from './runtime-usage'
+import type { UsageRole } from './token-usage'
 import { createPromptDispatch } from './runtime-prompt'
 import { createWorkspaceLifecycle, isWorkspaceNotFoundError } from './runtime-workspace'
 import { loopRegistry } from '../utils/loop-registry'
@@ -49,7 +51,8 @@ import {
   sectionCodeGraphReportPath,
   type CodeGraphTarget,
 } from './code-graph'
-import { listSnapshotChangedRanges } from '../utils/audit-snapshot'
+import { computeWorktreeState, listSnapshotChangedRanges } from '../utils/audit-snapshot'
+import { toWorktreeCwd, validateCheckClaims } from './checks'
 import { extractSectionFiles } from '../utils/plan-structure'
 import { clearStartInFlightForGeneration, isInterruptedStart } from './start-owner'
 
@@ -58,8 +61,8 @@ import { resolvePostActionConfig } from './post-action-config'
 import type { GitService } from '../utils/git-service'
 import { commitWorktreeChanges } from '../workspace/worktree-commit'
 import { truncateAtWordBoundary } from '../utils/format'
-import { buildBackgroundStallPrompt, buildHandoffNudgePrompt, buildLoopResumePrompt } from './prompts'
-import { formatAuditHandoffResult, formatCoderHandoff, formatPostActionReport, formatPostActionSummary, formatSectionSummary, handoffCompletionKey, handoffRoleForPhase, parseHandoffWriteInput, type HandoffArgs, type LoopHandoffRecordFor, type LoopHandoffRole } from './handoff'
+import { buildBackgroundStallPrompt, buildHandoffNudgePrompt, buildLoopResumePrompt, buildModelSwitchPrompt } from './prompts'
+import { formatCoderHandoff, formatPostActionReport, formatPostActionSummary, formatReviewResult, formatSectionSummary, handoffCompletionKey, handoffRoleForPhase, parseHandoffWriteInput, type HandoffArgs, type LoopHandoffRecordFor, type LoopHandoffRole } from './handoff'
 import { z, type ZodError } from 'zod'
 
 export interface LoopEvent {
@@ -87,6 +90,7 @@ export interface LoopRuntimeDeps {
   loopTransitionsRepo?: LoopTransitionsRepo
   planAmendmentsRepo?: PlanAmendmentsRepo
   loopAttemptsRepo?: LoopAttemptsRepo
+  loopChecksRepo?: LoopChecksRepo
   loopService?: LoopService
   gitService?: GitService
   getParentSessionId?: (sessionId: string) => Promise<string | null>
@@ -234,7 +238,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       resolveSandboxExecutableContext(deps.sandboxManager, state),
     )
     if (outcome === 'failed') {
-      logger.log(`Loop: section checkpoint commit failed for ${state.loopName ?? 'unknown'}; next section audit will see the accumulated diff`)
+      logger.log(`Loop: section checkpoint commit failed for ${state.loopName ?? 'unknown'}; the final review will see the accumulated diff`)
     } else if (outcome === 'committed') {
       logger.log(`Loop: committed section checkpoint "${message}" for ${state.loopName ?? 'unknown'}`)
     }
@@ -297,7 +301,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
 
   interface RetainedSessionMeta {
     sessionId: string
-    role: 'code' | 'auditor'
+    role: UsageRole
     fallbackModel: string | undefined
     directory: string
   }
@@ -342,22 +346,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     })
   }
 
-  function logTransition(
-    loopName: string,
-    state: LoopState,
-    event: TransitionEvent,
-    trans: Transition,
-    toPhase: LoopState['phase'] | null,
-  ): void {
-    if (trans.kind === 'noop' || trans.kind === 'terminate') return
-    recordTransitionEntry(loopName, state, {
-      eventType: event.type,
-      transitionKind: trans.kind,
-      fromPhase: state.phase,
-      toPhase,
-    })
-  }
-
   async function resolveSessionLoopName(sessionId: string, strict = false): Promise<string | null> {
     const direct = loopService.resolveLoopName(sessionId)
     if (direct) return direct
@@ -387,14 +375,44 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     const statuses = await fetchSessionStatuses(state.worktreeDir)
     if (!statuses) throw new Error('Session status is unavailable')
     const active = await activeLoopSessions(statuses, state.loopName, sessionId => tolerateUndeterminedParent(resolveSessionLoopName(sessionId, true)))
-    return active
-      .map(([sessionId]) => sessionId)
-      .filter((sessionId) => sessionId !== state.standbySessionId)
+    return active.map(([sessionId]) => sessionId)
   }
 
   async function findBusyChildSessions(state: LoopState): Promise<string[]> {
     const busy = await findBusyLoopSessions(state)
     return busy.filter((sessionId) => sessionId !== state.sessionId)
+  }
+
+  async function abortLoopSessionTree(state: LoopState, childSessions: string[]): Promise<void> {
+    for (const childSessionId of childSessions) {
+      try {
+        await client.session.abort({ sessionID: childSessionId, directory: state.worktreeDir })
+      } catch (err) {
+        logger.log(`Loop: could not abort child session ${childSessionId} for ${state.loopName ?? 'unknown'}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    if (childSessions.length > 0) {
+      const pending = new Set(childSessions)
+      const deadline = Date.now() + 3000
+      while (pending.size > 0) {
+        let statuses: SessionStatus | null
+        try {
+          statuses = await fetchSessionStatuses(state.worktreeDir)
+        } catch (err) {
+          logger.log(`Loop: could not poll child session statuses for ${state.loopName ?? 'unknown'}: ${err instanceof Error ? err.message : String(err)}`)
+          break
+        }
+        if (!statuses) break
+        for (const childSessionId of pending) {
+          const status = statuses[childSessionId]
+          if (!status || (status.type !== 'busy' && status.type !== 'retry')) pending.delete(childSessionId)
+        }
+        if (pending.size === 0 || Date.now() >= deadline) break
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    await client.session.abort({ sessionID: state.sessionId, directory: state.worktreeDir })
   }
 
   function clearHandoffDeferTimer(loopName: string): void {
@@ -485,25 +503,38 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       }, input.args)
       if (!parsed.ok) return { ok: false, error: formatHandoffValidationError(parsed.error) }
 
-      if (parsed.input.role === 'auditor') {
+      if (parsed.input.role === 'coder') {
         const payload = parsed.input.payload
-        if (state.totalSections > 0) {
-          const blocking = loopService.getBlockingBugFindings(state)
-          if (blocking.length === 0 && !payload.summary) {
-            return { ok: false, error: 'This section has no blocking bug findings, so it is clean: pass summary { done, deviations, followUps }.' }
+        const problems: string[] = []
+        if (deps.loopChecksRepo) {
+          const checksRepo = deps.loopChecksRepo
+          const currentState = await computeWorktreeState(state.worktreeDir, logger).catch((err) => {
+            logger.log(`Loop: could not compute worktree state for handoff validation in ${state.loopName}: ${err instanceof Error ? err.message : String(err)}`)
+            return null
+          })
+          const verification = payload.verification.map((entry) => ({
+            ...entry,
+            cwd: toWorktreeCwd(state.worktreeDir, entry.cwd),
+          }))
+          problems.push(...validateCheckClaims({
+            verification,
+            deviations: payload.deviations,
+            requiredCommands: loopService.getRequiredChecks(state),
+            currentState,
+            findLatest: (command, cwd) => {
+              const row = checksRepo.latest(projectId, state.loopName, command, cwd)
+              return row ? { exitCode: row.exitCode, stateBefore: row.stateBefore, stateAfter: row.stateAfter } : null
+            },
+          }))
+        }
+        if (loopService.isCurrentSectionOpen(state)) {
+          const currentSectionAmended = loopService.getPlanAmendments(state).some(a => a.appliedAtSection === state.currentSectionIndex && didAmendmentEditSection(a, state.currentSectionIndex))
+          if (currentSectionAmended && payload.deviations.length === 0) {
+            problems.push("This section's plan was amended; record the change and its reason in deviations.")
           }
-          if (blocking.length > 0 && payload.summary) {
-            const noun = blocking.length === 1 ? 'finding remains' : 'findings remain'
-            return { ok: false, error: `${blocking.length} blocking bug ${noun} open; omit summary or resolve them first.` }
-          }
-          if (blocking.length === 0 && payload.summary) {
-            const currentSectionAmended = loopService.getPlanAmendments(state).some(a => a.appliedAtSection === state.currentSectionIndex && didAmendmentEditSection(a, state.currentSectionIndex))
-            if (currentSectionAmended && payload.summary.deviations.length === 0) {
-              return { ok: false, error: 'This section was amended during audit; record the deviation and why it is satisfied in summary.deviations (or write severity: bug findings if code changes are needed).' }
-            }
-          }
-        } else if (payload.summary) {
-          return { ok: false, error: 'summary applies only to section audits; omit it.' }
+        }
+        if (problems.length > 0) {
+          return { ok: false, error: `Handoff rejected:\n${problems.map((problem) => `- ${problem}`).join('\n')}` }
         }
       }
 
@@ -532,16 +563,16 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       return
     }
 
-    const choice = role === 'auditor' ? resolveLoopAuditorChoice(getConfig(), loopService, loopName, logger) : undefined
+    const choice = resolveLoopAuditorChoice(getConfig(), loopService, loopName, logger)
     const isAuditor = role === 'auditor'
     await sendPromptWithRetryRecovery({
       loopName,
       sessionId: state.sessionId,
       promptText,
       agent: isAuditor ? resolveLoopAuditorAgent(getConfig(), state) : resolveLoopExecutionAgent(getConfig(), state),
-      role: isAuditor ? 'auditor' : 'code',
-      model: choice ? choice.model : resolveLoopModel(getConfig(), loopService, loopName),
-      variant: choice ? choice.variant : state.executionVariant,
+      role: 'auditor',
+      model: choice.model,
+      variant: choice.variant,
       errorContext,
       errorState: state,
       isRetryValid: (fresh) => fresh.sessionId === state.sessionId && fresh.phase === state.phase,
@@ -596,92 +627,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
 
   const { detachFromWorkspace, recoverFromMissingWorkspace, ensureWorkspaceForLoop } = createWorkspaceLifecycle({ client, logger, loopService })
 
-  interface StandbyCandidate {
-    sessionId: string
-    needsCompaction: boolean
-  }
-
-  async function inspectStandbyCandidate(
-    sessionId: string,
-    state: LoopState,
-    role: LoopSessionReuseRole,
-  ): Promise<StandbyCandidate | null> {
-    try {
-      const messages = await client.session.messages({ sessionID: sessionId, directory: state.worktreeDir, limit: 4 })
-      if (messages.length === 0) {
-        logger.log(`Loop: session ${sessionId} (${role}) is not reusable for ${state.loopName}; the session has no messages`)
-        return null
-      }
-      const lastAssistant = [...messages].reverse().find((message) => message.info.role === 'assistant')
-      if (!lastAssistant) return { sessionId, needsCompaction: false }
-
-      const maxPercent = resolveSessionReuseContextPercent(getConfig(), role)
-      if (maxPercent === 0) {
-        logger.log(`Loop: session ${sessionId} (${role}) is not reusable for ${state.loopName}; session reuse is disabled for the ${role} role`)
-        return null
-      }
-
-      const tokens = lastAssistant.info.tokens
-      const contextTokens = tokens ? tokens.input + tokens.cache.read + tokens.cache.write : 0
-      const { providerID, modelID } = lastAssistant.info
-
-      let contextLimit: number | undefined
-      if (providerID && modelID) {
-        try {
-          contextLimit = await client.model.contextLimit({ providerID, modelID })
-        } catch (err) {
-          logger.log(`Loop: context-window lookup failed for ${providerID}/${modelID} (${role} session ${sessionId})`, err)
-          contextLimit = undefined
-        }
-      }
-
-      if (contextLimit === undefined) {
-        logger.log(`Loop: reusing session ${sessionId} (${role}) for ${state.loopName}; used ${contextTokens} tokens with an unknown context window for ${providerID ?? 'unknown'}/${modelID ?? 'unknown'}`)
-        return { sessionId, needsCompaction: false }
-      }
-
-      const contextPercent = (contextTokens / contextLimit) * 100
-      if (contextPercent >= maxPercent) {
-        logger.log(`Loop: reusing session ${sessionId} (${role}) for ${state.loopName} with compaction; used ${contextTokens} of ${contextLimit} context tokens (${contextPercent.toFixed(1)}%), at or above the ${maxPercent}% reuse threshold`)
-        return { sessionId, needsCompaction: true }
-      }
-
-      logger.log(`Loop: session ${sessionId} (${role}) is reusable for ${state.loopName}; used ${contextTokens} of ${contextLimit} context tokens (${contextPercent.toFixed(1)}%), below the ${maxPercent}% reuse threshold`)
-      return { sessionId, needsCompaction: false }
-    } catch (err) {
-      logger.log(`Loop: session ${sessionId} (${role}) is not reusable for ${state.loopName}; session lookup failed`, err)
-      return null
-    }
-  }
-
-  async function compactStandbySession(
-    loopName: string,
-    state: LoopState,
-    standby: StandbyCandidate,
-  ): Promise<boolean> {
-    if (!standby.needsCompaction) return true
-    try {
-      await client.session.compact({ sessionID: standby.sessionId, directory: state.worktreeDir })
-      logger.log(`Loop: compacting reused session ${standby.sessionId} for ${loopName} before its follow-up turn`)
-      return true
-    } catch (err) {
-      logger.log(`Loop: compaction of reused session ${standby.sessionId} failed for ${loopName}; rotating to a fresh session`, err)
-      return false
-    }
-  }
-
-  async function inspectReusableStandby(state: LoopState): Promise<StandbyCandidate | null> {
-    const standbySessionId = state.standbySessionId
-    if (!standbySessionId || standbySessionId === state.sessionId) return null
-
-    if (loopService.hasEscalatedBugFindings(state)) {
-      logger.log(`Loop: standby session ${standbySessionId} is not reusable for ${state.loopName}; a bug finding reached the recurrence escalation threshold`)
-      return null
-    }
-
-    return inspectStandbyCandidate(standbySessionId, state, usageRoleForPhase(standbyPhaseFor(state.phase)))
-  }
-
   function activateLoopSession(loopName: string, previousSessionId: string | null, newSessionId: string): void {
     clearPromptPending(projectId, loopName, logger)
     const oldRetryTimeout = retryTimeouts.get(loopName)
@@ -705,39 +650,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     const prior = loopService.getActiveState(loopName)
     loopService.replaceSession(loopName, update)
     if (prior && prior.phase !== update.phase) handoffNudges.delete(loopName)
-  }
-
-  async function discardStandbySession(loopName: string, state: LoopState, context: string): Promise<void> {
-    const standbySessionId = state.standbySessionId
-    if (!standbySessionId) return
-    loopService.setStandbySessionId(loopName, null)
-    if (standbySessionId === state.sessionId) return
-    const standbyPhase = standbyPhaseFor(state.phase)
-    await scheduleSessionDelete({
-      loopName,
-      sessionId: standbySessionId,
-      directory: state.worktreeDir,
-      context,
-      phase: standbyPhase,
-      state,
-    })
-  }
-
-  async function updateReusedSessionTitle(
-    loopName: string,
-    sessionId: string,
-    state: LoopState,
-    context: { iteration: number; currentSectionIndex: number; totalSections: number },
-  ): Promise<void> {
-    try {
-      await client.session.update({
-        sessionID: sessionId,
-        directory: state.worktreeDir,
-        title: formatLoopSessionTitle(loopName, context),
-      })
-    } catch (err) {
-      logger.debug(`Loop: failed to update the title of reused session ${sessionId}`, err)
-    }
   }
 
   async function rotateSession(
@@ -819,47 +731,18 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         await terminateLoop(loopName, currentState, { kind: 'error_max_retries', message: `assistant error: ${assistantError}` })
         return null
       }
-      loopService.setModelFailed(loopName, true)
-      logger.log(`Loop: marking model as failed, will fall back to default model (error ${nextErrorCount}/${MAX_RETRIES})`)
-      return { assistantErrorDetected: true, currentState: loopService.getActiveState(loopName)! }
+      logger.log(`Loop: assistant error counted (error ${nextErrorCount}/${MAX_RETRIES}), will retry`)
+      return { assistantErrorDetected: true, currentState: loopService.getActiveState(loopName) ?? currentState }
     }
 
     return { assistantErrorDetected: true, currentState }
   }
 
   async function finishLoop(loopName: string, state: LoopState, reason: TerminationReason): Promise<void> {
-    await discardStandbySession(loopName, state, 'at loop completion')
     if (reason.kind === 'completed' && await enterPostActionPhase(loopName, state)) {
       return
     }
     await terminateLoop(loopName, state, reason)
-  }
-
-  async function checkAuditClearAndTerminate(
-    loopName: string,
-    currentState: LoopState,
-  ): Promise<boolean> {
-    logger.debug(`Loop: checking audit clear loop=${loopName} auditCount=${currentState.auditCount ?? 0} loopName=${currentState.loopName ?? '(none)'}`)
-    if ((currentState.auditCount ?? 0) < 1) {
-      logger.debug(`Loop: audit clear gate blocked by auditCount<1`)
-      return false
-    }
-    const findings = loopService.getOutstandingFindings(currentState.loopName)
-    if (findings.length > 0) {
-      logger.log(`Loop: audit complete but ${findings.length} review finding(s) remain, continuing`)
-      return false
-    }
-    const bugFindings = loopService.getOutstandingFindings(currentState.loopName, 'bug')
-    if (bugFindings.length > 0) {
-      logger.log(`Loop: refused completion — ${bugFindings.length} bug finding(s) still open`)
-      return false
-    }
-    const trans = nextTransition(currentState, { type: 'audit-clear' })
-    if (trans.kind !== 'terminate') return false
-    logger.log(`Loop: audit all-clear, terminating loop=${loopName} iteration=${currentState.iteration} audits=${currentState.auditCount ?? 0}`)
-    await finishLoop(loopName, currentState, trans.reason)
-    logger.log(`Loop completed: auditor all-clear at iteration ${currentState.iteration} (audits=${currentState.auditCount ?? 0})`)
-    return true
   }
 
   async function nextIterationOrTerminate(
@@ -958,70 +841,63 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
   function resetErrorCountIfNeeded(loopName: string, currentState: LoopState, assistantErrorDetected: boolean, phase: string): LoopState {
     if (!assistantErrorDetected && currentState.errorCount && currentState.errorCount > 0) {
       loopService.resetError(loopName)
-      loopService.setModelFailed(loopName, false)
       logger.log(`Loop: resetting error count after successful retry in ${phase} phase`)
       return loopService.getActiveState(loopName)!
     }
     return currentState
   }
 
-  async function rotateAndSendContinuation(
+  async function launchLeadSession(
     loopName: string,
-    currentState: LoopState,
-    stateUpdates: Partial<LoopState>,
-    continuationPrompt: string,
-    assistantErrorDetected: boolean,
+    fromState: LoopState,
+    updates: { iteration: number; currentSectionIndex: number; auditCount?: number; lastAuditResult?: string },
+    buildPrompt: (state: LoopState) => string,
     errorContext: string,
     transition?: TransitionLogEntry,
-    options?: { keepPreviousSessionAsStandby?: boolean; resetError?: boolean },
   ): Promise<void> {
-    let activeSessionId = currentState.sessionId
+    let activeSessionId = fromState.sessionId
     try {
-      activeSessionId = await rotateSession(loopName, currentState, {
-        iteration: stateUpdates.iteration ?? currentState.iteration,
-        currentSectionIndex: stateUpdates.currentSectionIndex ?? currentState.currentSectionIndex,
-      }, { keepPreviousSession: options?.keepPreviousSessionAsStandby })
+      activeSessionId = await rotateSession(loopName, fromState, {
+        iteration: updates.iteration,
+        currentSectionIndex: updates.currentSectionIndex,
+      })
     } catch (err) {
       logger.error(`Loop: session rotation failed, continuing with existing session`, err)
     }
 
     replaceLoopSession(loopName, {
       newSessionId: activeSessionId,
-      phase: stateUpdates.phase ?? 'coding',
-      iteration: stateUpdates.iteration ?? currentState.iteration,
-      resetError: options?.resetError ?? (!assistantErrorDetected && currentState.errorCount > 0),
-      auditCount: stateUpdates.auditCount,
-      lastAuditResult: stateUpdates.lastAuditResult ?? null,
+      phase: 'coding',
+      iteration: updates.iteration,
+      resetError: fromState.errorCount > 0,
+      auditCount: updates.auditCount,
+      lastAuditResult: updates.lastAuditResult ?? null,
     })
 
-    if (options?.keepPreviousSessionAsStandby && activeSessionId !== currentState.sessionId) {
-      loopService.setStandbySessionId(loopName, currentState.sessionId)
-    }
-
     if (transition) {
-      recordTransitionEntry(loopName, currentState, transition)
+      recordTransitionEntry(loopName, fromState, transition)
     }
 
-    const nextIteration = stateUpdates.iteration ?? currentState.iteration
-    logger.log(`Loop iteration ${nextIteration} for session ${activeSessionId}`)
+    logger.log(`Loop iteration ${updates.iteration} for session ${activeSessionId}`)
 
-    const currentConfig = getConfig()
-    const loopModel = resolveLoopModel(currentConfig, loopService, loopName)
-    if (!loopModel) {
-      logger.log(`Loop: configured model previously failed, using default model`)
+    const freshState = loopService.getActiveState(loopName) ?? {
+      ...fromState,
+      phase: 'coding' as const,
+      iteration: updates.iteration,
+      currentSectionIndex: updates.currentSectionIndex,
     }
-
+    const choice = resolveLoopAuditorChoice(getConfig(), loopService, loopName, logger)
     const { sent, usedModel } = await sendPromptWithRetryRecovery({
       loopName,
       sessionId: activeSessionId,
-      promptText: continuationPrompt,
-      agent: resolveLoopExecutionAgent(currentConfig, currentState),
-      role: 'code',
-      model: loopModel,
-      variant: currentState.executionVariant,
+      promptText: buildPrompt(freshState),
+      agent: resolveLoopExecutionAgent(getConfig(), freshState),
+      role: 'auditor',
+      model: choice.model,
+      variant: choice.variant,
       errorContext,
       sendErrorContext: `failed to send continuation prompt ${errorContext}`,
-      errorState: currentState,
+      errorState: fromState,
       activityTag: 'phase-activity',
     })
     if (!sent) return
@@ -1030,186 +906,11 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     } else {
       logger.log(`${errorContext} using default model (fallback)`)
     }
-  }
-
-  interface CodingSwitchInput {
-    loopName: string
-    currentState: LoopState
-    stateUpdates: Partial<LoopState>
-    followUpPrompt: string
-    fullPrompt: string
-    assistantErrorDetected: boolean
-    errorContext: string
-    transition: TransitionLogEntry
-    discardAuditSession?: boolean
-    standby?: StandbyCandidate | null
-    resetError?: boolean
-    markModelFailed?: boolean
-  }
-
-  async function switchToCodingPhase(input: CodingSwitchInput): Promise<void> {
-    const { loopName, currentState, stateUpdates, followUpPrompt, fullPrompt, assistantErrorDetected, errorContext, transition } = input
-    const auditSessionId = currentState.sessionId
-    const candidate = input.standby === undefined ? await inspectReusableStandby(currentState) : input.standby
-    const resetError = input.resetError ?? (!assistantErrorDetected && currentState.errorCount > 0)
-    let standby = candidate
-    if (standby && !await compactStandbySession(loopName, currentState, standby)) standby = null
-
-    if (!standby) {
-      await discardStandbySession(loopName, currentState, 'before coder rotation')
-      const auditCandidate = input.discardAuditSession || loopService.hasEscalatedBugFindings(currentState)
-        ? null
-        : await inspectStandbyCandidate(auditSessionId, currentState, 'auditor')
-      await rotateAndSendContinuation(
-        loopName,
-        currentState,
-        stateUpdates,
-        fullPrompt,
-        assistantErrorDetected,
-        errorContext,
-        transition,
-        { keepPreviousSessionAsStandby: auditCandidate !== null, resetError },
-      )
-      return
-    }
-
-    replaceLoopSession(loopName, {
-      newSessionId: standby.sessionId,
-      phase: stateUpdates.phase ?? 'coding',
-      iteration: stateUpdates.iteration ?? currentState.iteration,
-      resetError,
-      auditCount: stateUpdates.auditCount,
-      lastAuditResult: stateUpdates.lastAuditResult ?? null,
-    })
-
-    activateLoopSession(loopName, auditSessionId, standby.sessionId)
-    recordTransitionEntry(loopName, currentState, transition)
-    if (input.markModelFailed) {
-      loopService.setModelFailed(loopName, true)
-    }
-
-    if (input.discardAuditSession) {
-      loopService.setStandbySessionId(loopName, null)
-      await scheduleSessionDelete({ loopName, sessionId: auditSessionId, directory: currentState.worktreeDir, context: 'after failed audit', phase: 'auditing', state: currentState })
-    } else {
-      loopService.setStandbySessionId(loopName, auditSessionId)
-    }
-
-    const nextIteration = stateUpdates.iteration ?? currentState.iteration
-    logger.log(`Loop: reusing coder session ${standby.sessionId} for ${loopName} (iteration ${nextIteration})`)
-    await updateReusedSessionTitle(loopName, standby.sessionId, currentState, {
-      iteration: nextIteration ?? 0,
-      currentSectionIndex: stateUpdates.currentSectionIndex ?? currentState.currentSectionIndex ?? 0,
-      totalSections: currentState.totalSections ?? 0,
-    })
-
-    const loopModel = resolveLoopModel(getConfig(), loopService, loopName)
-    const { sent, usedModel } = await sendPromptWithRetryRecovery({
-      loopName,
-      sessionId: standby.sessionId,
-      promptText: followUpPrompt,
-      agent: resolveLoopExecutionAgent(getConfig(), currentState),
-      role: 'code',
-      model: loopModel,
-      variant: currentState.executionVariant,
-      errorContext,
-      sendErrorContext: `failed to send continuation prompt ${errorContext}`,
-      errorState: currentState,
-      activityTag: 'phase-activity',
-    })
-    if (!sent) return
-    if (usedModel) {
-      logger.log(`${errorContext} using model: ${usedModel.providerID}/${usedModel.modelID}`)
-    } else {
-      logger.log(`${errorContext} using default model (fallback)`)
-    }
-  }
-
-  async function rotateToCodingAfterAuditFailure(loopName: string, state: LoopState, reason: string, eventType: string): Promise<void> {
-    const standby = await inspectReusableStandby(state)
-    const notice = `Auditor session failed: ${reason}. Continuing without new findings.`
-
-    if (standby) {
-      await switchToCodingPhase({
-        loopName,
-        currentState: state,
-        stateUpdates: {
-          phase: 'coding',
-          iteration: state.iteration,
-          lastAuditResult: state.lastAuditResult || undefined,
-        },
-        followUpPrompt: loopService.buildCoderFollowUpPrompt({ ...state, iteration: state.iteration ?? 0 }, undefined, notice),
-        fullPrompt: loopService.buildContinuationPrompt({ ...state, iteration: state.iteration ?? 0 }, notice),
-        assistantErrorDetected: true,
-        errorContext: 'audit failure continuation',
-        resetError: false,
-        markModelFailed: /provider|auth|model|api\s*error/i.test(reason),
-        discardAuditSession: true,
-        standby,
-        transition: {
-          eventType,
-          transitionKind: 'error-recovery',
-          fromPhase: state.phase,
-          toPhase: 'coding',
-        },
-      })
-      return
-    }
-
-    await discardStandbySession(loopName, state, 'before coder rotation')
-    const newSessionId = await rotateSession(loopName, state)
-
-    replaceLoopSession(loopName, {
-      newSessionId,
-      phase: 'coding',
-      resetError: false,
-    })
-    loopService.recordTransition(loopName, {
-      eventType,
-      transitionKind: 'error-recovery',
-      fromPhase: state.phase,
-      toPhase: 'coding',
-      iteration: state.iteration ?? 0,
-      sectionIndex: transitionSectionIndex(state),
-    })
-    loopService.setLastAuditResult(loopName, state.lastAuditResult ?? '')
-    const isModelError = /provider|auth|model|api\s*error/i.test(reason)
-    if (isModelError) {
-      loopService.setModelFailed(loopName, true)
-    }
-    const continuationPrompt = loopService.buildContinuationPrompt(
-      { ...state, iteration: state.iteration ?? 0 },
-      `Auditor session failed: ${reason}. Continuing without new findings.`,
-    )
-
-    const loopModel = resolveLoopModel(getConfig(), loopService, loopName)
-    const { error } = await sendPromptWithFallback({
-      loopName,
-      sessionId: newSessionId,
-      promptText: continuationPrompt,
-      agent: resolveLoopExecutionAgent(getConfig(), state),
-      role: 'code',
-      model: loopModel,
-      variant: state.executionVariant,
-    })
-    if (error) {
-      await handlePromptError(loopName, loopService.getActiveState(loopName) ?? state, 'rotateToCodingAfterAuditFailure: failed to send continuation prompt', error)
-    }
-  }
-
-  function buildCodingPromptForCurrentState(state: LoopState): string {
-    if (state.totalSections > 0) {
-      if (state.lastAuditResult) {
-        return loopService.buildSectionContinuationPrompt(state)
-      }
-      return loopService.buildSectionInitialPrompt(state)
-    }
-    return loopService.buildContinuationPrompt(state)
   }
 
   function buildPhasePromptForCurrentState(state: LoopState): string {
-    if (state.phase === 'coding') return buildCodingPromptForCurrentState(state)
-    if (state.phase === 'auditing') return loopService.buildAuditPrompt(state)
+    if (state.phase === 'coding') return loopService.buildLeadPrompt(state)
+    if (state.phase === 'auditing') return loopService.buildReviewPrompt(state)
     const cfg = resolvePostActionConfig(getConfig())
     return loopService.buildPostActionPrompt(state, { skill: cfg.skill, prompt: cfg.prompt })
   }
@@ -1288,8 +989,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     clearPromptInFlight(projectId, loopName)
     clearStartInFlightForGeneration(projectId, loopName, state.startedAt)
 
-    await discardStandbySession(loopName, state, 'at loop termination')
-
     const retained = loopRetainedSessions.get(loopName)
     if (retained) {
       for (const entry of retained) {
@@ -1311,6 +1010,13 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         )
       }
       loopRetainedSessions.delete(loopName)
+    }
+
+    let busyChildSessions: string[] = []
+    try {
+      busyChildSessions = await findBusyChildSessions(state)
+    } catch (err) {
+      logger.log(`Loop: could not list child sessions while terminating ${loopName}: ${err instanceof Error ? err.message : String(err)}`)
     }
 
     for (const [sid, ln] of sessionToLoop) {
@@ -1350,7 +1056,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     })
 
     try {
-      await client.session.abort({ sessionID: sessionId })
+      await abortLoopSessionTree(state, busyChildSessions)
     } catch {
     }
 
@@ -1383,22 +1089,23 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     clearPromptInFlight(projectId, loopName)
   }
 
-  async function resendAuditPromptWithAuditorModel(loopName: string, state: LoopState): Promise<{ error?: unknown }> {
+  async function resendPromptWithModel(loopName: string, state: LoopState): Promise<{ error?: unknown }> {
     await abortForInternalResend(loopName, state.sessionId)
 
-    const promptText = loopService.buildAuditPrompt(state)
+    const phasePrompt = state.phase === 'coding' ? loopService.buildLeadPrompt(state) : loopService.buildReviewPrompt(state)
+    const promptText = buildModelSwitchPrompt(phasePrompt)
     const choice = resolveLoopAuditorChoice(getConfig(), loopService, loopName, logger)
     const { error } = await sendPromptWithFallback({
       loopName,
       sessionId: state.sessionId,
       promptText,
-      agent: resolveLoopAuditorAgent(getConfig(), state),
+      agent: state.phase === 'coding' ? resolveLoopExecutionAgent(getConfig(), state) : resolveLoopAuditorAgent(getConfig(), state),
       role: 'auditor',
       model: choice.model,
       variant: choice.variant,
     })
     if (!error) {
-      watchdog.recordActivity(loopName, 'auditor-model-fallback')
+      watchdog.recordActivity(loopName, 'model-fallback')
     }
     return { error }
   }
@@ -1420,24 +1127,24 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     while (true) {
       const next = nextAuditorFallbackIndex(chain, from)
       if (next === null) {
-        logger.error(`Loop: auditor fallback chain exhausted for ${loopName} (${reason})`)
+        logger.error(`Loop: model fallback chain exhausted for ${loopName} (${reason})`)
         return { kind: 'exhausted' }
       }
 
       const committed = loopService.advanceAuditorFallbackIndex(loopName, from, next)
       if (committed === null) {
-        logger.log(`Loop: auditor fallback already advanced for ${loopName}, skipping re-dispatch`)
+        logger.log(`Loop: model fallback already advanced for ${loopName}, skipping re-dispatch`)
         return { kind: 'concurrent' }
       }
 
       coalescedLimitSessions.set(loopName, state.sessionId)
 
       current = { ...current, auditorFallbackIndex: committed }
-      if (!current.active || !isAuditorPhase(current.phase)) return { kind: 'concurrent' }
+      if (!current.active || !usesAuditorModel(current.phase)) return { kind: 'concurrent' }
 
-      logger.log(`Loop: auditor fallback for ${loopName} (${reason}) → auditor fallback #${committed}`)
+      logger.log(`Loop: model fallback for ${loopName} (${reason}) → fallback #${committed}`)
 
-      const { error } = await resendAuditPromptWithAuditorModel(loopName, current)
+      const { error } = await resendPromptWithModel(loopName, current)
       if (!error) return { kind: 'advanced' }
       if (error instanceof ConcurrentPromptError) return { kind: 'concurrent' }
 
@@ -1449,7 +1156,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         continue
       }
 
-      logger.error(`Loop: auditor fallback re-dispatch failed for ${loopName}`, error)
+      logger.error(`Loop: model fallback re-dispatch failed for ${loopName}`, error)
       return { kind: 'failed' }
     }
   }
@@ -1460,7 +1167,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     opts?: { eventSessionId?: string; eventType?: 'status' | 'error' },
   ): Promise<boolean> {
     const state = loopService.getActiveState(loopName)
-    if (!state?.active || !isAuditorPhase(state.phase)) return false
+    if (!state?.active || !usesAuditorModel(state.phase)) return false
     if (opts?.eventSessionId && opts.eventSessionId !== state.sessionId) return false
 
     if (opts?.eventType === 'error' || opts?.eventType === 'status') {
@@ -1653,28 +1360,16 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
             errorContext: 'busy-stall continue nudge',
             errorState: fresh,
           })
-        } else if (isAuditorPhase(fresh.phase)) {
+        } else {
           const choice = resolveLoopAuditorChoice(cfg, loopService, loopName, logger)
           await sendPromptWithRetryRecovery({
             loopName,
             sessionId: fresh.sessionId,
             promptText: 'Continue where you left off.',
-            agent: resolveLoopAuditorAgent(cfg, fresh),
+            agent: fresh.phase === 'auditing' ? resolveLoopAuditorAgent(cfg, fresh) : resolveLoopExecutionAgent(cfg, fresh),
             role: 'auditor',
             model: choice.model,
             variant: choice.variant,
-            errorContext: 'busy-stall continue nudge',
-            errorState: fresh,
-          })
-        } else {
-          await sendPromptWithRetryRecovery({
-            loopName,
-            sessionId: fresh.sessionId,
-            promptText: 'Continue where you left off.',
-            agent: resolveLoopExecutionAgent(cfg, fresh),
-            role: 'code',
-            model: resolveLoopModel(cfg, loopService, loopName),
-            variant: fresh.executionVariant,
             errorContext: 'busy-stall continue nudge',
             errorState: fresh,
           })
@@ -1965,41 +1660,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     watchdog.recordActivity(loopName, activityTag)
   }
 
-  async function switchToAuditingPhase(
-    loopName: string,
-    currentState: LoopState,
-    standby: StandbyCandidate,
-    idleTrans: Transition,
-  ): Promise<boolean> {
-    if (!await compactStandbySession(loopName, currentState, standby)) return false
-
-    const codeSessionId = currentState.sessionId
-    const auditSessionId = standby.sessionId
-
-    replaceLoopSession(loopName, { newSessionId: auditSessionId, phase: 'auditing' })
-    activateLoopSession(loopName, codeSessionId, auditSessionId)
-    loopService.setStandbySessionId(loopName, codeSessionId)
-    logTransition(loopName, currentState, { type: 'coder-handoff' }, idleTrans, 'auditing')
-
-    logger.log(`Loop: reusing audit session ${auditSessionId} for ${loopName}`)
-    await updateReusedSessionTitle(loopName, auditSessionId, currentState, {
-      iteration: currentState.iteration ?? 0,
-      currentSectionIndex: currentState.currentSectionIndex ?? 0,
-      totalSections: currentState.totalSections ?? 0,
-    })
-
-    const auditorChoice = resolveLoopAuditorChoice(getConfig(), loopService, loopName, logger)
-    await dispatchAuditPrompt(
-      loopName,
-      currentState,
-      auditSessionId,
-      (state) => loopService.buildAuditFollowUpPrompt(state),
-      auditorChoice,
-      'audit-reused',
-    )
-    return true
-  }
-
   async function runCodingPhase(loopName: string, _state: LoopState): Promise<void> {
     let currentState = loopService.getActiveState(loopName)
     if (!currentState?.active) {
@@ -2028,6 +1688,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     if (assistantInfo.errorSignal) {
       const limitReason = classifyProviderLimit(assistantInfo.errorSignal)
       if (limitReason) {
+        if (await handleAuditorProviderLimit(loopName, limitReason)) return
         logger.error(`Loop: provider limit in persisted coding error for ${loopName}: ${limitReason}, terminating`)
         await terminateLoop(loopName, currentState, { kind: 'provider_limit', message: limitReason })
         return
@@ -2044,160 +1705,172 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
 
     const nudgeState = currentState
     const record = loopService.applyPendingHandoff(loopName, currentState.sessionId, 'coder')
-    if (!record) reportUnappliedPendingHandoff(loopName, currentState.sessionId, 'coder')
-    if (!record && !assistantErrorDetected) {
+    if (!record) {
+      reportUnappliedPendingHandoff(loopName, currentState.sessionId, 'coder')
       await nudgeForMissingHandoff(loopName, nudgeState, assistantInfo.lastMessageRole, () => buildPhasePromptForCurrentState(nudgeState))
       return
     }
 
-    if (record) {
-      handoffNudges.delete(loopName)
-      if (!await loopService.captureAttempt(currentState, handoffCompletionKey(record), formatCoderHandoff(record.payload))) return
-    } else {
-      if (!await loopService.captureAttempt(currentState, `coding-error:${currentState.sessionId}:${currentState.iteration}`, null)) return
+    handoffNudges.delete(loopName)
+    loopService.resetAuditorFallbackIndex(loopName)
+    currentState = loopService.getActiveState(loopName) ?? { ...currentState, auditorFallbackIndex: 0 }
+
+    const payload = record.payload
+    if (loopService.isCurrentSectionOpen(currentState)) {
+      const idx = currentState.currentSectionIndex
+      logger.log(`Loop: section ${idx} complete from lead handoff for ${loopName}`)
+      loopService.completeSection(loopName, idx, formatSectionSummary(payload))
+      await commitSectionCheckpoint(currentState, idx)
+      currentState = loopService.getActiveState(loopName) ?? currentState
     }
 
+    const nextSection = loopService.getNextReadySectionPlan(currentState)
+    if (nextSection) {
+      const fromSection = currentState.currentSectionIndex
+      const nextIdx = nextSection.sectionIndex
+      const nextIter = await nextIterationOrTerminate(loopName, currentState)
+      if (nextIter === null) return
+
+      logger.log(`Loop: advancing from section ${fromSection} to section ${nextIdx}`)
+      loopService.setCurrentSectionIndex(loopName, nextIdx)
+      loopService.startSection(loopName, nextIdx)
+
+      replaceLoopSession(loopName, {
+        newSessionId: currentState.sessionId,
+        phase: 'coding',
+        iteration: nextIter,
+      })
+
+      const updatedState = loopService.getActiveState(loopName) ?? { ...currentState, currentSectionIndex: nextIdx }
+      await continueAfterCodeGraphSnapshot(
+        loopName,
+        updatedState,
+        planCodeGraphSnapshot(loopName, () => planSectionCodeGraph(updatedState)),
+        async () => {
+          await launchLeadSession(
+            loopName,
+            updatedState,
+            { iteration: nextIter, currentSectionIndex: nextIdx },
+            (state) => loopService.buildLeadPrompt(state),
+            'section coding prompt',
+            {
+              eventType: 'coder-handoff',
+              transitionKind: 'advance-section',
+              fromPhase: 'coding',
+              toPhase: 'coding',
+            },
+          )
+        },
+      )
+      return
+    }
+
+    if (!await loopService.captureAttempt(currentState, handoffCompletionKey(record), formatCoderHandoff(payload))) return
     await continueAfterCodeGraphSnapshot(
       loopName,
       currentState,
       planCodeGraphSnapshot(loopName, () => planAttemptCodeGraph(currentState)),
-      (state) => startAuditAfterCoding(loopName, state),
+      (state) => startReview(loopName, state),
     )
   }
 
-  async function startAuditAfterCoding(loopName: string, coderState: LoopState): Promise<void> {
-    let currentState = coderState
+  async function createAuditWithRetry(input: {
+    loopName: string
+    iteration: number
+    worktreeDir: string
+    workspaceId?: string
+    auditorModel?: { providerID: string; modelID: string }
+    prompt: string
+    permissionOptions?: LoopPermissionRulesetOptions
+  }, attempts = MAX_RETRIES): Promise<{ auditSessionId: string; boundWorkspaceId?: string; bindFailed: boolean; bindError?: unknown } | null> {
+    for (let i = 0; i < attempts; i++) {
+      const created = await createAuditSession({ client, ...input, logger })
+      if (created) return created
+      loopService.incrementError(input.loopName)
+      const state = loopService.getActiveState(input.loopName)
+      if (!state?.active) return null
+      if ((state.errorCount ?? 0) >= MAX_RETRIES) return null
+      await new Promise((r) => setTimeout(r, 500 * (i + 1)))
+    }
+    return null
+  }
+
+  async function startReview(loopName: string, fromState: LoopState): Promise<void> {
+    let currentState = fromState
     const currentConfig = getConfig()
     const auditorChoice = resolveLoopAuditorChoice(currentConfig, loopService, loopName, logger)
-    const codeSessionId = currentState.sessionId
+    const previousSessionId = currentState.sessionId
 
-    const idleTrans = nextTransition(currentState, { type: 'coder-handoff' })
-    if (idleTrans.kind === 'terminate') {
-      await terminateLoop(loopName, currentState, idleTrans.reason)
-      return
-    }
-    if (idleTrans.kind !== 'rotate') {
-      return
-    }
-
-    const standbyAuditSession = await inspectReusableStandby(currentState)
-    if (standbyAuditSession && await switchToAuditingPhase(loopName, currentState, standbyAuditSession, idleTrans)) {
-      return
-    }
-
-    async function createAuditWithRetry(input: {
-      loopName: string
-      iteration: number
-      currentSectionIndex: number
-      totalSections: number
-      worktreeDir: string
-      workspaceId?: string
-      auditorModel?: { providerID: string; modelID: string }
-      prompt: string
-      permissionOptions?: LoopPermissionRulesetOptions
-    }, attempts = MAX_RETRIES): Promise<{ auditSessionId: string; boundWorkspaceId?: string; bindFailed: boolean; bindError?: unknown } | null> {
-      for (let i = 0; i < attempts; i++) {
-        const created = await createAuditSession({ client, ...input, logger })
-        if (created) return created
-        loopService.incrementError(loopName)
-        const state = loopService.getActiveState(loopName)
-        if (!state?.active) return null
-        if ((state.errorCount ?? 0) >= MAX_RETRIES) return null
-        await new Promise((r) => setTimeout(r, 500 * (i + 1)))
-      }
-      return null
-    }
-
-    const ensured = await ensureWorkspaceForLoop(loopName, currentState, 'before audit creation')
+    const ensured = await ensureWorkspaceForLoop(loopName, currentState, 'before review creation')
     const created = await createAuditWithRetry({
       loopName,
       iteration: currentState.iteration ?? 0,
-      currentSectionIndex: currentState.currentSectionIndex ?? 0,
-      totalSections: currentState.totalSections ?? 0,
       worktreeDir: currentState.worktreeDir,
       workspaceId: ensured.workspaceId ?? currentState.workspaceId,
       auditorModel: auditorChoice.model,
-      prompt: loopService.buildAuditPrompt(currentState),
+      prompt: loopService.buildReviewPrompt(currentState),
       permissionOptions: await resolveLoopPermissionOptionsForLoop(currentState),
     })
 
     if (!created) {
-      logger.error(`Loop: audit session creation failed after ${MAX_RETRIES} attempts for ${loopName}, rotating to fresh code session`)
-      await discardStandbySession(loopName, currentState, 'after audit creation failure')
-      loopService.resetError(loopName)
-      try {
-        const rotatedSessionId = await rotateSession(loopName, currentState)
-        replaceLoopSession(loopName, {
-          newSessionId: rotatedSessionId,
-          phase: 'coding',
-          resetError: false,
-        })
-        const continuationPrompt = loopService.buildContinuationPrompt(
-          { ...currentState, iteration: currentState.iteration ?? 0 },
-          'Audit could not be started after retries — continue iterating, the auditor will be reattempted next round.',
-        )
-        const { error: promptErr } = await sendPromptWithFallback({
-          loopName,
-          sessionId: rotatedSessionId,
-          promptText: continuationPrompt,
-          agent: resolveLoopExecutionAgent(getConfig(), currentState),
-          role: 'code',
-          variant: currentState.executionVariant,
-        })
-        if (promptErr) {
-          await handlePromptError(loopName, loopService.getActiveState(loopName) ?? currentState, 'failed to send continuation prompt after audit creation failure', promptErr)
-        }
-        return
-      } catch (err) {
-        logger.error(`Loop: failed to rotate after audit creation failure`, err)
-        await handlePromptError(loopName, currentState, 'failed to rotate after audit creation failure', err)
-        return
-      }
+      logger.error(`Loop: review session creation failed after ${MAX_RETRIES} attempts for ${loopName}, terminating`)
+      await terminateLoop(loopName, currentState, { kind: 'session_creation_failed' })
+      return
     }
 
     if (created.bindFailed && currentState.workspaceId) {
-      const recovered = await recoverFromMissingWorkspace(loopName, currentState, created.auditSessionId, 'during audit bind', created.bindError)
+      const recovered = await recoverFromMissingWorkspace(loopName, currentState, created.auditSessionId, 'during review bind', created.bindError)
       currentState = loopService.getActiveState(loopName) ?? currentState
       if (!recovered.recovered) {
         logger.log(`Loop: workspace re-provision failed for ${loopName}, continuing without workspace backing`)
       }
     }
 
-    await discardStandbySession(loopName, currentState, 'after audit creation')
-    const retainCoderAsStandby = !loopService.hasEscalatedBugFindings(currentState)
     replaceLoopSession(loopName, {
       newSessionId: created.auditSessionId,
       phase: 'auditing',
     })
-    if (retainCoderAsStandby) {
-      loopService.setStandbySessionId(loopName, codeSessionId)
-    } else {
-      void scheduleSessionDelete({ loopName, sessionId: codeSessionId, directory: currentState.worktreeDir, context: 'after audit creation (escalated finding)', phase: 'coding', state: currentState })
-    }
-    sessionToLoop.set(codeSessionId, loopName)
+    sessionToLoop.set(previousSessionId, loopName)
     sessionToLoop.set(created.auditSessionId, loopName)
+    void scheduleSessionDelete({ loopName, sessionId: previousSessionId, directory: currentState.worktreeDir, context: 'after review session creation', phase: fromState.phase, state: currentState })
 
-    logTransition(loopName, currentState, { type: 'coder-handoff' }, idleTrans, 'auditing')
+    if (currentState.phase === 'coding') {
+      recordTransitionEntry(loopName, currentState, {
+        eventType: 'coder-handoff',
+        transitionKind: 'rotate',
+        fromPhase: 'coding',
+        toPhase: 'auditing',
+      })
+    }
 
     await dispatchAuditPrompt(
       loopName,
       currentState,
       created.auditSessionId,
-      (state) => loopService.buildAuditPrompt(state),
+      (state) => loopService.buildReviewPrompt(state),
       auditorChoice,
       'audit-created',
     )
   }
 
-  function discardCleanSectionHandoffWithoutSummary(loopName: string, state: LoopState): boolean {
-    if (!(state.totalSections > 0)) return false
-    const pending = loopService.getPendingHandoff(loopName)
-    if (!pending || pending.role !== 'auditor' || pending.sessionId !== state.sessionId) return false
-    if (pending.payload.summary) return false
-    if (loopService.getBlockingBugFindings(state).length > 0) return false
+  async function restartReview(loopName: string, state: LoopState, reason: string, eventType: string): Promise<void> {
+    const nextErrorCount = loopService.incrementError(loopName)
+    if (nextErrorCount >= MAX_RETRIES) {
+      logger.error(`Loop: review failed ${nextErrorCount}/${MAX_RETRIES} times for ${loopName}: ${reason}`)
+      await terminateLoop(loopName, state, { kind: 'error_max_retries', message: `review failed: ${reason}` })
+      return
+    }
     loopService.discardPendingHandoff(loopName)
-    logger.log(`Loop: section ${state.currentSectionIndex} audit is clean but its handoff carried no summary for ${loopName}; discarding the record and asking the auditor to hand off again`)
-    return true
+    loopService.recordTransition(loopName, {
+      eventType,
+      transitionKind: 'error-recovery',
+      fromPhase: 'auditing',
+      toPhase: 'auditing',
+      iteration: state.iteration ?? 0,
+      sectionIndex: transitionSectionIndex(state),
+    })
+    const fresh = loopService.getActiveState(loopName) ?? state
+    await startReview(loopName, fresh)
   }
 
   async function runAuditingPhase(loopName: string, _state: LoopState): Promise<void> {
@@ -2237,59 +1910,18 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       && pendingHandoff?.sessionId === currentState.sessionId
       && pendingHandoff.role === 'auditor'
 
-    let assistantErrorDetected = false
     if (auditAbortedWithHandoff) {
       logger.log(`Loop: audit session ${auditSessionId} aborted with a pending handoff for ${loopName}, processing the handoff`)
-    } else {
-      const errorResult = await detectAndHandleAssistantError(loopName, currentState, assistantError, 'auditing', auditErrorSignal)
-      if (!errorResult) {
-        return
-      }
-      assistantErrorDetected = errorResult.assistantErrorDetected
-      currentState = errorResult.currentState
+    } else if (assistantError) {
+      if (await deferWhileLoopSessionsBusy(currentState)) return
+      await restartReview(loopName, currentState, assistantError, 'audit-error')
+      return
     }
 
-    currentState = resetErrorCountIfNeeded(loopName, currentState, assistantErrorDetected, 'auditing')
-
+    currentState = resetErrorCountIfNeeded(loopName, currentState, false, 'auditing')
     if (await deferWhileLoopSessionsBusy(currentState)) return
 
-    if (assistantErrorDetected) {
-      loopService.discardPendingHandoff(loopName)
-      logger.log(`Loop: audit error detected, continuing without incrementing audit count`)
-      const nextIteration = await nextIterationOrTerminate(loopName, currentState)
-      if (nextIteration === null) return
-      const continuationPrompt = loopService.buildContinuationPrompt(
-        { ...currentState, iteration: nextIteration },
-      )
-      const followUpPrompt = loopService.buildCoderFollowUpPrompt({ ...currentState, iteration: nextIteration })
-      await switchToCodingPhase({
-        loopName,
-        currentState,
-        stateUpdates: {
-          iteration: nextIteration,
-          phase: 'coding',
-          auditCount: currentState.auditCount ?? 0,
-        },
-        followUpPrompt,
-        fullPrompt: continuationPrompt,
-        assistantErrorDetected,
-        errorContext: 'coding continuation',
-        transition: {
-          eventType: 'audit-error',
-          transitionKind: 'error-recovery',
-          fromPhase: 'auditing',
-          toPhase: 'coding',
-        },
-        discardAuditSession: true,
-      })
-      return
-    }
-
     const nudgeState = currentState
-    if (discardCleanSectionHandoffWithoutSummary(loopName, currentState)) {
-      await nudgeForMissingHandoff(loopName, nudgeState, auditLastMessageRole, () => buildPhasePromptForCurrentState(nudgeState))
-      return
-    }
     const record = loopService.applyPendingHandoff(loopName, currentState.sessionId, 'auditor')
     if (!record) {
       reportUnappliedPendingHandoff(loopName, currentState.sessionId, 'auditor')
@@ -2299,184 +1931,56 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     handoffNudges.delete(loopName)
 
     loopService.resetAuditorFallbackIndex(loopName)
-    currentState = { ...currentState, auditorFallbackIndex: 0 }
+    currentState = loopService.getActiveState(loopName) ?? { ...currentState, auditorFallbackIndex: 0 }
     const newAuditCount = (currentState.auditCount ?? 0) + 1
     logger.log(`Loop audit ${newAuditCount} at iteration ${currentState.iteration ?? 0}`)
 
-    if (currentState.totalSections > 0) {
-      const idx = currentState.currentSectionIndex
-      const blockingBugs = loopService.getBlockingBugFindings(currentState)
-      const isLastOpen = loopService.isLastOpenSection(currentState)
-      const clean = blockingBugs.length === 0
-      const auditResult = formatAuditHandoffResult(record.payload, {
-        clean,
-        blockingBugs: blockingBugs.length,
-        sectionIndex: idx,
-      })
+    const bugs = loopService.getOutstandingFindings(loopName, 'bug')
+    const warnings = loopService.getOutstandingFindings(loopName, 'warning')
+    const clean = bugs.length === 0
+    const auditResult = formatReviewResult(record.payload, {
+      clean,
+      blockingBugs: bugs.length,
+      warnings: warnings.length,
+    })
+    loopService.finishAttempt(currentState, clean ? 'clean' : 'dirty')
+    loopService.setLastAuditResult(loopName, auditResult)
+    loopService.setAuditCount(loopName, newAuditCount)
+    currentState = loopService.getActiveState(loopName) ?? { ...currentState, auditCount: newAuditCount, lastAuditResult: auditResult }
 
-      if (clean) {
-        loopService.finishAttempt(currentState, 'clean')
-        logger.log(`Loop: section ${idx} audit clean, marking completed`)
-
-        loopService.resetSectionRecurrence(loopName, idx)
-
-        loopService.setLastAuditResult(loopName, auditResult)
-        loopService.completeSection(loopName, idx, record.payload.summary
-          ? formatSectionSummary(record.payload.summary)
-          : { done: null, deviations: null, followUps: null })
-        await commitSectionCheckpoint(currentState, idx)
-
-        let lastOpen = isLastOpen
-        const freshRow = loopsRepo.get(projectId, currentState.loopName ?? '')
-        if (freshRow && freshRow.totalSections > currentState.totalSections) {
-          logger.log(`Loop: amendment appended sections after section ${idx}; no longer the last open section`)
-          lastOpen = false
-        }
-
-        const sectionEvent: TransitionEvent = { type: 'section-clean', isLastOpenSection: lastOpen }
-        const sectionTrans = nextTransition(currentState, sectionEvent)
-        if (sectionTrans.kind === 'terminate') {
-          logger.log(`Loop: last open section ${idx} audit clean for ${loopName}, completing`)
-          await finishLoop(loopName, currentState, sectionTrans.reason)
-          return
-        }
-        if (sectionTrans.kind !== 'advance-section') return
-
-        const nextSection = loopService.getNextReadySectionPlan(currentState)
-        const nextIdx = nextSection?.sectionIndex ?? idx + 1
-        const nextIter = await nextIterationOrTerminate(loopName, currentState)
-        if (nextIter === null) return
-
-        logger.log(`Loop: advancing from section ${idx} to section ${nextIdx}`)
-        loopService.setCurrentSectionIndex(loopName, nextIdx)
-        loopService.startSection(loopName, nextIdx)
-
-        await discardStandbySession(loopName, currentState, 'after section advance')
-
-        replaceLoopSession(loopName, {
-          newSessionId: currentState.sessionId,
-          phase: 'coding',
-          iteration: nextIter,
-        })
-
-        const updatedState = loopService.getActiveState(loopName) ?? { ...currentState, currentSectionIndex: nextIdx }
-        const auditedState = currentState
-        await continueAfterCodeGraphSnapshot(
-          loopName,
-          updatedState,
-          planCodeGraphSnapshot(loopName, () => planSectionCodeGraph(updatedState)),
-          async (sectionState) => {
-            await rotateAndSendContinuation(
-              loopName,
-              auditedState,
-              {
-                iteration: nextIter,
-                currentSectionIndex: nextIdx,
-                phase: 'coding',
-                lastAuditResult: auditResult,
-                auditCount: newAuditCount,
-              },
-              loopService.buildSectionInitialPrompt(sectionState),
-              assistantErrorDetected,
-              'section coding continuation',
-              {
-                eventType: 'auditor-handoff',
-                transitionKind: sectionTrans.kind,
-                fromPhase: auditedState.phase,
-                toPhase: 'coding',
-              },
-            )
-          },
-        )
-        return
-      }
-
-      const dirtyTrans = nextTransition(currentState, { type: 'section-dirty' })
-      if (dirtyTrans.kind !== 'rotate') return
-
-      loopService.finishAttempt(currentState, 'dirty')
-      logger.log(`Loop: section ${idx} audit dirty (${blockingBugs.length} blocking bug findings), retrying same section`)
-
-      const nextIter = await nextIterationOrTerminate(loopName, currentState)
-      if (nextIter === null) return
-
-      loopService.incrementSectionAttempts(loopName, idx)
-
-      bumpDirtyAuditRecurrence(loopName, blockingBugs)
-
-      loopService.setLastAuditResult(loopName, auditResult)
-
-      const continuationPrompt = loopService.buildSectionContinuationPrompt({ ...currentState, iteration: nextIter }, undefined, blockingBugs)
-      const followUpPrompt = loopService.buildCoderFollowUpPrompt({ ...currentState, iteration: nextIter }, blockingBugs)
-      await switchToCodingPhase({
-        loopName,
-        currentState,
-        stateUpdates: {
-          iteration: nextIter,
-          phase: 'coding',
-          lastAuditResult: auditResult,
-          auditCount: newAuditCount,
-        },
-        followUpPrompt,
-        fullPrompt: continuationPrompt,
-        assistantErrorDetected,
-        errorContext: 'section retry continuation',
-        transition: {
-          eventType: 'auditor-handoff',
-          transitionKind: dirtyTrans.kind,
-          fromPhase: currentState.phase,
-          toPhase: 'coding',
-        },
-      })
+    if (clean) {
+      logger.log(`Loop: review clean for ${loopName} (warnings=${warnings.length}), completing`)
+      const trans = nextTransition(currentState, { type: 'audit-clear' })
+      if (trans.kind !== 'terminate') return
+      await finishLoop(loopName, currentState, trans.reason)
       return
     }
 
-    const outstandingBugs = loopService.getOutstandingFindings(loopName, 'bug')
-    const auditResult = formatAuditHandoffResult(record.payload, {
-      clean: !loopService.hasOutstandingFindings(loopName),
-      blockingBugs: outstandingBugs.length,
-      sectionIndex: null,
-    })
-    const candidateState = { ...currentState, auditCount: newAuditCount }
-    loopService.finishAttempt(currentState, outstandingBugs.length > 0 ? 'dirty' : 'clean')
-    loopService.setLastAuditResult(loopName, auditResult)
-    if (await checkAuditClearAndTerminate(loopName, candidateState)) return
-
-    const dirtyTrans = nextTransition(candidateState, { type: 'audit-dirty' })
-    if (dirtyTrans.kind !== 'continue') return
-
+    const dirtyTrans = nextTransition(currentState, { type: 'audit-dirty' })
+    if (dirtyTrans.kind !== 'rotate') return
     const nextIteration = await nextIterationOrTerminate(loopName, currentState)
     if (nextIteration === null) return
 
-    bumpDirtyAuditRecurrence(loopName, outstandingBugs)
+    bumpDirtyAuditRecurrence(loopName, bugs)
 
-    const continuationPrompt = loopService.buildContinuationPrompt(
-      { ...currentState, iteration: nextIteration },
-      undefined,
-      outstandingBugs,
-    )
-    const followUpPrompt = loopService.buildCoderFollowUpPrompt({ ...currentState, iteration: nextIteration }, outstandingBugs)
-
-    await switchToCodingPhase({
+    await launchLeadSession(
       loopName,
       currentState,
-      stateUpdates: {
+      {
         iteration: nextIteration,
-        phase: 'coding',
+        currentSectionIndex: currentState.currentSectionIndex,
         lastAuditResult: auditResult,
         auditCount: newAuditCount,
       },
-      followUpPrompt,
-      fullPrompt: continuationPrompt,
-      assistantErrorDetected,
-      errorContext: 'coding continuation',
-      transition: {
+      (state) => loopService.buildLeadPrompt(state),
+      'fix-round coding prompt',
+      {
         eventType: 'auditor-handoff',
         transitionKind: dirtyTrans.kind,
-        fromPhase: candidateState.phase,
+        fromPhase: 'auditing',
         toPhase: 'coding',
       },
-    })
+    )
   }
 
   async function completePostAction(
@@ -2591,8 +2095,8 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
               logger.log(`Loop: audit session ${eventSessionId} aborted with a pending handoff, processing it`)
               await runAuditingPhase(loopName, state)
             } else {
-              logger.log(`Loop: audit session ${eventSessionId} aborted without a pending handoff, cleaning up and rolling back to coding`)
-              await rotateToCodingAfterAuditFailure(loopName, state, 'aborted', 'audit-session-aborted')
+              logger.log(`Loop: audit session ${eventSessionId} aborted without a pending handoff, restarting the review`)
+              await restartReview(loopName, state, 'aborted', 'audit-session-aborted')
             }
             return
           }
@@ -2643,9 +2147,8 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         }
         if (state.phase === 'auditing') {
           const errorMessage = errorProps?.error?.data?.message ?? errorName ?? 'unknown error'
-          logger.error(`Loop: audit session error for ${eventSessionId}: ${errorMessage}, cleaning up and rolling back to coding`)
-          loopService.discardPendingHandoff(loopName)
-          await rotateToCodingAfterAuditFailure(loopName, state, errorMessage, 'audit-session-error')
+          logger.error(`Loop: audit session error for ${eventSessionId}: ${errorMessage}, restarting the review`)
+          await restartReview(loopName, state, errorMessage, 'audit-session-error')
           return
         }
         const errorMessage = errorProps?.error?.data?.message ?? errorName ?? 'unknown error'
@@ -2660,11 +2163,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
           return
         }
         logger.error(`Loop: session error for ${eventSessionId}: ${errorMessage}`)
-        const isModelError = /provider|auth|model|api\s*error/i.test(errorMessage)
-        if (isModelError && !state.modelFailed) {
-          logger.log(`Loop: marking model as failed, will fall back to default on next iteration`)
-          loopService.setModelFailed(loopName, true)
-        }
       })
       return
     }
@@ -2838,7 +2336,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     const shutdownReason: TerminationReason = { kind: 'shutdown' }
     const shutdownStatus = terminationStatusFor(shutdownReason)
     const shutdownReasonText = terminationReasonToString(shutdownReason)
-    void discardStandbySession(loopName, fresh, 'at loop shutdown')
     loopService.recordTransition(loopName, {
       eventType: shutdownReason.kind,
       transitionKind: 'terminate',
@@ -2933,11 +2430,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     handoffNudges.delete(loopName)
     coalescedLimitSessions.delete(loopName)
 
-    const stateForStandby = loopService.getAnyState(loopName)
-    if (stateForStandby) {
-      await discardStandbySession(loopName, stateForStandby, 'on loop timer clear')
-    }
-
     const retained = loopRetainedSessions.get(loopName)
     if (retained) {
       for (const entry of retained) {
@@ -2999,25 +2491,17 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         if (state.status !== 'running') return { kind: 'ended', status: state.status }
         if (terminatingLoops.has(name) || pendingCodeGraphSnapshots.has(stateLockKey(name))) return { kind: 'in_transition' }
 
-        try {
-          await client.session.abort({ sessionID: state.sessionId, directory: state.worktreeDir })
-          pauseAborts.set(state.sessionId, Date.now() + PAUSE_ABORT_MARKER_TTL_MS)
-        } catch (err) {
-          return { kind: 'failed', message: err instanceof Error ? err.message : String(err) }
-        }
-
         let childSessions: string[] = []
         try {
           childSessions = await findBusyChildSessions(state)
         } catch (err) {
           logger.log(`Loop: could not list child sessions while pausing ${name}: ${err instanceof Error ? err.message : String(err)}`)
         }
-        for (const childSessionId of childSessions) {
-          try {
-            await client.session.abort({ sessionID: childSessionId, directory: state.worktreeDir })
-          } catch (err) {
-            logger.log(`Loop: could not abort child session ${childSessionId} while pausing ${name}: ${err instanceof Error ? err.message : String(err)}`)
-          }
+        try {
+          await abortLoopSessionTree(state, childSessions)
+          pauseAborts.set(state.sessionId, Date.now() + PAUSE_ABORT_MARKER_TTL_MS)
+        } catch (err) {
+          return { kind: 'failed', message: err instanceof Error ? err.message : String(err) }
         }
 
         const retryTimeout = retryTimeouts.get(name)
@@ -3183,9 +2667,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     sessionToLoop.set(params.newSessionId, name)
     if (oldState?.sessionId) {
       sessionToLoop.set(oldState.sessionId, name)
-    }
-    if (oldState) {
-      void discardStandbySession(name, oldState, 'at loop restart')
     }
     loopRegistry.add(projectId, name)
     if (fromPhase !== params.newState.phase) {

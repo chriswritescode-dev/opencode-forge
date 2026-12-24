@@ -7,13 +7,6 @@ describe('resolveLoopModel', () => {
     getActiveState: (name: string) => state,
   } as any)
 
-  it('returns undefined when modelFailed is true', () => {
-    const mockLoopService = createMockLoopService({ active: true, modelFailed: true })
-    const config = { executionModel: 'provider/model' } as PluginConfig
-    const result = resolveLoopModel(config, mockLoopService, 'failed-worktree')
-    expect(result).toBeUndefined()
-  })
-
   it('returns parsed model when available', () => {
     const mockLoopService = createMockLoopService({ active: true, modelFailed: false })
     const config = { executionModel: 'provider/model' } as PluginConfig
@@ -126,21 +119,6 @@ describe('resolveLoopAuditorModel', () => {
     expect(result).toBeUndefined()
   })
 
-  it('returns undefined when modelFailed is true', () => {
-    const mockLoopService = createMockLoopService({ 
-      active: true,
-      modelFailed: true,
-      auditorModel: 'provider/state-auditor',
-      executionModel: 'provider/state-exec',
-    })
-    const config = { 
-      auditorModel: 'provider/config-auditor',
-      loop: { model: 'provider/loop-model' },
-      executionModel: 'provider/exec-model',
-    } as PluginConfig
-    const result = resolveLoopAuditorChoice(config, mockLoopService, 'test-loop').model
-    expect(result).toBeUndefined()
-  })
 })
 
 describe('resolveLoopAuditorChoice', () => {
@@ -171,19 +149,6 @@ describe('resolveLoopAuditorChoice', () => {
     const choice = resolveLoopAuditorChoice(config, mockLoopService, 'test-loop')
     expect(choice.model).toEqual({ providerID: 'provider', modelID: 'fb' })
     expect(choice.variant).toBeUndefined()
-  })
-
-  it('preserves modelFailed → undefined model while keeping state variant at index 0', () => {
-    const mockLoopService = createMockLoopService({
-      active: true,
-      modelFailed: true,
-      auditorModel: 'provider/primary',
-      auditorVariant: 'audit-high',
-    })
-    const config = { auditorFallbackModels: ['provider/fb'] } as PluginConfig
-    const choice = resolveLoopAuditorChoice(config, mockLoopService, 'test-loop')
-    expect(choice.model).toBeUndefined()
-    expect(choice.variant).toBe('audit-high')
   })
 
   it('logs the resolution with index and source', () => {
@@ -247,17 +212,6 @@ describe('buildAuditorModelChain', () => {
     expect(chain.map((c) => c.model)).toEqual([
       { providerID: 'provider', modelID: 'same' },
       { providerID: 'provider', modelID: 'other' },
-    ])
-  })
-
-  it('nulls entry 0 model on modelFailed while configured fallbacks still appear', () => {
-    const state: any = { active: true, modelFailed: true, auditorModel: 'provider/state-auditor' }
-    const config = { auditorFallbackModels: ['provider/a', 'provider/b'] } as PluginConfig
-    const chain = buildAuditorModelChain(config, state)
-    expect(chain[0].model).toBeUndefined()
-    expect(chain.slice(1).map((c) => c.model)).toEqual([
-      { providerID: 'provider', modelID: 'a' },
-      { providerID: 'provider', modelID: 'b' },
     ])
   })
 
@@ -403,14 +357,14 @@ describe('resolveUsageFallbackModelLabel', () => {
     expect(resolveUsageFallbackModelLabel(config, state, state.phase)).toBe('provider/state-auditor')
   })
 
-  it('uses executionModel for coding-style phases', () => {
+  it('uses the auditor model for coding phases', () => {
     const state: any = {
       phase: 'coding',
       auditorModel: 'provider/state-auditor',
       executionModel: 'provider/state-exec',
     }
     const config = { executionModel: 'provider/config-exec' } as PluginConfig
-    expect(resolveUsageFallbackModelLabel(config, state, state.phase)).toBe('provider/state-exec')
+    expect(resolveUsageFallbackModelLabel(config, state, state.phase)).toBe('provider/state-auditor')
   })
 
   it('falls back to config.executionModel for coding phases with no state model', () => {
@@ -476,8 +430,8 @@ describe('normalizeAgentName', () => {
 })
 
 describe('resolveLoopExecutionAgent', () => {
-  it('defaults to code-loop', () => {
-    expect(resolveLoopExecutionAgent({})).toBe('code-loop')
+  it('defaults to lead-loop', () => {
+    expect(resolveLoopExecutionAgent({})).toBe('lead-loop')
   })
 
   it('uses loop.executionAgent when configured', () => {
@@ -491,7 +445,18 @@ describe('resolveLoopExecutionAgent', () => {
 
   it('falls back to config and then the default for blank overrides', () => {
     const config: PluginConfig = { loop: { executionAgent: '  ' } }
-    expect(resolveLoopExecutionAgent(config, { executionAgent: '   ' })).toBe('code-loop')
+    expect(resolveLoopExecutionAgent(config, { executionAgent: '   ' })).toBe('lead-loop')
+  })
+
+  it('treats a stored code-loop agent as unset and falls through to config', () => {
+    const config: PluginConfig = { loop: { executionAgent: 'custom-code' } }
+    expect(resolveLoopExecutionAgent(config, { executionAgent: 'code-loop' })).toBe('custom-code')
+  })
+
+  it('treats a stored or configured code-loop agent as unset and falls back to the default', () => {
+    const config: PluginConfig = { loop: { executionAgent: 'code-loop' } }
+    expect(resolveLoopExecutionAgent(config, { executionAgent: 'code-loop' })).toBe('lead-loop')
+    expect(resolveLoopExecutionAgent({ loop: { executionAgent: 'code-loop' } })).toBe('lead-loop')
   })
 })
 

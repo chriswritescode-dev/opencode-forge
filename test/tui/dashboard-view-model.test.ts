@@ -680,11 +680,11 @@ describe('roleUsageBars', () => {
     },
   })
 
-  test('splits cost into execution and auditor roles by recorded role', () => {
+  test('splits cost into minions and reviewer roles by recorded role', () => {
     const bars = roleUsageBars(usage)
     expect(bars).toHaveLength(2)
-    const exec = bars.find((b) => b.role === 'execution')!
-    const audit = bars.find((b) => b.role === 'auditor')!
+    const exec = bars.find((b) => b.role === 'minions')!
+    const audit = bars.find((b) => b.role === 'reviewer')!
     expect(exec.cost).toBeCloseTo(2)
     expect(audit.cost).toBeCloseTo(1)
     expect(exec.messageCount).toBe(6)
@@ -693,8 +693,8 @@ describe('roleUsageBars', () => {
 
   test('pct is relative to the larger role cost', () => {
     const bars = roleUsageBars(usage)
-    expect(bars.find((b) => b.role === 'execution')!.pct).toBeCloseTo(100)
-    expect(bars.find((b) => b.role === 'auditor')!.pct).toBeCloseTo(50)
+    expect(bars.find((b) => b.role === 'minions')!.pct).toBeCloseTo(100)
+    expect(bars.find((b) => b.role === 'reviewer')!.pct).toBeCloseTo(50)
   })
 
   test('unknown roles land in an other bar so the split reconciles with total cost', () => {
@@ -712,7 +712,32 @@ describe('roleUsageBars', () => {
   })
 
   test('an other bar is omitted when every role is known', () => {
-    expect(roleUsageBars(usage).map((b) => b.role)).toEqual(['execution', 'auditor'])
+    expect(roleUsageBars(usage).map((b) => b.role)).toEqual(['minions', 'reviewer'])
+  })
+
+  test('a lead bar appears when lead has cost or messages', () => {
+    const withLead = makeUsage({
+      byRole: {
+        ...usage.byRole,
+        lead: bucket({ cost: 1.5, inputTokens: 100, outputTokens: 50, messageCount: 3 }),
+      },
+    })
+    const bars = roleUsageBars(withLead)
+    expect(bars.map((b) => b.role)).toEqual(['lead', 'minions', 'reviewer'])
+    const lead = bars.find((b) => b.role === 'lead')!
+    expect(lead.cost).toBeCloseTo(1.5)
+    expect(lead.messageCount).toBe(3)
+    expect(lead.tokens).toBe(150)
+  })
+
+  test('a lead bar is omitted when lead has no cost and no messages', () => {
+    const withEmptyLead = makeUsage({
+      byRole: {
+        ...usage.byRole,
+        lead: bucket(),
+      },
+    })
+    expect(roleUsageBars(withEmptyLead).map((b) => b.role)).toEqual(['minions', 'reviewer'])
   })
 
   test('zero-cost usage yields zero-width bars', () => {
@@ -733,8 +758,8 @@ describe('roleUsageBars', () => {
       },
     })
     const bars = roleUsageBars(withTokens)
-    expect(bars.find((b) => b.role === 'execution')!.tokens).toBe(6400)
-    expect(bars.find((b) => b.role === 'auditor')!.tokens).toBe(1600)
+    expect(bars.find((b) => b.role === 'minions')!.tokens).toBe(6400)
+    expect(bars.find((b) => b.role === 'reviewer')!.tokens).toBe(1600)
   })
 })
 

@@ -36,7 +36,6 @@ interface LoopStateBase {
   auditorVariant?: string
   sandboxSettings?: LoopSandboxSettings
   baseCommit?: string
-  standbySessionId?: string
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -61,9 +60,7 @@ export interface PostActionState extends LoopStateBase {
 
 export type LoopState = CodingState | AuditingState | PostActionState
 
-export function auditScope(state: Pick<LoopState, 'phase' | 'totalSections' | 'currentSectionIndex'>): string {
-  return state.totalSections > 0 ? `section:${state.currentSectionIndex}` : 'plan'
-}
+export const REVIEW_SCOPE = 'plan'
 
 export function loopRowToState(row: LoopRow, large?: LoopLargeFields | null): LoopState {
   const base = {
@@ -100,7 +97,6 @@ export function loopRowToState(row: LoopRow, large?: LoopLargeFields | null): Lo
     auditorVariant: row.auditorVariant ?? undefined,
     sandboxSettings: row.sandboxSettings ?? undefined,
     baseCommit: row.baseCommit ?? undefined,
-    standbySessionId: row.standbySessionId ?? undefined,
     executionAgent: row.executionAgent ?? undefined,
     auditorAgent: row.auditorAgent ?? undefined,
     postActionAgent: row.postActionAgent ?? undefined,
@@ -159,7 +155,7 @@ export function loopStateToRow(state: LoopState, projectId: string): Omit<LoopRo
     auditorVariant: state.auditorVariant ?? null,
     sandboxSettings: state.sandboxSettings ?? null,
     baseCommit: state.baseCommit ?? null,
-    standbySessionId: state.standbySessionId ?? null,
+    standbySessionId: null,
     executionAgent: state.executionAgent ?? null,
     auditorAgent: state.auditorAgent ?? null,
     postActionAgent: state.postActionAgent ?? null,

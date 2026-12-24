@@ -6,9 +6,9 @@ import type { ForgeClient, ForgeEvent, Session, SessionGetParams } from '../clie
 import { ForgeClientError } from '../client/port'
 import { buildAgents, type AgentDefinitionsByRole } from '../agents'
 import { createConfigHandler } from '../config'
-import type { ChatMessageOutput } from '../hooks/session'
+import { LOOP_COMPACTION_CONTEXT, type ChatMessageOutput } from '../hooks/session'
 import { createSessionHooks, createLoopEventHandler } from '../hooks'
-import { initializeDatabase, resolveOpencodeToolOutputDir, closeDatabase, createLoopsRepo, createPlansRepo, createReviewFindingsRepo, createSectionPlansRepo, createLoopSessionUsageRepo, createLoopTransitionsRepo, createPlanAmendmentsRepo, createLoopAttemptsRepo, createSessionSandboxPreferencesRepo, createSessionAutoApproveRepo, createTeamBoardRepo, type SessionSandboxDesiredState } from '../storage'
+import { initializeDatabase, resolveOpencodeToolOutputDir, closeDatabase, createLoopsRepo, createPlansRepo, createReviewFindingsRepo, createSectionPlansRepo, createLoopSessionUsageRepo, createLoopTransitionsRepo, createPlanAmendmentsRepo, createLoopAttemptsRepo, createLoopChecksRepo, createSessionSandboxPreferencesRepo, createSessionAutoApproveRepo, createTeamBoardRepo, type SessionSandboxDesiredState } from '../storage'
 import type { LoopChangeNotifier } from '../loop'
 import { resolveBundledContainerDir, resolvePromptsDir } from '../setup'
 import { resolveSkillsDir } from '../install/paths'
@@ -23,7 +23,8 @@ import { describeInvalidLoopSecrets } from '../sandbox/secrets'
 import { createEnvironmentProbe } from '../sandbox/env-probe'
 import { resolveOpencodeTmpDir, resolveForgeDataDir } from '../utils/opencode-paths'
 import { isForgeWorktreeDir, forgeWorktreesRoot } from '../workspace/forge-naming'
-import { MAX_TOTAL_SECTIONS, isCodeGraphEnabled } from '../constants/loop'
+import { LOOP_CHECK_TOOL_NAME, MAX_TOTAL_SECTIONS, isCodeGraphEnabled } from '../constants/loop'
+import { DEFAULT_LOOP_CHECK_TIMEOUT_MS } from '../loop/checks'
 import { resolveLoopPermissionOptionsForWorkspace } from '../utils/loop-permission-options'
 import { normalizeAgentName, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../utils/loop-helpers'
 import { emitLoopPermissionConfigWarnings, emitLoopSessionReuseConfigWarnings } from '../utils/loop-permission-warnings'
@@ -94,6 +95,7 @@ export interface ForgeCore {
   systemAddendumFor(agent: string | undefined): string | null
   executeTuiPlan(input: ForgeExecutePlanInput): Promise<ForgeExecutePlanOutput>
   loopDefaults(): ForgeLoopDefaults
+  loopMinionModel(sessionID: string): Promise<string | null>
   sandboxTemplate: {
     start(): ForgeSandboxTemplateBuildOutput
     status(): ForgeSandboxTemplateBuildStatus
@@ -119,6 +121,10 @@ export interface ForgeCore {
 const positiveToolTimeoutSchema = z.number().positive()
 
 function extractToolTimeoutMs(tool: string, args: ToolArgs): number | undefined {
+  if (tool === LOOP_CHECK_TOOL_NAME) {
+    const parsed = positiveToolTimeoutSchema.safeParse('timeout' in args ? args.timeout : undefined)
+    return parsed.success ? parsed.data : DEFAULT_LOOP_CHECK_TIMEOUT_MS
+  }
   if (tool !== 'bash' && tool !== 'shell') return undefined
   const parsed = positiveToolTimeoutSchema.safeParse('timeout' in args ? args.timeout : undefined)
   return parsed.success ? parsed.data : undefined
@@ -720,6 +726,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
   const loopTransitionsRepo = createLoopTransitionsRepo(db)
   const planAmendmentsRepo = createPlanAmendmentsRepo(db)
   const loopAttemptsRepo = createLoopAttemptsRepo(db)
+  const loopChecksRepo = createLoopChecksRepo(db)
   const teamBoardRepo = createTeamBoardRepo(db)
   const unregisterTeamBoardRepo = registerTeamBoardRepo(teamBoardRepo, logger)
 
@@ -730,7 +737,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     logger,
   })
 
-  const loopHandler = createLoopEventHandler(loopsRepo, plansRepo, reviewFindingsRepo, projectId, forgeClient, logger, () => config, sandboxManager || undefined, dataDir, config.loop, sectionPlansRepo, notifyLoopChange, pendingTeardowns, loopSessionUsageRepo, loopTransitionsRepo, planAmendmentsRepo, directory, defaultGitService, loopAttemptsRepo)
+  const loopHandler = createLoopEventHandler(loopsRepo, plansRepo, reviewFindingsRepo, projectId, forgeClient, logger, () => config, sandboxManager || undefined, dataDir, config.loop, sectionPlansRepo, notifyLoopChange, pendingTeardowns, loopSessionUsageRepo, loopTransitionsRepo, planAmendmentsRepo, directory, defaultGitService, loopAttemptsRepo, loopChecksRepo)
 
   const { agents, applyConfig } = createForgeAgentConfig(config)
 
@@ -1126,6 +1133,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     loopsRepo,
     sectionPlansRepo,
     loopSessionUsageRepo,
+    loopChecksRepo,
     pendingTeardowns,
     resolveActiveLoopForSession: sessionLoopResolver.resolveActiveLoopForSession,
   }
@@ -1283,6 +1291,18 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     }
     if (Object.keys(models).length > 0) defaults.models = models
     return defaults
+  }
+
+  const loopMinionModel = async (sessionID: string): Promise<string | null> => {
+    const resolved = await sessionLoopResolver.resolveActiveLoopForSession(sessionID)
+    if (!resolved) return null
+    const state = loopHandler.loop.service.getActiveState(resolved.loopName)
+    if (!state) return null
+    const model = (state.executionModel ?? config.executionModel)?.trim()
+    if (!model) return null
+    if (model.includes('#')) return model
+    const variant = ((state.executionModel ? state.executionVariant : config.executionVariant) ?? '').trim()
+    return variant ? `${model}#${variant}` : model
   }
 
   const sandboxTemplate = {
@@ -1476,11 +1496,21 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     compacting: async (input, output) => {
       logger.log(`Compacting triggered`)
       await sessionHooks.onCompacting(input, output)
+      try {
+        const resolved = await sessionLoopResolver.resolveActiveLoopForSession(input.sessionID)
+        const state = resolved ? loopHandler.loop.service.getActiveState(resolved.loopName) : null
+        if (state && state.sessionId === input.sessionID && state.phase === 'coding') {
+          output.context.push(LOOP_COMPACTION_CONTEXT)
+        }
+      } catch (err) {
+        logger.log(`[compacting] loop resolution failed for session ${input.sessionID}: ${errorMessage(err)}`)
+      }
     },
     architectReminderFor,
     systemAddendumFor,
     executeTuiPlan,
     loopDefaults,
+    loopMinionModel,
     sandboxTemplate,
     resolveSandboxForDirectory,
     resolveShellSandbox,

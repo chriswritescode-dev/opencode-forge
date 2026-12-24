@@ -17,30 +17,25 @@ const coderVerificationSchema = z.object({
   command: nonBlank,
   cwd: nonBlank,
   outcome: z.enum(['pass', 'fail', 'not-run']),
-  changedAfter: z.boolean(),
 })
 
 export const coderHandoffFields = {
   changes: z.array(coderChangeSchema).min(1),
   deviations: z.array(coderDeviationSchema).default([]),
   verification: z.array(coderVerificationSchema).min(1),
+  followUps: z.array(nonBlank).default([]),
   notes: z.string().optional(),
 }
 
 export const coderHandoffSchema = z.object(coderHandoffFields).strict()
-
-const auditorHandoffSummarySchema = z.object({
-  done: z.array(nonBlank).min(1),
-  deviations: z.array(nonBlank).default([]),
-  followUps: z.array(nonBlank).default([]),
-})
+export const coderHandoffStoredSchema = z.object(coderHandoffFields)
 
 export const auditorHandoffFields = {
-  summary: auditorHandoffSummarySchema.optional(),
   notes: z.string().optional(),
 }
 
 export const auditorHandoffSchema = z.object(auditorHandoffFields).strict()
+export const auditorHandoffStoredSchema = z.object(auditorHandoffFields)
 
 export const postActionCompleteFields = {
   outcome: z.enum(['completed', 'completed_with_issues', 'failed']),
@@ -54,9 +49,9 @@ export const postActionCompleteFields = {
 }
 
 export const postActionCompleteSchema = z.object(postActionCompleteFields).strict()
+export const postActionCompleteStoredSchema = z.object(postActionCompleteFields)
 
 export type CoderHandoffPayload = z.infer<typeof coderHandoffSchema>
-type AuditorHandoffSummary = z.infer<typeof auditorHandoffSummarySchema>
 export type AuditorHandoffPayload = z.infer<typeof auditorHandoffSchema>
 export type PostActionCompletePayload = z.infer<typeof postActionCompleteSchema>
 
@@ -117,7 +112,7 @@ export interface HandoffArgs {
   changes?: unknown
   deviations?: unknown
   verification?: unknown
-  summary?: unknown
+  followUps?: unknown
   steps?: unknown
   outcome?: unknown
   notes?: unknown
@@ -178,20 +173,25 @@ function bulletList(items: readonly string[] | undefined): string[] {
   return items.map((item) => `- ${item}`)
 }
 
+function changeLines(changes: CoderHandoffPayload['changes']): string[] {
+  return changes.map((change) => `${change.summary} — ${change.reason}`)
+}
+
+function deviationLines(deviations: CoderHandoffPayload['deviations']): string[] {
+  return deviations.map((deviation) => `${deviation.planItem} — ${deviation.actual} (${deviation.reason})`)
+}
+
 export function formatCoderHandoff(payload: CoderHandoffPayload): string {
   return [
-    '### Decisions',
-    ...payload.changes.map((change) => `- ${change.summary} — ${change.reason}`),
+    '### Changes',
+    ...bulletList(changeLines(payload.changes)),
     '### Deviations',
-    ...(payload.deviations.length === 0
-      ? ['none']
-      : payload.deviations.map((deviation) => `- ${deviation.planItem} — ${deviation.actual} (${deviation.reason})`)),
+    ...bulletList(deviationLines(payload.deviations)),
     '### Verification',
-    ...payload.verification.map((check) => {
-      const changed = check.changedAfter ? ' (code changed afterwards)' : ''
-      return `- \`${check.command}\` in \`${check.cwd}\` — ${check.outcome}${changed}`
-    }),
-    '### Notes for auditor',
+    ...payload.verification.map((check) => `- \`${check.command}\` in \`${check.cwd}\` — ${check.outcome}`),
+    '### Follow-ups',
+    ...bulletList(payload.followUps),
+    '### Notes',
     payload.notes && payload.notes.trim().length > 0 ? payload.notes : 'none',
   ].join('\n')
 }
@@ -202,28 +202,22 @@ export interface SectionSummaryLines {
   followUps: string
 }
 
-export function formatSectionSummary(summary: AuditorHandoffSummary): SectionSummaryLines {
+export function formatSectionSummary(payload: CoderHandoffPayload): SectionSummaryLines {
   return {
-    done: bulletList(summary.done).join('\n'),
-    deviations: bulletList(summary.deviations).join('\n'),
-    followUps: bulletList(summary.followUps).join('\n'),
+    done: bulletList(changeLines(payload.changes)).join('\n'),
+    deviations: bulletList(deviationLines(payload.deviations)).join('\n'),
+    followUps: bulletList(payload.followUps).join('\n'),
   }
 }
 
-export function formatAuditHandoffResult(
+export function formatReviewResult(
   payload: AuditorHandoffPayload,
-  verdict: { clean: boolean; blockingBugs: number; sectionIndex: number | null },
+  verdict: { clean: boolean; blockingBugs: number; warnings: number },
 ): string {
   return [
     `Verdict: ${verdict.clean ? 'clean' : 'dirty'}`,
     `Blocking bugs: ${verdict.blockingBugs}`,
-    `Section: ${verdict.sectionIndex === null ? 'plan' : String(verdict.sectionIndex)}`,
-    '### Done',
-    ...bulletList(payload.summary?.done),
-    '### Deviations',
-    ...bulletList(payload.summary?.deviations),
-    '### Follow-ups',
-    ...bulletList(payload.summary?.followUps),
+    `Warnings: ${verdict.warnings}`,
     '### Notes',
     payload.notes && payload.notes.trim().length > 0 ? payload.notes : 'none',
   ].join('\n')

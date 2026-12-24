@@ -2,7 +2,7 @@ import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
 import { generateUniqueName } from '../../src/loop/name-uniqueness'
 import { createForgeExecutionService } from '../../src/services/execution'
 import type { Logger, PluginConfig } from '../../src/types'
-import { buildLoopPermissionRuleset, resolveLoopPermissionOptions, MAX_TOTAL_SECTIONS } from '../../src/constants/loop'
+import { buildPermissionRulesetForPhase, resolveLoopPermissionOptions, MAX_TOTAL_SECTIONS } from '../../src/constants/loop'
 import { createLoopService, type LoopService } from '../../src/loop/service'
 import { createLoopTransitionsRepo } from '../../src/storage/repos/loop-transitions-repo'
 import { createTestDb } from '../helpers/test-db'
@@ -209,7 +209,7 @@ describe('handleStartLoop builtin worktree workspace', () => {
     expect(state!.sandboxContainer).toBeUndefined()
   })
 
-  test('passes buildLoopPermissionRuleset() to session.create regardless of surface', async () => {
+  test('passes the coding-phase permission ruleset to session.create regardless of surface', async () => {
     const { client } = createFakeForgeClient({
       workspace: {
         create: async () => ({
@@ -263,7 +263,7 @@ describe('handleStartLoop builtin worktree workspace', () => {
       )
       expect(client.session.create).toHaveBeenCalledWith(
         expect.objectContaining({
-          permission: buildLoopPermissionRuleset(resolveLoopPermissionOptions(undefined)),
+          permission: buildPermissionRulesetForPhase('coding', resolveLoopPermissionOptions(undefined)),
         }),
       )
     }
@@ -329,7 +329,7 @@ describe('handleStartLoop builtin worktree workspace', () => {
 
     expect(client.session.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        permission: buildLoopPermissionRuleset(resolveLoopPermissionOptions(configuredConfig as any)),
+        permission: buildPermissionRulesetForPhase('coding', resolveLoopPermissionOptions(configuredConfig as any)),
       }),
     )
     const createArgs = (client.session.create as any).mock.calls[0][0]
@@ -1591,8 +1591,8 @@ describe('handleStartLoop loop agents and post-action overrides', () => {
     return { ...built, service, promptAsync }
   }
 
-  test('defaults to the built-in loop agents and sends the configured execution variant on the initial prompt', async () => {
-    const h = await buildService({ executionVariant: 'high' })
+  test('defaults to the built-in loop agents and sends the auditor model and variant on the initial prompt', async () => {
+    const h = await buildService({ executionVariant: 'high', auditorVariant: 'audit-high' })
 
     const result = await h.service.dispatch(
       { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
@@ -1608,11 +1608,13 @@ describe('handleStartLoop loop agents and post-action overrides', () => {
     expect(state.postActionAgent).toBeUndefined()
     expect(state.postActionModel).toBeUndefined()
     expect(state.postActionVariant).toBeUndefined()
+    expect(state.executionVariant).toBe('high')
+    expect(state.auditorVariant).toBe('audit-high')
 
     const promptCall = h.promptAsync.mock.calls[0][0] as { agent?: string; model?: unknown; variant?: string }
-    expect(promptCall.agent).toBe('code-loop')
-    expect(promptCall.model).toEqual({ providerID: 'prov', modelID: 'exec' })
-    expect(promptCall.variant).toBe('high')
+    expect(promptCall.agent).toBe('lead-loop')
+    expect(promptCall.model).toEqual({ providerID: 'prov', modelID: 'aud' })
+    expect(promptCall.variant).toBe('audit-high')
   })
 
   test('stores explicit loop agent and post-action overrides and uses the custom execution agent', async () => {

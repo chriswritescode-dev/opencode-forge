@@ -77,7 +77,7 @@ describe('registerForgeToolsV2', () => {
   test('registers every Forge tool with its V1 name, description, and Code Mode options', async () => {
     const forgeTools = createTools(stubContext())
     const registered = await registerTools(stubContext())
-    const loopPhaseNames = ['loop-handoff', 'loop-complete']
+    const loopPhaseNames = ['loop-handoff', 'loop-complete', 'loop-check']
     const teamNames = ['team-note', 'team-read']
 
     expect(registered.map((tool) => tool.name)).toEqual(Object.keys(forgeTools))

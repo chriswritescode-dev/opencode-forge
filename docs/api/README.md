@@ -18,13 +18,13 @@
   <a href="https://github.com/chriswritescode-dev/opencode-forge/blob/main/LICENSE"><img src="https://img.shields.io/github/license/chriswritescode-dev/opencode-forge" alt="License" /></a>
 </p>
 
-Forge is built for plan-driven implementation with lower token cost: plan with a strong model (`architect`), then run a controlled coding/auditing loop in an isolated git worktree (with optional sandboxing) where a faster, cheaper model implements each section directly (`code-loop`) while an auditor (`auditor-loop`) reviews the work and feeds findings back until clean. In interactive sessions, the `code` agent also delegates scoped edits to `minion` subagents.
+Forge is built for plan-driven implementation with lower token cost: plan with a strong model (`architect`), then run a controlled loop in an isolated git worktree (with optional sandboxing). Each section runs in a fresh lead session (`lead-loop`, on the auditor model) that reads the code, directs up to six `minion` subagents on the execution model, reviews their work, and hands off without editing files itself. After the last section one fresh read-only reviewer (`auditor-loop`) reviews the whole branch; any `bug` finding starts a fresh lead fix session followed by another review, and warnings never block. In interactive sessions, the `code` agent also delegates scoped edits to `minion` subagents.
 
 Configure default models in `~/.config/opencode/forge-config.jsonc` (or override execution and auditor models per loop in the TUI execution dialog):
 
-- `executionModel` / `executionVariant` — default model for plan execution (including loop coding turns) and fallback for `minion` subagents.
-- `auditorModel` / `auditorVariant` — model for loop audit turns.
-- `agents.minion.model` / `agents.minion.variant` — override for `minion` subagents (falls back to `executionModel` / `executionVariant`, or OpenCode's default model when both are unset).
+- `executionModel` / `executionVariant` — model and variant for `minion` subagents in a loop and for plans run outside a loop.
+- `auditorModel` / `auditorVariant` — model and variant for loop leads and the whole-branch reviewer; `auditorFallbackModels` is their fallback chain on provider limits.
+- `agents.minion.model` / `agents.minion.variant` — override for `minion` subagents outside a loop (falls back to `executionModel` / `executionVariant`, or OpenCode's default model when both are unset).
 
 See [Configuration Reference](_media/configuration.md) and [Agents and Slash Commands](_media/agents-and-commands.md) for full details.
 
@@ -94,7 +94,7 @@ The server side — loops, plans, review findings, tools, agents, commands, perm
 
 - **Plans** — architect authors validated plans directly into SQL storage with `plan-write`/`plan-edit`
 - **Execution** — approved-plan launch paths in dedicated worktree sessions
-- **Loops** — iterative coding/auditing with an isolated git worktree and optional msb sandbox
+- **Loops** — iterative lead-directed sections with a whole-branch review, an isolated git worktree, and optional msb sandbox
 - **Review Findings** — persistent, loop-scoped review findings across loop sessions
 - **Server-side Commands** — `/sandbox [on|off|toggle|status]`, `/auto-approve [on|off|toggle|status]`, and `/loop-status [name] [restart] [force]` run directly on the server with no model turn, letting desktop, web, and other clients without the Forge TUI toggle per-session sandboxing and auto-approve or inspect and restart loops while staying in sync with connected TUIs
 - **TUI** — loop sidebar, a unified execution dialog with agent, model, variant, and per-loop launch settings, and per-session host-sandbox and auto-approve toggles
@@ -102,10 +102,10 @@ The server side — loops, plans, review findings, tools, agents, commands, perm
 
 ## Documentation
 
-- [Agents and Slash Commands](_media/agents-and-commands.md) — the bundled `code`, `architect`, `auditor`, and `minion` agents, hidden loop agents, and every slash command.
+- [Agents and Slash Commands](_media/agents-and-commands.md) — the bundled agents, hidden loop agents, restrictions, and every slash command.
 - [Planning and Execution Workflow](_media/workflow.md) — how the architect authors plans, the three execution modes, and variants.
-- [Tools Reference](_media/tools.md) — full arguments, section-scoping behavior, restart options, and sandbox shell details.
-- [Loop System](_media/loop-system.md) — phases, section lifecycle, review findings, session rotation, stall detection, model configuration, and termination.
+- [Tools Reference](_media/tools.md) — full arguments, plan adjustments, check recording, handoffs, and sandbox shell details.
+- [Loop System](_media/loop-system.md) — phases, section lifecycle, review findings, fresh sessions, loop-check validation, stall detection, model configuration, and termination.
 - [TUI Plugin](_media/tui.md) — sidebar, palette commands, the execution dialog, per-loop launch settings, per-session auto-approve, model selection, and setup.
 - [Dashboard](_media/dashboard.md) — opening the TUI dashboard, its views and key bindings, live updates, and plan deletion.
 - [Workspace Integration](_media/workspaces.md) — OpenCode workspace registration, requirements, and failure behavior.
@@ -118,7 +118,7 @@ The server side — loops, plans, review findings, tools, agents, commands, perm
 
 ## Screenshots
 
-The unified execution dialog — plan, execution agent/model/variant, and auditor agent/model/variant selection:
+The unified execution dialog — plan, execution and auditor agent/model/variant selection:
 
 ![Execution dialog](_media/execution-dialog.webp)
 
@@ -140,7 +140,7 @@ The loop detail view — live header, text state-machine diagram, phase bar, and
 
 ## Loop Flow
 
-The diagram below shows the overall flow of the Forge loop system — from loop trigger and provisioning through coding/auditing, section advancement, and the optional post-action phase. See [Loop System](_media/loop-system.md) for the full lifecycle. Source: [`diagrams/loop-flow.mmd`](_media/loop-flow.mmd).
+The diagram below shows the overall flow of the Forge loop system — from loop trigger and provisioning through lead sessions per section, the whole-branch review, fix rounds, and the optional post-action phase. See [Loop System](_media/loop-system.md) for the full lifecycle. Source: [`diagrams/loop-flow.mmd`](_media/loop-flow.mmd).
 
 ![Loop Flow](_media/loop-flow.webp)
 

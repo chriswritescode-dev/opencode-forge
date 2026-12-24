@@ -1,7 +1,8 @@
 import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
+import type { UsageRole } from '../../loop/token-usage'
 
-const sessionUsageRoleSchema = z.enum(['code', 'auditor', 'unknown'])
+const sessionUsageRoleSchema: z.ZodType<UsageRole> = z.enum(['lead', 'code', 'auditor', 'unknown'])
 
 const loopSessionUsageRowSchema = z.object({
   project_id: z.string(),
@@ -40,7 +41,7 @@ export interface LoopSessionUsageRow {
   projectId: string
   loopName: string
   sessionId: string
-  role: 'code' | 'auditor' | 'unknown'
+  role: UsageRole
   model: string
   cost: number
   inputTokens: number
@@ -200,8 +201,13 @@ export function createLoopSessionUsageRepo(db: Database): LoopSessionUsageRepo {
       if (rowsArray.length === 0) return
 
       const runTxn = db.transaction(() => {
-        const { projectId, loopName, sessionId } = rowsArray[0]
-        deleteSessionStmt.run(projectId, loopName, sessionId)
+        const seen = new Set<string>()
+        for (const row of rowsArray) {
+          const key = `${row.projectId}\u0000${row.loopName}\u0000${row.sessionId}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          deleteSessionStmt.run(row.projectId, row.loopName, row.sessionId)
+        }
         for (const row of rowsArray) {
           upsertStmt.run(
             row.projectId,

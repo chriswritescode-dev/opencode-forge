@@ -2,8 +2,9 @@ import { z } from 'zod'
 import type { ForgeClient, ForgeEvent, SessionPermissionRule } from '../client/port'
 import type { Logger } from '../types'
 import type { createSessionLoopResolver } from '../services/session-loop-resolver'
-import { buildLoopPermissionRuleset, type LoopPermissionRulesetOptions } from '../constants/loop'
+import { buildLoopPermissionRuleset, READ_ONLY_SESSION_DENY_PERMISSIONS, type LoopPermissionRulesetOptions } from '../constants/loop'
 
+const READ_ONLY_SESSION_DENIES = new Set<string>(READ_ONLY_SESSION_DENY_PERMISSIONS)
 const PATCHED_SESSIONS = new Set<string>()
 const PATCHED_SESSIONS_MAX = 5000
 
@@ -68,8 +69,9 @@ export function createLoopPermissionPatcher(deps: CreateLoopPermissionPatcherDep
     targetDirectory: string
     loopName: string
     workspaceId?: string
+    phase?: NonNullable<ResolvedLoop>['phase']
   }): Promise<void> {
-    const { sessionID, parentID, targetDirectory, loopName, workspaceId } = input
+    const { sessionID, parentID, targetDirectory, loopName, workspaceId, phase } = input
 
     let ruleset: SessionPermissionRule[] | null = null
     let rulesetSource = 'loop-default'
@@ -77,8 +79,14 @@ export function createLoopPermissionPatcher(deps: CreateLoopPermissionPatcherDep
       const parent = await client.session.get({ sessionID: parentID, directory: targetDirectory })
       const parsedParentRules = permissionRulesSchema.safeParse(parent.permission)
       const parentRules = parsedParentRules.success ? parsedParentRules.data : null
-      if (hasBlanketAllow(parentRules)) {
-        ruleset = parentRules
+      if (parentRules && hasBlanketAllow(parentRules)) {
+        ruleset = phase === 'coding'
+          ? parentRules.filter((rule) => !(
+            rule.action === 'deny'
+            && rule.pattern === '*'
+            && READ_ONLY_SESSION_DENIES.has(rule.permission)
+          ))
+          : parentRules
         rulesetSource = `inherited-from-parent=${parentID}`
       }
     } catch (err) {
@@ -144,6 +152,7 @@ export function createLoopPermissionPatcher(deps: CreateLoopPermissionPatcherDep
         targetDirectory: info?.directory ?? resolved.worktreeDir ?? directory,
         loopName: resolved.loopName,
         workspaceId: resolved.workspaceId,
+        phase: resolved.phase,
       })
     },
 
@@ -189,6 +198,7 @@ export function createLoopPermissionPatcher(deps: CreateLoopPermissionPatcherDep
         targetDirectory,
         loopName: resolved.loopName,
         workspaceId: resolved.workspaceId,
+        phase: resolved.phase,
       })
     },
   }
