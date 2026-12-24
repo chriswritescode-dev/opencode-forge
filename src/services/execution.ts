@@ -103,6 +103,7 @@ export interface AttachLoopInput {
   executionVariant?: string
   auditorVariant?: string
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -166,6 +167,7 @@ export interface StartLoopCommand {
   executionVariant?: string
   auditorVariant?: string
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -199,6 +201,7 @@ export interface BuildStartLoopCommandInput {
   executionVariant?: string
   auditorVariant?: string
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -224,6 +227,7 @@ export function buildStartLoopCommand(input: BuildStartLoopCommandInput): StartL
     executionVariant: input.executionVariant,
     auditorVariant: input.auditorVariant,
     auditorFallbackModels: input.auditorFallbackModels,
+    executionFallbackModels: input.executionFallbackModels,
     executionAgent: input.executionAgent,
     auditorAgent: input.auditorAgent,
     postActionAgent: input.postActionAgent,
@@ -245,6 +249,7 @@ export interface RestartLoopCommand {
   auditorModel?: string
   auditorVariant?: string
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   executionModel?: string
   executionVariant?: string
   executionAgent?: string
@@ -260,6 +265,7 @@ export interface CancelLoopCommand {
   type: 'loop.cancel'
   selector?: LoopSelector
   cleanupWorktree?: boolean
+  idempotent?: boolean
 }
 
 export interface GetLoopStatusCommand {
@@ -353,6 +359,8 @@ export interface LoopCancelledResult {
   worktreeRemoved: boolean
   worktree: boolean
   worktreeBranch?: string
+  status: LoopStatus
+  changed: boolean
 }
 
 export interface LoopStatusView {
@@ -627,6 +635,7 @@ export async function attachLoopToSession(
     executionVariant,
     auditorVariant,
     auditorFallbackModels,
+    executionFallbackModels,
     executionAgent,
     auditorAgent,
     postActionAgent,
@@ -805,6 +814,7 @@ export async function attachLoopToSession(
       executionVariant,
       auditorVariant,
       auditorFallbackModels: auditorFallbackModels !== undefined ? [...auditorFallbackModels] : undefined,
+      executionFallbackModels: executionFallbackModels !== undefined ? [...executionFallbackModels] : undefined,
       executionAgent,
       auditorAgent,
       postActionAgent,
@@ -1337,6 +1347,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         executionVariant: resolvedExecutionVariant,
         auditorVariant: resolvedAuditorVariant,
         auditorFallbackModels: command.auditorFallbackModels !== undefined ? [...command.auditorFallbackModels] : undefined,
+        executionFallbackModels: command.executionFallbackModels !== undefined ? [...command.executionFallbackModels] : undefined,
         executionAgent: resolvedExecutionAgent,
         auditorAgent: resolvedAuditorAgent,
         postActionAgent: resolvedPostActionAgent,
@@ -1548,6 +1559,30 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         return fail('conflict', 409, 'Multiple active loops. Specify a name.', undefined, active.map(s => s.loopName))
       }
       state = active[0]
+    } else if (command.selector.kind === 'exact') {
+      const name = command.selector.name
+      const found = deps.loop.inspect(name)
+      if (!found) {
+        return fail('not_found', 404, `No loop named "${name}".`)
+      }
+      state = found
+      if (!state.active && state.status !== 'paused') {
+        if (command.idempotent) {
+          return ok({
+            operation: 'loop.cancel',
+            loopName: state.loopName,
+            sessionId: state.sessionId,
+            iteration: state.iteration,
+            worktreeDir: state.worktreeDir,
+            worktreeRemoved: false,
+            worktree: !!state.worktree,
+            worktreeBranch: state.worktreeBranch,
+            status: state.status,
+            changed: false,
+          })
+        }
+        return fail('conflict', 409, `Loop "${state.loopName}" has already completed.`)
+      }
     } else {
       const name = command.selector.name
       const { match, candidates } = deps.loop.findMatchByName(name)
@@ -1569,6 +1604,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
     }
 
     await deps.loop.cancel(state.loopName)
+    const finalStatus = deps.loop.inspect(state.loopName)?.status ?? 'cancelled'
     deps.logger.log(`loop-cancel: cancelled loop=${state.loopName} for session=${state.sessionId} at iteration ${state.iteration}`)
 
     let worktreeRemoved = false
@@ -1592,6 +1628,8 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       worktreeRemoved,
       worktree: !!state.worktree,
       worktreeBranch: state.worktreeBranch,
+      status: finalStatus,
+      changed: finalStatus === 'cancelled',
     })
   }
   
@@ -1772,6 +1810,9 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       if (command.executionVariant !== undefined) {
         stoppedState.executionVariant = overrideExecutionVariant
       }
+      if (command.executionFallbackModels !== undefined) {
+        stoppedState.executionFallbackModels = [...command.executionFallbackModels]
+      }
 
       const overrideExecutionAgent = normalizeAgentName(command.executionAgent)
       if (command.executionAgent !== undefined) {
@@ -1930,6 +1971,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         executionVariant: stoppedState.executionVariant,
         auditorVariant: stoppedState.auditorVariant,
         auditorFallbackModels: stoppedState.auditorFallbackModels,
+        executionFallbackModels: stoppedState.executionFallbackModels,
         executionAgent: stoppedState.executionAgent,
         auditorAgent: stoppedState.auditorAgent,
         postActionAgent: stoppedState.postActionAgent,
@@ -1981,6 +2023,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         auditorModel: restartAuditorState.auditorModel ?? null,
         auditorVariant: command.auditorVariant === undefined ? undefined : overrideAuditorVariant ?? null,
         auditorFallbackModels: command.auditorFallbackModels === undefined ? undefined : [...command.auditorFallbackModels],
+        executionFallbackModels: command.executionFallbackModels === undefined ? undefined : [...command.executionFallbackModels],
         executionModel: overrideExecutionModel,
         executionVariant: command.executionVariant === undefined ? undefined : overrideExecutionVariant ?? null,
         executionAgent: command.executionAgent === undefined ? undefined : overrideExecutionAgent ?? null,

@@ -45,6 +45,7 @@ export interface LoopConfig {
   postAction?: PostActionConfig
   maxConsecutiveStalls?: number
   busyStallTimeoutMs?: number
+  modelInputLimit?: number
   allowExternalDirectories?: string[]
   worktreeOpencodeConfig?: JsonObject
   permissions?: LoopPermissionsConfig
@@ -184,6 +185,7 @@ export interface PluginConfig {
   auditorModel?: string
   executionVariant?: string
   auditorVariant?: string
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
   loop?: LoopConfig
   completedLoopTtlMs?: number

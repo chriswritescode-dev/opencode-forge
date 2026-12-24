@@ -50,7 +50,7 @@ export type LoopChangeReason =
   | 'rotate' | 'phase' | 'iteration'
   | 'status' | 'session'
   | 'sandbox' | 'workspace' | 'audit-result' | 'post-action-report'
-  | 'model-failed' | 'error' | 'sections-adjusted' | 'auditor-fallback'
+  | 'model-failed' | 'error' | 'sections-adjusted' | 'auditor-fallback' | 'execution-fallback'
 
 export type LoopChangeNotifier = (reason: LoopChangeReason, loopName: string, hint?: { projectDir?: string; worktreeDir?: string }) => void
 
@@ -93,6 +93,8 @@ export interface LoopService {
   resetError(name: string): void
   advanceAuditorFallbackIndex(name: string, fromIndex: number, toIndex: number): number | null
   resetAuditorFallbackIndex(name: string): boolean
+  advanceExecutionFallbackIndex(name: string, fromIndex: number, toIndex: number): number | null
+  resetExecutionFallbackIndex(name: string): boolean
   setPhase(name: string, phase: LoopState['phase']): void
   setPhaseAndResetError(name: string, phase: LoopState['phase']): void
   setAuditCount(name: string, auditCount: number): void
@@ -604,6 +606,24 @@ export function createLoopService(
     if (changed) {
       const state = getAnyState(name)
       notifyLoopChange('auditor-fallback', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
+    }
+    return changed
+  }
+
+  function advanceExecutionFallbackIndex(name: string, fromIndex: number, toIndex: number): number | null {
+    const result = loopsRepo.advanceExecutionFallbackIndex(projectId, name, fromIndex, toIndex)
+    if (result !== null) {
+      const state = getAnyState(name)
+      notifyLoopChange('execution-fallback', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
+    }
+    return result
+  }
+
+  function resetExecutionFallbackIndex(name: string): boolean {
+    const changed = loopsRepo.resetExecutionFallbackIndex(projectId, name)
+    if (changed) {
+      const state = getAnyState(name)
+      notifyLoopChange('execution-fallback', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
     }
     return changed
   }
@@ -1161,6 +1181,8 @@ export function createLoopService(
     resetError,
     advanceAuditorFallbackIndex,
     resetAuditorFallbackIndex,
+    advanceExecutionFallbackIndex,
+    resetExecutionFallbackIndex,
     setPhase,
     setPhaseAndResetError,
     setAuditCount,

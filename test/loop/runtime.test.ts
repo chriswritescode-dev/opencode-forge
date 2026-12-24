@@ -2666,9 +2666,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
   })
 
   describe('provider limit abort', () => {
-    test('retry event with usage-limit message terminates', async () => {
+    test('retry status event with usage-limit message leaves the loop running and the model index unchanged', async () => {
       const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client })
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a'] } })
 
       const state = makeLoopState({ phase: 'coding' })
       loopService.setState(state.loopName, state)
@@ -2682,14 +2682,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
     test('generic retry event does not terminate', async () => {
@@ -2716,33 +2716,41 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(abortCalls.length).toBe(0)
     })
 
-    test('session.error APIError 403 terminates', async () => {
-      const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client })
+    test('session.error APIError 403 waits and retries the single model instead of terminating', async () => {
+      vi.useFakeTimers()
+      try {
+        const { client, calls } = createFakeForgeClient()
+        const { loop } = buildRuntime({ client })
 
-      const state = makeLoopState({ phase: 'coding' })
-      loopService.setState(state.loopName, state)
-      loopService.registerLoopSession(state.sessionId, state.loopName)
+        const state = makeLoopState({ phase: 'coding' })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      await loop.tick({
-        type: 'session.error',
-        properties: {
-          sessionID: state.sessionId,
-          error: { name: 'APIError', data: { message: 'forbidden', statusCode: 403 } },
-        },
-      })
+        await loop.tick({
+          type: 'session.error',
+          properties: {
+            sessionID: state.sessionId,
+            error: { name: 'APIError', data: { message: 'forbidden', statusCode: 403 } },
+          },
+        })
 
-      const afterState = loopService.getAnyState(state.loopName)
-      expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+        const afterState = loopService.getActiveState(state.loopName)
+        expect(afterState).not.toBeNull()
+        expect(afterState!.active).toBe(true)
+        expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+        expect(afterState!.terminationReason).toBeUndefined()
+        expect(calls.filter(c => c.method === 'session.abort')).toHaveLength(0)
 
-      const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+        await vi.advanceTimersByTimeAsync(60_500)
+        const leadPrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
+        expect(leadPrompts).toHaveLength(1)
+        expect(leadPrompts[0].params).toMatchObject({ model: { providerID: 'test', modelID: 'auditor' } })
+      } finally {
+        vi.useRealTimers()
+      }
     })
 
-    test('session.error ProviderAuthError terminates in coding phase', async () => {
+    test('session.error ProviderAuthError stays active in coding phase', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
 
@@ -2758,14 +2766,13 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
     test('session.error UnknownError without limit text does not terminate', async () => {
@@ -2792,7 +2799,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(abortCalls.length).toBe(0)
     })
 
-    test('auditing phase usage-limit error terminates instead of rotating', async () => {
+    test('auditing phase usage-limit error waits instead of rotating or terminating', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
 
@@ -2808,21 +2815,20 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
 
-      // Should NOT have rotated to coding
       const createCalls = calls.filter(c => c.method === 'session.create')
       expect(createCalls.length).toBe(0)
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
-    test('stale session provider-limit error terminates the active loop', async () => {
+    test('stale session provider-limit error is ignored and leaves the active loop running', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
 
@@ -2830,12 +2836,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ sessionId: originalSessionId, phase: 'coding' })
       loop.start({ state })
 
-      // Simulate session rotation: new session becomes current
       const rotatedSessionId = 'rotated-session-id'
       const rotatedState = makeLoopState({ sessionId: rotatedSessionId, phase: 'coding' })
       loop.restart(state.loopName, { newState: rotatedState, newSessionId: rotatedSessionId })
 
-      // Stale session emits a provider-limit error
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -2844,14 +2848,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
     test('stale session non-provider-limit error does not terminate', async () => {
@@ -2884,7 +2888,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(abortCalls.length).toBe(0)
     })
 
-    test('stale audit session provider-limit error terminates the active loop', async () => {
+    test('stale audit session provider-limit error is ignored and leaves the active loop running', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
 
@@ -2892,7 +2896,6 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ sessionId: codingSessionId, phase: 'coding' })
       loop.start({ state })
 
-      // Register an audit session (simulates audit creation replacing the coding session)
       const auditSessionId = 'audit-session-id'
       loop.registerSessionReverseIndex(auditSessionId, state.loopName)
       loopService.replaceSession(state.loopName, {
@@ -2900,14 +2903,12 @@ describe('stall handling terminates with stall timeout when configured cap is re
         phase: 'auditing',
       })
 
-      // Rotate back to coding (simulates post-audit rotation)
       const newCodingSessionId = 'new-coding-session-id'
       loop.restart(state.loopName, {
         newState: makeLoopState({ sessionId: newCodingSessionId, phase: 'coding' }),
         newSessionId: newCodingSessionId,
       })
 
-      // The retired audit session emits a provider-limit error
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -2916,17 +2917,17 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
-    test('child session provider-limit retry terminates the owning loop', async () => {
+    test('child session provider-limit retry event leaves the owning loop active and the lead fallback index unchanged', async () => {
       const { client, calls } = createFakeForgeClient()
       const parentLookup = new Map<string, string>()
       const { loop } = buildRuntime({
@@ -2938,11 +2939,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ sessionId: codingSessionId, phase: 'coding' })
       loop.start({ state })
 
-      // Register a child session whose parent is the coding session
       const childSessionId = 'child-session-id'
       parentLookup.set(childSessionId, codingSessionId)
 
-      // Child session emits a provider-limit retry status
       await loop.tick({
         type: 'session.status',
         properties: {
@@ -2951,14 +2950,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
     test('generic child session retry does not terminate', async () => {
@@ -2993,9 +2992,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(abortCalls.length).toBe(0)
     })
 
-    test('transient ancestry lookup rejection does not reject retry status handling and leaves loop running', async () => {
+    test('retry status events are handled without loop resolution and leave the loop running', async () => {
       const fake = createFakeForgeClient()
-      const { loop, logs } = buildRuntime({
+      const { loop } = buildRuntime({
         client: fake.client,
         getParentSessionId: async () => { throw new Error('transient ancestry failure') },
       })
@@ -3019,10 +3018,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       const abortCalls = fake.calls.filter(c => c.method === 'session.abort')
       expect(abortCalls.length).toBe(0)
-      expect(logs.some(l => l.level === 'error' && l.message.includes('ancestry lookup failed'))).toBe(true)
     })
 
-    test('persisted assistant error with usage-limit text terminates as provider_limit', async () => {
+    test('persisted assistant error with usage-limit text waits and stays active', async () => {
       const { client, calls } = createFakeForgeClient({
         session: {
           messages: async () => [
@@ -3045,7 +3043,6 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ phase: 'coding' })
       loopService.setState(state.loopName, state)
 
-      // Send busy then idle to trigger runCodingPhase
       await loop.tick({
         type: 'session.status',
         properties: { sessionID: state.sessionId, status: { type: 'busy' } },
@@ -3055,17 +3052,16 @@ describe('stall handling terminates with stall timeout when configured cap is re
         properties: { sessionID: state.sessionId, status: { type: 'idle' } },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
-    test('persisted assistant ProviderAuthError terminates as provider_limit', async () => {
+    test('persisted assistant ProviderAuthError waits and stays active', async () => {
       const { client } = createFakeForgeClient({
         session: {
           messages: async () => [
@@ -3097,14 +3093,13 @@ describe('stall handling terminates with stall timeout when configured cap is re
         properties: { sessionID: state.sessionId, status: { type: 'idle' } },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.terminationReason).toBeUndefined()
     })
 
-    test('persisted assistant error with 403 status terminates as provider_limit', async () => {
+    test('persisted assistant error with 403 status waits and stays active', async () => {
       const { client } = createFakeForgeClient({
         session: {
           messages: async () => [
@@ -3136,11 +3131,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
         properties: { sessionID: state.sessionId, status: { type: 'idle' } },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.terminationReason).toBeUndefined()
     })
 
     test('persisted assistant error with 429 does not terminate as provider_limit', async () => {
@@ -3274,8 +3268,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
     })
 
-    test('audit prompt send failure with no configured fallback terminates', async () => {
-      const { client } = createFakeForgeClient({
+    test('audit prompt send failure with no configured fallback waits instead of terminating', async () => {
+      const { client, calls } = createFakeForgeClient({
         session: {
           messages: async () => makeCodingIdleMessages(),
           promptAsync: async (params: any) => auditLimitPromptAsync(params),
@@ -3289,15 +3283,18 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       await driveAuditSend(loop, state)
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(0)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+
+      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
+      expect(auditorCalls).toHaveLength(1)
     })
 
-    test('two configured fallbacks where every send is limited re-dispatches twice then terminates', async () => {
+    test('two configured fallbacks where every send is limited re-dispatch twice, wrap to the first model and wait', async () => {
       const { client, calls } = createFakeForgeClient({
         session: {
           messages: async () => makeCodingIdleMessages(),
@@ -3312,19 +3309,18 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       await driveAuditSend(loop, state)
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(2)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
 
       const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
-      // initial (test/auditor) + resend #1 (fb/a) + resend #2 (fb/b)
       expect(auditorCalls.length).toBe(3)
     })
 
-    test('a real provider limit on a loop with empty state auditorFallbackModels terminates instead of using config fallbacks', async () => {
+    test('a real provider limit on a loop with empty state auditorFallbackModels waits instead of using config fallbacks or terminating', async () => {
       const { client, calls } = createFakeForgeClient({
         session: {
           messages: async () => makeCodingIdleMessages(),
@@ -3339,12 +3335,12 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       await driveAuditSend(loop, state)
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(0)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
 
       const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
       expect(auditorCalls).toHaveLength(1)
@@ -3388,7 +3384,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'explicit', modelID: 'fb' } })
     })
 
-    test('coding phase provider limit advances the fallback chain instead of terminating', async () => {
+    test('coding phase provider limit error advances the fallback chain and resends on the fallback model', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/auditor-2'] } })
 
@@ -3397,8 +3393,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       const afterState = loopService.getActiveState(state.loopName)
@@ -3456,11 +3452,11 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // A provider-limit retry triggers the fallback, which aborts the session
+      // A provider-limit error triggers the fallback, which aborts the session
       // internally and re-dispatches on the fallback model.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
@@ -3525,11 +3521,6 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // Original prompt fails: retry + error (duplicate) → one advance to index 1.
-      await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
-      })
       await loop.tick({
         type: 'session.error',
         properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
@@ -3539,92 +3530,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(afterState!.active).toBe(true)
       expect(afterState!.auditorFallbackIndex).toBe(1)
 
-      // The fallback prompt begins its own lifecycle.
       await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
 
-      // A genuine limit from the fallback prompt must advance to the next entry.
-      await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
-      })
-
-      afterState = loopService.getActiveState(state.loopName)
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('auditing')
-      expect(afterState!.auditorFallbackIndex).toBe(2)
-
-      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
-      expect(auditorCalls).toHaveLength(2)
-      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'a' } })
-      expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'b' } })
-    })
-
-    test('single primary retry then fallback busy then a single fallback retry advances exactly once more', async () => {
-      const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a', 'fb/b'] } })
-
-      const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0 })
-      loopService.setState(state.loopName, state)
-      loopService.registerLoopSession(state.sessionId, state.loopName)
-
-      // The primary emits ONLY a single retry-limit signal (no error companion),
-      // so the companion coalescing budget stays at zero after the advance.
-      await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
-      })
-
-      let afterState = loopService.getActiveState(state.loopName)
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.auditorFallbackIndex).toBe(1)
-
-      // The fallback prompt begins its own lifecycle.
-      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
-
-      // A single fallback retry must NOT be absorbed as the primary's companion;
-      // it is a genuine failure of the replacement prompt and advances to #2.
-      await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
-      })
-
-      afterState = loopService.getActiveState(state.loopName)
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('auditing')
-      expect(afterState!.auditorFallbackIndex).toBe(2)
-
-      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
-      expect(auditorCalls).toHaveLength(2)
-      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'a' } })
-      expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'b' } })
-    })
-
-    test('primary retry then fallback busy then a replacement-only provider-limit error advances to the next fallback', async () => {
-      const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a', 'fb/b'] } })
-
-      const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0 })
-      loopService.setState(state.loopName, state)
-      loopService.registerLoopSession(state.sessionId, state.loopName)
-
-      // The primary emits a single retry-limit signal: advance 0→1 and
-      // re-dispatch on fb/a.
-      await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
-      })
-
-      let afterState = loopService.getActiveState(state.loopName)
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('auditing')
-      expect(afterState!.auditorFallbackIndex).toBe(1)
-
-      // The replacement prompt begins its own lifecycle, closing the companion window.
-      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
-
-      // The replacement fails with ONLY a provider-limit session.error (no
-      // preceding retry). This is a genuine failure of the active replacement
-      // prompt and must NOT be absorbed as the primary's companion.
       await loop.tick({
         type: 'session.error',
         properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
@@ -3641,7 +3548,78 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'b' } })
     })
 
-    test('replacement-only provider-limit error with no remaining fallback exhausts the chain and terminates', async () => {
+    test('single primary error then fallback busy then a single fallback error advances exactly once more', async () => {
+      const { client, calls } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a', 'fb/b'] } })
+
+      const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0 })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      await loop.tick({
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+      })
+
+      let afterState = loopService.getActiveState(state.loopName)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex).toBe(1)
+
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
+
+      await loop.tick({
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+      })
+
+      afterState = loopService.getActiveState(state.loopName)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.auditorFallbackIndex).toBe(2)
+
+      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
+      expect(auditorCalls).toHaveLength(2)
+      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'a' } })
+      expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'b' } })
+    })
+
+    test('primary error then fallback busy then a replacement-only provider-limit error advances to the next fallback', async () => {
+      const { client, calls } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a', 'fb/b'] } })
+
+      const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0 })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      await loop.tick({
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+      })
+
+      let afterState = loopService.getActiveState(state.loopName)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.auditorFallbackIndex).toBe(1)
+
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
+
+      await loop.tick({
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+      })
+
+      afterState = loopService.getActiveState(state.loopName)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.auditorFallbackIndex).toBe(2)
+
+      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
+      expect(auditorCalls).toHaveLength(2)
+      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'a' } })
+      expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'b' } })
+    })
+
+    test('replacement-only provider-limit error with no remaining fallback wraps to the first model and waits instead of terminating', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a'] } })
 
@@ -3649,31 +3627,26 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // The primary emits a single retry-limit signal: advance 0→1 and
-      // re-dispatch on fb/a.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
       expect(afterState!.active).toBe(true)
       expect(afterState!.auditorFallbackIndex).toBe(1)
 
-      // The replacement begins its lifecycle, then fails with only a
-      // provider-limit error — no remaining fallback, so the chain exhausts.
       await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
       await loop.tick({
         type: 'session.error',
         properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
-      const finalState = loopService.getAnyState(state.loopName)
+      const finalState = loopService.getActiveState(state.loopName)
       expect(finalState).not.toBeNull()
-      expect(finalState!.active).toBe(false)
-      expect(finalState!.status).toBe('errored')
-      expect(finalState!.terminationReason).toContain('provider_limit:')
-      expect(finalState!.auditorFallbackIndex).toBe(1)
+      expect(finalState!.active).toBe(true)
+      expect(finalState!.terminationReason).toBeUndefined()
+      expect(finalState!.auditorFallbackIndex ?? 0).toBe(0)
 
       const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
       expect(auditorCalls).toHaveLength(1)
@@ -3707,8 +3680,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       // handler holds the state lock, aborts the session (queuing an
       // AbortError), and sends the fallback prompt, held in-flight at sendGate.
       const retryP = loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       await sendStarted // fallback resend is in-flight; internalFallbackAborts is set
 
@@ -3759,11 +3732,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // The original failure emits a retry status and a duplicate error. The
-      // retry advances 0→1 and sends fallback #1, held in-flight at sendGate.
+      // The first error advances 0→1 and sends fallback #1, held in-flight at sendGate.
       const retryP = loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       await sendStarted // fallback #1 is in-flight; coalescedLimitSessions is set
 
@@ -3793,8 +3765,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       // A genuine limit from the replacement prompt still advances normally.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       afterState = loopService.getActiveState(state.loopName)
       expect(afterState!.active).toBe(true)
@@ -3820,16 +3792,16 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // The primary emits TWO retry-limit signals for the SAME failed prompt
+      // The primary emits TWO provider-limit errors for the SAME failed prompt
       // before the replacement (fb/a) begins its own lifecycle (no busy yet).
       // Both belong to the one failure and must advance the chain exactly once.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       const afterState = loopService.getActiveState(state.loopName)
@@ -3871,8 +3843,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       // Begin the fallback re-dispatch (held in-flight at sendGate, holding the
       // state lock). While it is held, the fast fallback emits busy then idle.
       const retryP = loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       await sendStarted // fallback resend is in-flight; idle-gate marker pending
 
@@ -3929,7 +3901,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
     })
 
-    test('persisted provider-limit in auditing assistant error with no fallback terminates', async () => {
+    test('persisted provider-limit in auditing assistant error with no fallback waits and stays active', async () => {
       const { client } = createFakeForgeClient({
         session: { messages: async () => persistedAuditLimitMessage() },
       })
@@ -3941,12 +3913,12 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'idle' } } })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(0)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
     })
 
     test('session.error ProviderAuthError on the current audit session re-dispatches on the fallback auditor model', async () => {
@@ -3973,7 +3945,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
     })
 
-    test('stale (non-current) audit session provider-limit error with a configured fallback terminates and leaves auditorFallbackIndex at 0', async () => {
+    test('stale (non-current) audit session provider-limit error with a configured fallback is ignored and keeps auditorFallbackIndex at 0', async () => {
       const { client } = createFakeForgeClient()
       const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/auditor-2'] } })
 
@@ -3981,26 +3953,22 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ sessionId: auditSessionId, phase: 'auditing' })
       loop.start({ state })
 
-      // Rotate to a new current audit session; the old one becomes stale.
       const newAuditSessionId = 'new-audit-session-id'
       loop.restart(state.loopName, {
         newState: makeLoopState({ sessionId: newAuditSessionId, phase: 'auditing' }),
         newSessionId: newAuditSessionId,
       })
 
-      // The retired audit session emits a provider-limit error. It is stale, so
-      // the choke point must decline to fall back and the loop must terminate.
       await loop.tick({
         type: 'session.error',
         properties: { sessionID: auditSessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(0)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.terminationReason).toBeUndefined()
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
     })
 
     test('delayed old-prompt abort after busy is consumed; a limit after busy advances to the next entry', async () => {
@@ -4011,10 +3979,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // Original failure: retry advances 0→1 and re-dispatches on fb/a.
+      // Original failure: error advances 0→1 and re-dispatches on fb/a.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
@@ -4077,8 +4045,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       // #2) and #2 succeeds. Each resend issues an internal abort on the same
       // reused session, so two AbortErrors are outstanding.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
@@ -4126,11 +4094,11 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // The provider-limit retry triggers a fallback re-dispatch whose internal
+      // The provider-limit error triggers a fallback re-dispatch whose internal
       // abort REJECTS because the session is already idle.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
@@ -4223,11 +4191,11 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // The provider-limit retry triggers a fallback re-dispatch whose internal
+      // The provider-limit error triggers a fallback re-dispatch whose internal
       // abort emits only a `session.status: idle` (no AbortError).
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       if (queuedIdle) await queuedIdle
 
@@ -4283,8 +4251,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       // First audit: the primary hits a provider limit (advances 0→1) and
       // re-dispatches on the fallback.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
@@ -4325,8 +4293,548 @@ describe('stall handling terminates with stall timeout when configured cap is re
     })
   })
 
+  describe('handleProviderRetry', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    function buildMinionRuntime(config: Partial<PluginConfig> = {}) {
+      const parentLookup = new Map<string, string>()
+      const { client, calls } = createFakeForgeClient()
+      const { loop } = buildRuntime({
+        client,
+        loopConfig: config,
+        getParentSessionId: async (sid: string) => parentLookup.get(sid) ?? null,
+      })
+      const state = makeLoopState({
+        sessionId: 'lead-session',
+        phase: 'coding',
+        executionFallbackModels: ['exec/fb'],
+        auditorFallbackModels: ['aud/fb'],
+        executionFallbackIndex: 0,
+        auditorFallbackIndex: 0,
+      })
+      loop.start({ state })
+      return { loop, calls, parentLookup, state }
+    }
+
+    test('a minion provider limit moves only the minion chain', async () => {
+      const { loop, parentLookup, state } = buildMinionRuntime()
+      parentLookup.set('minion-1', 'lead-session')
+
+      const result = await loop.handleProviderRetry({
+        sessionId: 'minion-1',
+        agent: 'minion',
+        model: { providerID: 'test', modelID: 'model' },
+        error: { name: 'provider.rate-limit', statusCode: 429, message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })
+
+      expect(result).toEqual({ model: { providerID: 'exec', modelID: 'fb' }, variant: undefined, delayMs: 0 })
+      const afterState = loopService.getActiveState(state.loopName)!
+      expect(afterState.executionFallbackIndex).toBe(1)
+      expect(afterState.auditorFallbackIndex).toBe(0)
+      expect(afterState.active).toBe(true)
+    })
+
+    test('a lead provider limit moves only the lead chain', async () => {
+      const { loop, state } = buildMinionRuntime()
+
+      const result = await loop.handleProviderRetry({
+        sessionId: 'lead-session',
+        agent: 'lead-loop',
+        model: { providerID: 'test', modelID: 'auditor' },
+        error: { message: 'Third-party apps now draw from your extra usage, not your plan limits.' },
+        willRetry: true,
+        attempt: 1,
+      })
+
+      expect(result).toEqual({ model: { providerID: 'aud', modelID: 'fb' }, variant: undefined, delayMs: 0 })
+      const afterState = loopService.getActiveState(state.loopName)!
+      expect(afterState.auditorFallbackIndex).toBe(1)
+      expect(afterState.executionFallbackIndex).toBe(0)
+    })
+
+    test('two minions on the same refused model advance the execution chain once', async () => {
+      const { loop, parentLookup, state } = buildMinionRuntime()
+      parentLookup.set('minion-1', 'lead-session')
+      parentLookup.set('minion-2', 'lead-session')
+
+      const input = {
+        agent: 'minion',
+        model: { providerID: 'test', modelID: 'model' },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      }
+      const [first, second] = await Promise.all([
+        loop.handleProviderRetry({ ...input, sessionId: 'minion-1' }),
+        loop.handleProviderRetry({ ...input, sessionId: 'minion-2' }),
+      ])
+
+      expect(first).toEqual({ model: { providerID: 'exec', modelID: 'fb' }, variant: undefined, delayMs: 0 })
+      expect(second).toEqual({ model: { providerID: 'exec', modelID: 'fb' }, variant: undefined, delayMs: 0 })
+      expect(loopService.getActiveState(state.loopName)!.executionFallbackIndex).toBe(1)
+    })
+
+    test('an exhausted chain waits, wraps to the first model, backs off and never ends the loop', async () => {
+      const parentLookup = new Map<string, string>()
+      const { client, calls } = createFakeForgeClient()
+      const { loop } = buildRuntime({
+        client,
+        loopConfig: { auditorFallbackModels: ['fb/a'] },
+        getParentSessionId: async (sid: string) => parentLookup.get(sid) ?? null,
+      })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0 })
+      loop.start({ state })
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      const call = (providerID: string, modelID: string) => loop.handleProviderRetry({
+        sessionId: state.sessionId,
+        agent: 'lead-loop',
+        model: { providerID, modelID },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })
+
+      expect(await call('test', 'auditor')).toEqual({ model: { providerID: 'fb', modelID: 'a' }, variant: undefined, delayMs: 0 })
+      expect(await call('fb', 'a')).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 60_000 })
+      vi.setSystemTime(Date.now() + 60_000)
+      expect(await call('test', 'auditor')).toEqual({ model: { providerID: 'fb', modelID: 'a' }, variant: undefined, delayMs: 0 })
+      expect(await call('fb', 'a')).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 120_000 })
+      vi.setSystemTime(Date.now() + 120_000)
+      expect(await call('test', 'auditor')).toEqual({ model: { providerID: 'fb', modelID: 'a' }, variant: undefined, delayMs: 0 })
+      expect(await call('fb', 'a')).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 240_000 })
+      vi.setSystemTime(Date.now() + 240_000)
+      expect(await call('test', 'auditor')).toEqual({ model: { providerID: 'fb', modelID: 'a' }, variant: undefined, delayMs: 0 })
+      expect(await call('fb', 'a')).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 300_000 })
+      vi.setSystemTime(Date.now() + 300_000)
+      expect(await call('test', 'auditor')).toEqual({ model: { providerID: 'fb', modelID: 'a' }, variant: undefined, delayMs: 0 })
+      expect(await call('fb', 'a')).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 300_000 })
+
+      const afterState = loopService.getActiveState(state.loopName)!
+      expect(afterState.active).toBe(true)
+      expect(afterState.terminationReason).toBeUndefined()
+      expect(calls.filter(c => c.method === 'session.abort')).toHaveLength(0)
+      expect(calls.filter(c => c.method === 'session.promptAsync')).toHaveLength(0)
+    })
+
+    test('a single-model chain keeps that model and waits', async () => {
+      const { client } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: [] } })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0 })
+      loop.start({ state })
+
+      const first = await loop.handleProviderRetry({
+        sessionId: state.sessionId,
+        agent: 'lead-loop',
+        model: { providerID: 'test', modelID: 'auditor' },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })
+      vi.setSystemTime(Date.now() + 60_000)
+      const second = await loop.handleProviderRetry({
+        sessionId: state.sessionId,
+        agent: 'lead-loop',
+        model: { providerID: 'test', modelID: 'auditor' },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })
+
+      expect(first).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 60_000 })
+      expect(second).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 120_000 })
+      expect(loopService.getActiveState(state.loopName)!.active).toBe(true)
+      expect(loopService.getActiveState(state.loopName)!.auditorFallbackIndex ?? 0).toBe(0)
+    })
+
+    test('minions refused together share one wait instead of doubling it', async () => {
+      const { client } = createFakeForgeClient()
+      const parents = new Map<string, string>()
+      const { loop } = buildRuntime({ client, getParentSessionId: async (sid: string) => parents.get(sid) ?? null, loopConfig: { executionFallbackModels: [], auditorFallbackModels: [] } })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, executionModel: 'exec/only' })
+      loop.start({ state })
+      const refuse = (sessionId: string) => {
+        parents.set(sessionId, state.sessionId)
+        return loop.handleProviderRetry({
+          sessionId,
+          agent: 'minion',
+          model: { providerID: 'exec', modelID: 'only' },
+          error: { name: 'provider.auth', message: 'disabled', statusCode: 403 },
+          willRetry: false,
+          attempt: 1,
+        })
+      }
+
+      expect(await refuse('minion-a')).toMatchObject({ delayMs: 60_000 })
+      vi.setSystemTime(Date.now() + 10_000)
+      expect(await refuse('minion-b')).toMatchObject({ delayMs: 50_000 })
+      vi.setSystemTime(Date.now() + 50_000)
+      expect(await refuse('minion-a')).toMatchObject({ delayMs: 120_000 })
+      expect(await refuse('minion-b')).toMatchObject({ delayMs: 120_000 })
+    })
+
+    test('a loop on the default session model waits instead of retrying immediately', async () => {
+      const { client } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { executionModel: undefined, auditorModel: undefined, auditorFallbackModels: [] } })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, executionModel: undefined, auditorModel: undefined })
+      loop.start({ state })
+      const refuse = () => loop.handleProviderRetry({
+        sessionId: state.sessionId,
+        agent: 'lead-loop',
+        model: { providerID: 'host', modelID: 'default' },
+        error: { name: 'provider.auth', message: 'invalid key', statusCode: 401 },
+        willRetry: false,
+        attempt: 1,
+      })
+
+      expect(await refuse()).toEqual({ model: undefined, variant: undefined, delayMs: 60_000 })
+      vi.setSystemTime(Date.now() + 60_000)
+      expect(await refuse()).toEqual({ model: undefined, variant: undefined, delayMs: 120_000 })
+      expect(loopService.getActiveState(state.loopName)!.active).toBe(true)
+    })
+
+    test('backoff and refusal state reset after a handoff', async () => {
+      const { client } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a'] } })
+      const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0 })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      const retry = (sessionId: string, providerID: string, modelID: string) => loop.handleProviderRetry({
+        sessionId,
+        agent: 'auditor-loop',
+        model: { providerID, modelID },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })
+
+      await retry(state.sessionId, 'test', 'auditor')
+      expect(await retry(state.sessionId, 'fb', 'a')).toMatchObject({ delayMs: 60_000 })
+      vi.setSystemTime(Date.now() + 60_000)
+      await retry(state.sessionId, 'test', 'auditor')
+      expect(await retry(state.sessionId, 'fb', 'a')).toMatchObject({ delayMs: 120_000 })
+
+      reviewFindingsRepo.write({
+        projectId: PROJECT_ID,
+        loopName: state.loopName,
+        file: 'src/a.ts',
+        line: 1,
+        severity: 'bug',
+        description: 'blocks completion',
+      })
+      await recordAuditorHandoff(loop, state.sessionId)
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'idle' } } })
+
+      const rotated = loopService.getActiveState(state.loopName)!
+      expect(rotated.phase).toBe('coding')
+      expect(rotated.sessionId).not.toBe(state.sessionId)
+      expect(rotated.auditorFallbackIndex ?? 0).toBe(0)
+
+      await retry(rotated.sessionId, 'test', 'auditor')
+      expect(await retry(rotated.sessionId, 'fb', 'a')).toMatchObject({ delayMs: 60_000 })
+    })
+
+    test('returns null for context overflow and invalid requests that should keep OpenCode behaviour', async () => {
+      const { loop, state } = buildMinionRuntime()
+
+      expect(await loop.handleProviderRetry({
+        sessionId: 'lead-session',
+        agent: 'lead-loop',
+        model: { providerID: 'test', modelID: 'auditor' },
+        error: { name: 'provider.error', message: 'context length exceeded' },
+        willRetry: false,
+        attempt: 5,
+      })).toBeNull()
+      expect(await loop.handleProviderRetry({
+        sessionId: 'lead-session',
+        agent: 'lead-loop',
+        model: { providerID: 'test', modelID: 'auditor' },
+        error: { name: 'provider.invalid-request', statusCode: 400, message: 'bad tool schema' },
+        willRetry: true,
+        attempt: 1,
+      })).toBeNull()
+      expect(loopService.getActiveState(state.loopName)!.auditorFallbackIndex ?? 0).toBe(0)
+    })
+
+    test('a provider retry moves only once when willRetry is false or attempt reaches three for provider.* errors', async () => {
+      const { loop, parentLookup, state } = buildMinionRuntime()
+      parentLookup.set('minion-1', 'lead-session')
+
+      expect(await loop.handleProviderRetry({
+        sessionId: 'minion-1',
+        agent: 'minion',
+        model: { providerID: 'test', modelID: 'model' },
+        error: { name: 'provider.transport' },
+        willRetry: true,
+        attempt: 2,
+      })).toBeNull()
+      expect(loopService.getActiveState(state.loopName)!.executionFallbackIndex).toBe(0)
+
+      const moved = await loop.handleProviderRetry({
+        sessionId: 'minion-1',
+        agent: 'minion',
+        model: { providerID: 'test', modelID: 'model' },
+        error: { name: 'provider.transport' },
+        willRetry: false,
+        attempt: 2,
+      })
+      expect(moved).toEqual({ model: { providerID: 'exec', modelID: 'fb' }, variant: undefined, delayMs: 0 })
+      expect(loopService.getActiveState(state.loopName)!.executionFallbackIndex).toBe(1)
+    })
+
+    test('an orphan or non-loop session returns null', async () => {
+      const { loop } = buildMinionRuntime()
+      expect(await loop.handleProviderRetry({
+        sessionId: 'unknown-session',
+        agent: 'minion',
+        model: { providerID: 'test', modelID: 'model' },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })).toBeNull()
+    })
+  })
+
+  describe('non-limit error budgets', () => {
+    test('repeated persisted assistant errors stop immediate retries without ending the loop', async () => {
+      const { client } = createFakeForgeClient({
+        session: {
+          messages: async () => [
+            {
+              info: {
+                role: 'assistant',
+                finish: 'stop',
+                error: { name: 'ProviderError', data: { message: 'provider failed' } },
+              },
+              parts: [{ type: 'text', text: '' }],
+            },
+          ],
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      const state = makeLoopState({ phase: 'coding', errorCount: 2 })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'idle' } } })
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'idle' } } })
+
+      const afterState = loopService.getActiveState(state.loopName)
+      expect(afterState).not.toBeNull()
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.errorCount).toBe(3)
+      expect(afterState!.terminationReason).toBeUndefined()
+    })
+
+    test('repeated review errors stop immediate retries without ending the loop', async () => {
+      const { client } = createFakeForgeClient({
+        session: {
+          messages: async () => [
+            {
+              info: {
+                role: 'assistant',
+                finish: 'stop',
+                error: { name: 'UnknownError', data: { message: 'auditor crashed' } },
+              },
+              parts: [{ type: 'text', text: '' }],
+            },
+          ],
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      const state = makeLoopState({ phase: 'auditing', sessionId: 'audit-1', totalSections: 0, auditCount: 0 })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession('audit-1', state.loopName)
+
+      for (let i = 0; i < 4; i++) {
+        await loop.tick({ type: 'session.status', properties: { sessionID: 'audit-1', status: { type: 'idle' } } })
+      }
+
+      const afterState = loopService.getActiveState(state.loopName)
+      expect(afterState).not.toBeNull()
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
+    })
+
+    test('repeated prompt send errors stop immediate retries without ending the loop', async () => {
+      vi.useFakeTimers()
+      try {
+        const { client } = createFakeForgeClient({
+          session: {
+            messages: async () => [
+              { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'no handoff' }] },
+            ],
+            promptAsync: async () => {
+              throw new Error('network boom')
+            },
+          },
+        })
+        const { loop } = buildRuntime({ client })
+        const state = makeLoopState({ phase: 'coding', totalSections: 0 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession(state.sessionId, state.loopName)
+
+        const firstTick = loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'idle' } } })
+        await vi.advanceTimersByTimeAsync(10_000)
+        await firstTick
+        await vi.advanceTimersByTimeAsync(60_000)
+
+        const afterState = loopService.getActiveState(state.loopName)
+        expect(afterState).not.toBeNull()
+        expect(afterState!.active).toBe(true)
+        expect(afterState!.terminationReason).toBeUndefined()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('a max-retry assistant error is not counted repeatedly while a minion is busy', async () => {
+      vi.useFakeTimers()
+      try {
+        let statuses: Record<string, { type?: string }> = { 'child-1': { type: 'busy' } }
+        const { client } = createFakeForgeClient({
+          session: {
+            status: async () => statuses,
+            messages: async () => [
+              {
+                info: {
+                  role: 'assistant',
+                  finish: 'stop',
+                  error: { name: 'ProviderError', data: { message: 'provider failed' } },
+                },
+                parts: [{ type: 'text', text: '' }],
+              },
+            ],
+          },
+        })
+        const { loop } = buildRuntime({
+          client,
+          getParentSessionId: async (sessionId) => (sessionId === 'child-1' ? 'coder-1' : null),
+        })
+        const state = makeLoopState({ phase: 'coding', sessionId: 'coder-1', errorCount: 2, totalSections: 0 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession('coder-1', state.loopName)
+
+        await loop.tick({ type: 'session.status', properties: { sessionID: 'coder-1', status: { type: 'idle' } } })
+        await loop.tick({ type: 'session.status', properties: { sessionID: 'coder-1', status: { type: 'idle' } } })
+        expect(loopService.getActiveState(state.loopName)!.errorCount).toBe(2)
+        expect(loopService.getActiveState(state.loopName)!.active).toBe(true)
+
+        statuses = {}
+        await vi.advanceTimersByTimeAsync(1700)
+
+        const afterState = loopService.getActiveState(state.loopName)
+        expect(afterState).not.toBeNull()
+        expect(afterState!.active).toBe(true)
+        expect(afterState!.errorCount).toBe(3)
+        expect(afterState!.terminationReason).toBeUndefined()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('recovery after a failed review creation retries the review', async () => {
+      vi.useFakeTimers()
+      try {
+        let createAttempts = 0
+        const { client } = createFakeForgeClient({
+          session: {
+            messages: async () => [
+              { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'done' }] },
+            ],
+            create: async () => {
+              createAttempts += 1
+              if (createAttempts <= 3) throw new Error('session create failed')
+              return { id: 'audit-recovered' }
+            },
+          },
+        })
+        const { loop } = buildRuntime({ client })
+        const state = makeLoopState({ phase: 'coding', sessionId: 'coder-1', totalSections: 0, auditCount: 0 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession('coder-1', state.loopName)
+        await recordCoderHandoff(loop, 'coder-1')
+
+        const firstIdle = loop.tick({ type: 'session.status', properties: { sessionID: 'coder-1', status: { type: 'idle' } } })
+        await vi.advanceTimersByTimeAsync(2000)
+        await firstIdle
+
+        const afterFailure = loopService.getActiveState(state.loopName)
+        expect(afterFailure).not.toBeNull()
+        expect(afterFailure!.active).toBe(true)
+        expect(afterFailure!.terminationReason).toBeUndefined()
+
+        await loop.tick({ type: 'session.status', properties: { sessionID: 'coder-1', status: { type: 'idle' } } })
+        const afterRecovery = loopService.getActiveState(state.loopName)
+        expect(afterRecovery).not.toBeNull()
+        expect(afterRecovery!.active).toBe(true)
+        expect(afterRecovery!.phase).toBe('auditing')
+        expect(afterRecovery!.sessionId).toBe('audit-recovered')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('pause clears a pending provider wait', async () => {
+      vi.useFakeTimers()
+      try {
+        const { client, calls } = createFakeForgeClient()
+        const { loop } = buildRuntime({ client })
+        const state = makeLoopState({ phase: 'coding', sessionId: 'coder-1', totalSections: 0 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession('coder-1', state.loopName)
+
+        await loop.tick({
+          type: 'session.error',
+          properties: { sessionID: 'coder-1', error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+        })
+
+        const outcome = await loop.pause(state.loopName)
+        expect(outcome.kind).toBe('paused')
+        await vi.advanceTimersByTimeAsync(70_000)
+        expect(calls.filter(c => c.method === 'session.promptAsync')).toHaveLength(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('cancel clears a pending provider wait', async () => {
+      vi.useFakeTimers()
+      try {
+        const { client, calls } = createFakeForgeClient()
+        const { loop } = buildRuntime({ client })
+        const state = makeLoopState({ phase: 'coding', sessionId: 'coder-1', totalSections: 0 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession('coder-1', state.loopName)
+
+        await loop.tick({
+          type: 'session.error',
+          properties: { sessionID: 'coder-1', error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+        })
+
+        await loop.cancel(state.loopName)
+        await vi.advanceTimersByTimeAsync(70_000)
+        expect(calls.filter(c => c.method === 'session.promptAsync')).toHaveLength(0)
+        expect(loopService.getAnyState(state.loopName)?.status).toBe('cancelled')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
   describe('child session error resolution via ancestor chain', () => {
-    test('child session session.error with provider limit terminates the owning loop', async () => {
+    test('child session session.error with provider limit leaves the owning loop active and the lead fallback index unchanged', async () => {
       const { client, calls } = createFakeForgeClient()
       const parentLookup = new Map<string, string>()
       const { loop } = buildRuntime({
@@ -4338,11 +4846,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ sessionId: codingSessionId, phase: 'coding' })
       loop.start({ state })
 
-      // Register a child session whose parent is the coding session
       const childSessionId = 'child-session-id'
       parentLookup.set(childSessionId, codingSessionId)
 
-      // Child session emits a provider-limit error
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -4351,14 +4857,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
     test('child session session.error without provider limit does not terminate', async () => {
@@ -4424,17 +4930,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
   describe('reverse index lifecycle', () => {
     test('unregisterSessionReverseIndex removes session from reverse index', async () => {
-      const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client })
+      const { client } = createFakeForgeClient()
+      const { loop, logs } = buildRuntime({ client })
 
       const state = makeLoopState({ sessionId: 'session-1', phase: 'coding' })
       loop.start({ state })
 
-      // Register session-2 in reverse index (simulating a path that doesn't call start)
       loop.registerSessionReverseIndex('session-2', state.loopName)
 
-      // session-2 should resolve to the loop via reverse index
-      // (verified by emitting an error that should be handled)
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -4443,24 +4946,17 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      // The error should have terminated the loop because session-2 resolves via reverse index
-      const afterRegister = loopService.getAnyState(state.loopName)
+      const afterRegister = loopService.getActiveState(state.loopName)
       expect(afterRegister).not.toBeNull()
-      expect(afterRegister!.active).toBe(false)
-      expect(afterRegister!.terminationReason).toContain('provider_limit:')
+      expect(afterRegister!.active).toBe(true)
+      expect(logs.some(l => l.message.includes('ignoring provider limit error from non-current session session-2 for test-loop'))).toBe(true)
 
-      // Track abort calls before the unregister test
-      const abortCallsBefore = calls.filter(c => c.method === 'session.abort').length
-
-      // Restart the loop to test unregister
       const newState = makeLoopState({ sessionId: 'session-3', phase: 'coding' })
       loop.restart(state.loopName, { newState, newSessionId: 'session-3' })
 
-      // Register session-4 and then unregister it
       loop.registerSessionReverseIndex('session-4', state.loopName)
       loop.unregisterSessionReverseIndex('session-4')
 
-      // session-4 error should be ignored (not resolved to any loop)
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -4472,26 +4968,21 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const afterUnregister = loopService.getActiveState(state.loopName)
       expect(afterUnregister).not.toBeNull()
       expect(afterUnregister!.active).toBe(true)
-
-      // No new abort calls should have been made after the unregister test
-      const abortCallsAfter = calls.filter(c => c.method === 'session.abort').length
-      expect(abortCallsAfter).toBe(abortCallsBefore)
+      expect(logs.some(l => l.message.includes('session-4') && l.message.includes('ignoring provider limit error'))).toBe(false)
     })
 
     test('restart retains old session in reverse index', async () => {
-      const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client })
+      const { client } = createFakeForgeClient()
+      const { loop, logs } = buildRuntime({ client })
 
       const originalSessionId = 'original-session-id'
       const state = makeLoopState({ sessionId: originalSessionId, phase: 'coding' })
       loop.start({ state })
 
-      // Restart with new session
       const newSessionId = 'new-session-id'
       const newState = makeLoopState({ sessionId: newSessionId, phase: 'coding' })
       loop.restart(state.loopName, { newState, newSessionId: newSessionId })
 
-      // Old session should still resolve via reverse index
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -4500,14 +4991,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-
-      const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(afterState!.active).toBe(true)
+      expect(logs.some(l => l.message.includes('ignoring provider limit error from non-current session original-session-id for test-loop'))).toBe(true)
     })
   })
 
@@ -4781,8 +5268,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       await recordAuditorHandoff(loop, state.sessionId)
 
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       const handoffs = loopService.listHandoffs(state.loopName)
@@ -4869,6 +5356,69 @@ describe('stall handling terminates with stall timeout when configured cap is re
       } finally {
         vi.useRealTimers()
       }
+    })
+
+    test('handoff nudge count resets after real tool work', async () => {
+      const { client, calls } = createFakeForgeClient({
+        session: {
+          messages: async () => [
+            { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'no handoff' }] },
+          ],
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, sessionId: 'coder-1' })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession('coder-1', state.loopName)
+      const turn = async () => {
+        await loop.tick({ type: 'session.status', properties: { status: { type: 'busy' }, sessionID: 'coder-1' } })
+        await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: 'coder-1' } })
+      }
+
+      await turn()
+      await turn()
+      loop.recordActivity(state.loopName, 'tool-before:read')
+      await turn()
+      await turn()
+      await turn()
+
+      expect(handoffNudgeTexts(calls, 'coder-1', 'lead-loop')).toHaveLength(5)
+      expect(loopService.getActiveState(state.loopName)!.active).toBe(true)
+
+      await turn()
+      const finalState = loopService.getAnyState(state.loopName)!
+      expect(finalState.active).toBe(false)
+      expect(finalState.terminationReason).toBe('handoff_missing')
+    })
+
+    test('rejected handoff tool activity does not reset the handoff nudge count', async () => {
+      const { client, calls } = createFakeForgeClient({
+        session: {
+          messages: async () => [
+            { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'no handoff' }] },
+          ],
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, sessionId: 'coder-1' })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession('coder-1', state.loopName)
+      const turn = async () => {
+        await loop.tick({ type: 'session.status', properties: { status: { type: 'busy' }, sessionID: 'coder-1' } })
+        await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: 'coder-1' } })
+      }
+
+      await turn()
+      loop.recordActivity(state.loopName, 'tool-before:loop-handoff')
+      loop.recordActivity(state.loopName, 'tool-after:loop-handoff')
+      await turn()
+      await turn()
+      await turn()
+
+      expect(handoffNudgeTexts(calls, 'coder-1', 'lead-loop')).toHaveLength(3)
+      const finalState = loopService.getAnyState(state.loopName)!
+      expect(finalState.active).toBe(false)
+      expect(finalState.terminationReason).toBe('handoff_missing')
     })
   })
 

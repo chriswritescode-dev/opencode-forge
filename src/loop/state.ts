@@ -28,6 +28,8 @@ interface LoopStateBase {
   auditorModel?: string
   workspaceId?: string
   hostSessionId?: string
+  executionFallbackIndex?: number
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   auditorFallbackIndex?: number
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
   currentSectionIndex: number
@@ -89,6 +91,8 @@ export function loopRowToState(row: LoopRow, large?: LoopLargeFields | null): Lo
     auditorModel: row.auditorModel ?? undefined,
     workspaceId: row.workspaceId ?? undefined,
     hostSessionId: row.hostSessionId ?? undefined,
+    executionFallbackIndex: row.executionFallbackIndex ?? 0,
+    executionFallbackModels: row.executionFallbackModels ?? undefined,
     auditorFallbackIndex: row.auditorFallbackIndex ?? 0,
     auditorFallbackModels: row.auditorFallbackModels ?? undefined,
     currentSectionIndex: row.currentSectionIndex,
@@ -147,6 +151,8 @@ export function loopStateToRow(state: LoopState, projectId: string): Omit<LoopRo
     completionSummary: state.completionSummary ?? null,
     workspaceId: state.workspaceId ?? null,
     hostSessionId: state.hostSessionId ?? null,
+    executionFallbackIndex: state.executionFallbackIndex ?? 0,
+    executionFallbackModels: state.executionFallbackModels ?? null,
     auditorFallbackIndex: state.auditorFallbackIndex ?? 0,
     auditorFallbackModels: state.auditorFallbackModels ?? null,
     currentSectionIndex: state.currentSectionIndex,

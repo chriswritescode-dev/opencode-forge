@@ -271,7 +271,7 @@ async function attachForgeSession(
           auditorModel: cfg.auditorModel,
           executionVariant: cfg.executionVariant,
           auditorVariant: cfg.auditorVariant,
-          maxIterations: cfg.maxIterations ?? 50,
+          maxIterations: cfg.maxIterations ?? 0,
           sandboxEnabled: sandbox.enabled,
           sandboxContainer: sandbox.containerName,
           planText,

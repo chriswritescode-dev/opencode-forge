@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
-import { mkdirSync, readFileSync, rmSync, existsSync } from 'fs'
+import { mkdirSync, readFileSync, rmSync, existsSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { createForgeAgentConfig, createForgeCore, type ForgeCore } from '../../src/host/forge-core'
 import type { HostConfig } from '../../src/config'
@@ -881,6 +881,48 @@ describe('createForgeCore', () => {
     }
   })
 
+  test('tui cancelLoop cancels an exact loop without removing its worktree and reports retries', async () => {
+    const worktreeDir = join(testDir, 'cancel-worktree')
+    mkdirSync(worktreeDir, { recursive: true })
+    const marker = join(worktreeDir, 'keep.txt')
+    writeFileSync(marker, 'keep')
+    const built = await buildCore({ sandbox: { enabled: false }, loop: { cleanupWorktree: true } })
+
+    const db = initializeDatabase(join(testDir, 'memory'))
+    try {
+      createLoopsRepo(db).insert({
+        ...runningLoopRow(built.projectId, 'ses_loop_1'),
+        loopName: 'cancel-rpc-loop',
+        worktree: true,
+        worktreeDir,
+      }, { lastAuditResult: null })
+    } finally {
+      closeDatabase(db)
+    }
+
+    await expect(built.core.tui.cancelLoop({ loopName: 'cancel-rpc' }))
+      .resolves.toEqual({ error: 'No loop named "cancel-rpc".' })
+    await expect(built.core.tui.cancelLoop({ loopName: 'cancel-rpc-loop' })).resolves.toEqual({
+      loopName: 'cancel-rpc-loop',
+      status: 'cancelled',
+      changed: true,
+    })
+    expect(existsSync(marker)).toBe(true)
+
+    const verifyDb = initializeDatabase(join(testDir, 'memory'))
+    try {
+      expect(createLoopsRepo(verifyDb).get(built.projectId, 'cancel-rpc-loop')!.status).toBe('cancelled')
+    } finally {
+      closeDatabase(verifyDb)
+    }
+
+    await expect(built.core.tui.cancelLoop({ loopName: 'cancel-rpc-loop' })).resolves.toEqual({
+      loopName: 'cancel-rpc-loop',
+      status: 'cancelled',
+      changed: false,
+    })
+  })
+
   test('emits one coalesced loopsChanged when a review finding is written inside a loop', async () => {
     const events: ForgeTuiEvent[] = []
     const built = await buildCore({ sandbox: { enabled: false } }, undefined, { publishTuiEvent: (event) => events.push(event) })
@@ -1094,6 +1136,53 @@ describe('createForgeCore', () => {
     }
 
     await expect(built.core.loopMinionModel('ses_host_1')).resolves.toBe('prov/loop#high')
+  })
+
+  test('loopMinionModel at index 0 keeps the primary model including an embedded variant', async () => {
+    const built = await buildCore({ executionModel: 'prov/config', executionVariant: 'low' })
+    const db = initializeDatabase(join(testDir, 'memory'))
+    try {
+      createLoopsRepo(db).insert({
+        ...runningLoopRow(built.projectId, 'ses_host_1'),
+        executionModel: 'prov/loop#low',
+        executionVariant: 'high',
+        executionFallbackModels: ['prov/fb'],
+        executionFallbackIndex: 0,
+      }, { lastAuditResult: null })
+    } finally {
+      closeDatabase(db)
+    }
+
+    await expect(built.core.loopMinionModel('ses_host_1')).resolves.toBe('prov/loop#low')
+  })
+
+  test('loopMinionModel uses the fallback entry at executionFallbackIndex', async () => {
+    const built = await buildCore({ executionModel: 'prov/config' })
+    const db = initializeDatabase(join(testDir, 'memory'))
+    try {
+      const repo = createLoopsRepo(db)
+      repo.insert({
+        ...runningLoopRow(built.projectId, 'ses_host_1'),
+        executionModel: 'prov/loop',
+        executionVariant: 'high',
+        executionFallbackModels: ['prov/fb', { model: 'prov/fb2', variant: 'max' }],
+        executionFallbackIndex: 0,
+      }, { lastAuditResult: null })
+      repo.advanceExecutionFallbackIndex(built.projectId, 'core-loop', 0, 1)
+    } finally {
+      closeDatabase(db)
+    }
+
+    await expect(built.core.loopMinionModel('ses_host_1')).resolves.toBe('prov/fb')
+
+    const db2 = initializeDatabase(join(testDir, 'memory'))
+    try {
+      createLoopsRepo(db2).advanceExecutionFallbackIndex(built.projectId, 'core-loop', 1, 2)
+    } finally {
+      closeDatabase(db2)
+    }
+
+    await expect(built.core.loopMinionModel('ses_host_1')).resolves.toBe('prov/fb2#max')
   })
 
   test('compacting adds loop continuation guidance for a coding lead session', async () => {

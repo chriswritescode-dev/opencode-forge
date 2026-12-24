@@ -666,4 +666,12 @@ export const migrations: Migration[] = [
       db.run(loadSql('167_add_lead_role_to_loop_session_usage.sql'))
     },
   },
+  {
+    id: '168',
+    description: 'Add execution fallback models and index columns to loops for per-loop minion fallback model lists',
+    apply: (db: Database) => {
+      addColumnIfMissing(db, 'loops', 'execution_fallback_models', '168_add_execution_fallback_models_to_loops.sql')
+      addColumnIfMissing(db, 'loops', 'execution_fallback_index', '168_add_execution_fallback_index_to_loops.sql')
+    },
+  },
 ]

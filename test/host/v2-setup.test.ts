@@ -504,7 +504,7 @@ describe('V2 server setup', () => {
       version: () => Promise<Record<string, unknown>>
     }
 
-    await expect(handlers.version()).resolves.toEqual({ version: VERSION, capabilities: ['loopPause'] })
+    await expect(handlers.version()).resolves.toEqual({ version: VERSION, capabilities: ['loopPause', 'loopCancel', 'modelFallback'] })
   })
 
   test('the loopDefaults RPC returns the core loop-setting defaults', async () => {
@@ -710,24 +710,30 @@ describe('V2 server setup', () => {
     expect(worktrees.dirs).toEqual([])
   })
 
-  test('the loopPause and loopResume RPCs validate their input and reach the core', async () => {
+  test('the loopPause, loopResume, and loopCancel RPCs validate their input and reach the core', async () => {
     const fake = createFakeV2Context()
     cleanups.push(await pluginModule.setup(fake.ctx))
     const handlers = fake.rpc.registrations[0]?.handlers as {
       loopPause: (input: Record<string, unknown>) => Promise<Record<string, unknown>>
       loopResume: (input: Record<string, unknown>) => Promise<Record<string, unknown>>
+      loopCancel: (input: Record<string, unknown>) => Promise<Record<string, unknown>>
     }
 
     expect(typeof handlers.loopPause).toBe('function')
     expect(typeof handlers.loopResume).toBe('function')
+    expect(typeof handlers.loopCancel).toBe('function')
 
     await expect(handlers.loopPause({ loopName: 'missing-loop' }))
       .resolves.toEqual({ error: 'No loop named "missing-loop".' })
     await expect(handlers.loopResume({ loopName: 'missing-loop' }))
       .resolves.toEqual({ error: 'No loop named "missing-loop".' })
+    await expect(handlers.loopCancel({ loopName: 'missing-loop' }))
+      .resolves.toEqual({ error: 'No loop named "missing-loop".' })
 
     await expect(handlers.loopPause({})).rejects.toThrow()
     await expect(handlers.loopResume({ loopName: 'missing-loop', extra: true })).rejects.toThrow()
+    await expect(handlers.loopCancel({})).rejects.toThrow()
+    await expect(handlers.loopCancel({ loopName: 'missing-loop', extra: true })).rejects.toThrow()
   })
 
   test('the loops RPC reports a paused loop', async () => {

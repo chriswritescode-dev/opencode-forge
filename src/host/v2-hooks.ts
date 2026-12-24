@@ -19,6 +19,8 @@ import { z } from 'zod'
 import { processShared } from '../utils/process-shared'
 import { errorMessage } from '../utils/error-message'
 import { recordIdleBackgroundWork, type BackgroundJob } from '../loop/idle-gate'
+import { extractErrorSignal } from '../loop/provider-limit'
+import { mapV2Error } from './v2-events'
 
 const V2_TO_V1_TOOL_NAME_TABLE = invertRenameTable(V1_TO_V2_TOOL_NAMES)
 
@@ -47,6 +49,7 @@ export type ForgeHooksV2Core = Pick<
   | 'shellShimPath'
   | 'logger'
   | 'loopMinionModel'
+  | 'handleProviderRetry'
 >
 
 export type ForgeHooksV2CoreGetter = () => Promise<ForgeHooksV2Core | null>
@@ -404,6 +407,52 @@ export async function registerForgeHooksV2(
     await core.compacting({ sessionID: event.sessionID }, output)
     if (output.prompt !== undefined) event.system.push({ type: 'text', text: output.prompt })
     for (const text of output.context) event.system.push({ type: 'text', text })
+  })
+
+  await ctx.session.hook('retry', async (event) => {
+    const core = await getCore()
+    if (!core) return
+    try {
+      const result = await core.handleProviderRetry({
+        sessionId: event.sessionID,
+        agent: event.agent,
+        model: { providerID: event.model.providerID, modelID: event.model.id },
+        error: extractErrorSignal(mapV2Error(event.error)),
+        willRetry: event.decision.retry,
+        attempt: event.attempt,
+      })
+      if (!result) return
+      const target = result.model
+      if (target && (target.providerID !== event.model.providerID || target.modelID !== event.model.id)) {
+        let current: { providerID: string; id: string; variant?: string } | undefined
+        try {
+          current = (await ctx.session.get({ sessionID: event.sessionID })).model
+        } catch (err) {
+          core.logger.log(`[forge] Failed to read the current model for session ${event.sessionID} during provider retry: ${errorMessage(err)}`)
+          return
+        }
+        if (current && (
+          current.providerID !== event.model.providerID ||
+          current.id !== event.model.id ||
+          (current.variant ?? undefined) !== (event.model.variant ?? undefined)
+        )) {
+          return
+        }
+        try {
+          await ctx.session.switchModel({
+            sessionID: event.sessionID,
+            model: { providerID: target.providerID, id: target.modelID, variant: result.variant },
+          })
+        } catch (err) {
+          core.logger.log(`[forge] Failed to switch the model for session ${event.sessionID} during provider retry: ${errorMessage(err)}`)
+          event.decision = { retry: true, delay: Math.max(result.delayMs, 5000) }
+          return
+        }
+      }
+      event.decision = { retry: true, delay: result.delayMs }
+    } catch (err) {
+      core.logger.log(`[forge] Provider retry handling failed for session ${event.sessionID}: ${errorMessage(err)}`)
+    }
   })
 
   await ctx.session.hook('experimental.idle', (event) => {

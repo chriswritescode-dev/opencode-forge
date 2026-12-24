@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { classifyProviderLimit, extractErrorSignal } from '../../src/loop/provider-limit'
+import { classifyProviderLimit, extractErrorSignal, shouldMoveToNextProviderModel } from '../../src/loop/provider-limit'
 
 describe('classifyProviderLimit', () => {
   describe('matches — provider usage limit', () => {
@@ -25,6 +25,23 @@ describe('classifyProviderLimit', () => {
       const result = classifyProviderLimit({ message: 'USAGE LIMIT' })
       expect(result).not.toBeNull()
       expect(result).toContain('USAGE LIMIT')
+    })
+
+    it('matches the V2 Claude extra-usage refusal wording', () => {
+      const result = classifyProviderLimit({ message: 'Third-party apps now draw from your extra usage, not your plan limits.' })
+      expect(result).not.toBeNull()
+      expect(result).toContain('extra usage')
+    })
+
+    it('matches insufficient credit, quota or balance wording', () => {
+      expect(classifyProviderLimit({ message: 'insufficient credit' })).not.toBeNull()
+      expect(classifyProviderLimit({ message: 'insufficient quota' })).not.toBeNull()
+      expect(classifyProviderLimit({ message: 'insufficient balance' })).not.toBeNull()
+    })
+
+    it('matches provider.auth and provider quota error names', () => {
+      expect(classifyProviderLimit({ name: 'provider.auth', statusCode: 401 })).not.toBeNull()
+      expect(classifyProviderLimit({ name: 'provider.quota-exceeded' })).not.toBeNull()
     })
   })
 
@@ -72,6 +89,52 @@ describe('classifyProviderLimit', () => {
     it('returns null for empty object', () => {
       expect(classifyProviderLimit({})).toBeNull()
     })
+
+    it('does not treat a plain rate-limit message as an immediate usage limit', () => {
+      expect(classifyProviderLimit({ name: 'provider.rate-limit', statusCode: 429, message: "would exceed your account's rate limit" })).toBeNull()
+    })
+  })
+})
+
+describe('shouldMoveToNextProviderModel', () => {
+  it('moves immediately for classifyProviderLimit matches, provider.auth and 401/402/403', () => {
+    expect(shouldMoveToNextProviderModel({ name: 'provider.auth', statusCode: 400 }, { willRetry: true, attempt: 1 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ statusCode: 401 }, { willRetry: true, attempt: 1 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ statusCode: 402 }, { willRetry: true, attempt: 1 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ statusCode: 403 }, { willRetry: true, attempt: 1 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ message: 'Third-party apps now draw from your extra usage, not your plan limits.' }, { willRetry: true, attempt: 1 })).toBe(true)
+  })
+
+  it('never moves for a context overflow', () => {
+    expect(shouldMoveToNextProviderModel({ name: 'context.overflow', statusCode: 429 }, { willRetry: false, attempt: 5 })).toBe(false)
+    expect(shouldMoveToNextProviderModel({ message: 'context length exceeded' }, { willRetry: false, attempt: 5 })).toBe(false)
+    expect(shouldMoveToNextProviderModel({ message: 'maximum context reached' }, { willRetry: false, attempt: 5 })).toBe(false)
+    expect(shouldMoveToNextProviderModel({ message: 'prompt is too long' }, { willRetry: false, attempt: 5 })).toBe(false)
+  })
+
+  it('moves provider.* errors and 429/5xx only when willRetry is false or attempt reached 3', () => {
+    expect(shouldMoveToNextProviderModel({ name: 'provider.rate-limit', statusCode: 429, message: "would exceed your account's rate limit" }, { willRetry: true, attempt: 2 })).toBe(false)
+    expect(shouldMoveToNextProviderModel({ name: 'provider.rate-limit', statusCode: 429 }, { willRetry: true, attempt: 3 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ name: 'provider.transport' }, { willRetry: false, attempt: 1 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ name: 'provider.internal', statusCode: 502 }, { willRetry: false, attempt: 1 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ name: 'provider.error', message: 'model does not exist' }, { willRetry: false, attempt: 1 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ name: 'provider.unknown' }, { willRetry: true, attempt: 2 })).toBe(false)
+    expect(shouldMoveToNextProviderModel({ name: 'provider.internal', statusCode: 200 }, { willRetry: true, attempt: 3 })).toBe(true)
+  })
+
+  it('applies the provider.* attempt rule to invalid request, content filter and invalid output errors', () => {
+    expect(shouldMoveToNextProviderModel({ name: 'provider.invalid-request', statusCode: 400, message: 'bad tool schema' }, { willRetry: true, attempt: 2 })).toBe(false)
+    expect(shouldMoveToNextProviderModel({ name: 'provider.invalid-request', statusCode: 400, message: 'bad tool schema' }, { willRetry: false, attempt: 1 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ name: 'provider.content-filter' }, { willRetry: true, attempt: 3 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ name: 'provider.invalid-output' }, { willRetry: false, attempt: 1 })).toBe(true)
+  })
+
+  it('returns false for unrelated errors and moves 429/5xx per the retry rule', () => {
+    expect(shouldMoveToNextProviderModel({ name: 'APIError', statusCode: 400, message: 'bad request' }, { willRetry: false, attempt: 5 })).toBe(false)
+    expect(shouldMoveToNextProviderModel({ message: 'something went wrong' }, { willRetry: false, attempt: 5 })).toBe(false)
+    expect(shouldMoveToNextProviderModel({ name: 'APIError', statusCode: 500 }, { willRetry: true, attempt: 2 })).toBe(false)
+    expect(shouldMoveToNextProviderModel({ name: 'APIError', statusCode: 500 }, { willRetry: false, attempt: 1 })).toBe(true)
+    expect(shouldMoveToNextProviderModel({ statusCode: 429 }, { willRetry: true, attempt: 3 })).toBe(true)
   })
 })
 

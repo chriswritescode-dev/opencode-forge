@@ -26,7 +26,7 @@ import { isForgeWorktreeDir, forgeWorktreesRoot } from '../workspace/forge-namin
 import { LOOP_CHECK_TOOL_NAME, MAX_TOTAL_SECTIONS, isCodeGraphEnabled } from '../constants/loop'
 import { DEFAULT_LOOP_CHECK_TIMEOUT_MS } from '../loop/checks'
 import { resolveLoopPermissionOptionsForWorkspace } from '../utils/loop-permission-options'
-import { normalizeAgentName, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../utils/loop-helpers'
+import { auditorModelChoiceAt, buildExecutionModelChain, normalizeAgentName, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../utils/loop-helpers'
 import { emitLoopPermissionConfigWarnings, emitLoopSessionReuseConfigWarnings } from '../utils/loop-permission-warnings'
 import { publishToast } from '../utils/toast'
 import { createSandboxManager } from '../sandbox/manager'
@@ -68,6 +68,7 @@ import { withoutSandboxSession } from '../storage/session-sandbox-state'
 import { withWriteNotifications } from '../utils/write-notifications'
 import { errorMessage } from '../utils/error-message'
 import { recordActiveToolCall, clearActiveToolCall } from '../loop/idle-gate'
+import type { ProviderErrorSignal } from '../loop/provider-limit'
 
 export interface ForgeHostInput {
   directory: string
@@ -96,6 +97,14 @@ export interface ForgeCore {
   executeTuiPlan(input: ForgeExecutePlanInput): Promise<ForgeExecutePlanOutput>
   loopDefaults(): ForgeLoopDefaults
   loopMinionModel(sessionID: string): Promise<string | null>
+  handleProviderRetry(input: {
+    sessionId: string
+    agent: string
+    model: { providerID: string; modelID: string }
+    error: ProviderErrorSignal
+    willRetry: boolean
+    attempt: number
+  }): Promise<{ model?: { providerID: string; modelID: string }; variant?: string; delayMs: number } | null>
   sandboxTemplate: {
     start(): ForgeSandboxTemplateBuildOutput
     status(): ForgeSandboxTemplateBuildStatus
@@ -1056,6 +1065,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
           auditorModel: request.auditorModel,
           auditorVariant: request.auditorVariant,
           auditorFallbackModels: request.auditorFallbackModels,
+          executionFallbackModels: request.executionFallbackModels,
           executionModel: request.executionModel,
           executionVariant: request.executionVariant,
           executionAgent: request.executionAgent,
@@ -1094,6 +1104,24 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
             loopName: response.data.loopName,
             status: response.data.status,
             sessionId: response.data.sessionId,
+            changed: response.data.changed,
+          }
+        : { error: response.error.message }
+    },
+    async cancelLoop(request) {
+      const response = await executionService.dispatch(
+        { surface: 'api', projectId, directory: projectRoot },
+        {
+          type: 'loop.cancel',
+          selector: { kind: 'exact', name: request.loopName },
+          cleanupWorktree: false,
+          idempotent: true,
+        },
+      )
+      return response.ok
+        ? {
+            loopName: response.data.loopName,
+            status: response.data.status,
             changed: response.data.changed,
           }
         : { error: response.error.message }
@@ -1245,6 +1273,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       executionVariant,
       auditorVariant: input.auditorVariant || undefined,
       auditorFallbackModels: input.auditorFallbackModels,
+      executionFallbackModels: input.executionFallbackModels,
       executionAgent,
       auditorAgent: normalizeAgentName(input.auditorAgent),
       postActionAgent: normalizeAgentName(input.postActionAgent),
@@ -1298,11 +1327,23 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     if (!resolved) return null
     const state = loopHandler.loop.service.getActiveState(resolved.loopName)
     if (!state) return null
-    const model = (state.executionModel ?? config.executionModel)?.trim()
-    if (!model) return null
-    if (model.includes('#')) return model
-    const variant = ((state.executionModel ? state.executionVariant : config.executionVariant) ?? '').trim()
-    return variant ? `${model}#${variant}` : model
+    const chain = buildExecutionModelChain(config, state)
+    const choice = auditorModelChoiceAt(chain, state.executionFallbackIndex ?? 0)
+    if (!choice.model) return null
+    const base = `${choice.model.providerID}/${choice.model.modelID}`
+    return choice.variant ? `${base}#${choice.variant}` : base
+  }
+
+  const handleProviderRetry = async (input: {
+    sessionId: string
+    agent: string
+    model: { providerID: string; modelID: string }
+    error: ProviderErrorSignal
+    willRetry: boolean
+    attempt: number
+  }): Promise<{ model?: { providerID: string; modelID: string }; variant?: string; delayMs: number } | null> => {
+    if (loopHandler.loop.listActive().length === 0) return null
+    return loopHandler.loop.handleProviderRetry(input)
   }
 
   const sandboxTemplate = {
@@ -1511,6 +1552,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     executeTuiPlan,
     loopDefaults,
     loopMinionModel,
+    handleProviderRetry,
     sandboxTemplate,
     resolveSandboxForDirectory,
     resolveShellSandbox,

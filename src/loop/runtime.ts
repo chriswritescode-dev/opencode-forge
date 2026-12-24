@@ -17,12 +17,12 @@ import { didAmendmentEditSection } from '../storage/repos/plan-amendments-repo'
 import type { LoopAttemptsRepo } from '../storage/repos/loop-attempts-repo'
 import type { LoopChecksRepo } from '../storage/repos/loop-checks-repo'
 import { activeLoopSessions, createLoopWatchdog, type LoopWatchdogStallInfo, type LoopWatchdogRecoveryContext } from '../hooks/watchdog'
-import { resolveLoopAuditorChoice, buildAuditorModelChain, nextAuditorFallbackIndex, usesAuditorModel, usageRoleForPhase, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../utils/loop-helpers'
+import { resolveLoopAuditorChoice, buildAuditorModelChain, buildExecutionModelChain, nextAuditorFallbackIndex, usesAuditorModel, usageRoleForPhase, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent, type AuditorModelChoice } from '../utils/loop-helpers'
 import { parseModelString } from '../utils/model-fallback'
 import type { createSandboxManager } from '../sandbox/manager'
 import { canonicalizePath } from '../sandbox/path'
 import { resolveSandboxExecutableContext } from '../sandbox/executable-modes'
-import { buildPermissionRulesetForPhase, isCodeGraphEnabled, LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME, type LoopPermissionRulesetOptions, type LoopPhaseToolName } from '../constants/loop'
+import { buildPermissionRulesetForPhase, isCodeGraphEnabled, LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME, LOOP_PHASE_TOOL_NAMES, type LoopPermissionRulesetOptions, type LoopPhaseToolName } from '../constants/loop'
 import { resolveLoopPermissionOptionsForWorkspace } from '../utils/loop-permission-options'
 import { createLoopSessionWithWorkspace, deleteSessionBestEffort } from '../utils/loop-session'
 import { createAuditSession, promptAuditSession } from '../utils/audit-session'
@@ -56,7 +56,7 @@ import { toWorktreeCwd, validateCheckClaims } from './checks'
 import { extractSectionFiles } from '../utils/plan-structure'
 import { clearStartInFlightForGeneration, isInterruptedStart } from './start-owner'
 
-import { classifyProviderLimit, extractErrorSignal } from './provider-limit'
+import { classifyProviderLimit, extractErrorSignal, shouldMoveToNextProviderModel, type ProviderErrorSignal } from './provider-limit'
 import { resolvePostActionConfig } from './post-action-config'
 import type { GitService } from '../utils/git-service'
 import { commitWorktreeChanges } from '../workspace/worktree-commit'
@@ -158,6 +158,14 @@ export interface Loop {
   service: LoopService
   recordHandoff(input: HandoffRecordingInput): Promise<HandoffRecordingResult>
   handleAuditorProviderLimit(loopName: string, limitReason: string, opts?: { eventSessionId?: string; eventType?: 'status' | 'error' }): Promise<boolean>
+  handleProviderRetry(input: {
+    sessionId: string
+    agent: string
+    model: { providerID: string; modelID: string }
+    error: ProviderErrorSignal
+    willRetry: boolean
+    attempt: number
+  }): Promise<{ model?: { providerID: string; modelID: string }; variant?: string; delayMs: number } | null>
 }
 
 export { isWorkspaceNotFoundError } from './runtime-workspace'
@@ -216,8 +224,101 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
   const { sendPromptWithFallback, getLastAssistantInfo } = createPromptDispatch({ client, logger, getConfig, loopService, projectId })
 
   const retryTimeouts = new Map<string, NodeJS.Timeout>()
+  const providerWaitLoops = new Set<string>()
+  const pendingReviewStarts = new Set<string>()
   const handoffDeferTimers = new Map<string, NodeJS.Timeout>()
   const handoffNudges = new Map<string, HandoffNudgeState>()
+
+  type ProviderChainKind = 'auditor' | 'execution'
+
+  interface ProviderRefusalState {
+    refused: Set<string>
+    backoffMs: number
+    waitUntil: number
+  }
+  const PROVIDER_WAIT_INITIAL_MS = 60_000
+  const PROVIDER_WAIT_MAX_MS = 300_000
+  const providerRefusalStates = new Map<string, ProviderRefusalState>()
+
+  function providerRefusalKey(loopName: string, kind: ProviderChainKind): string {
+    return `${loopName}\u0000${kind}`
+  }
+
+  function getProviderRefusalState(loopName: string, kind: ProviderChainKind): ProviderRefusalState {
+    const key = providerRefusalKey(loopName, kind)
+    let state = providerRefusalStates.get(key)
+    if (!state) {
+      state = { refused: new Set(), backoffMs: PROVIDER_WAIT_INITIAL_MS, waitUntil: 0 }
+      providerRefusalStates.set(key, state)
+    }
+    return state
+  }
+
+  function resetProviderRefusalState(loopName: string, kind: ProviderChainKind): void {
+    providerRefusalStates.delete(providerRefusalKey(loopName, kind))
+  }
+
+  function clearProviderRefusalStateForLoop(loopName: string): void {
+    const prefix = `${loopName}\u0000`
+    for (const key of providerRefusalStates.keys()) {
+      if (key.startsWith(prefix)) providerRefusalStates.delete(key)
+    }
+  }
+
+  function takeProviderWaitDelay(loopName: string, kind: ProviderChainKind): number {
+    const state = getProviderRefusalState(loopName, kind)
+    const remainingMs = state.waitUntil - Date.now()
+    if (remainingMs > 0) return remainingMs
+    const delayMs = state.backoffMs
+    state.waitUntil = Date.now() + delayMs
+    state.backoffMs = Math.min(state.backoffMs * 2, PROVIDER_WAIT_MAX_MS)
+    state.refused.clear()
+    return delayMs
+  }
+
+  function clearRetryTimeout(loopName: string): void {
+    const timeout = retryTimeouts.get(loopName)
+    if (timeout) {
+      clearTimeout(timeout)
+      retryTimeouts.delete(loopName)
+    }
+    providerWaitLoops.delete(loopName)
+  }
+
+  function modelKey(model: { providerID: string; modelID: string } | undefined): string | undefined {
+    return model ? `${model.providerID}/${model.modelID}` : undefined
+  }
+
+  function buildPostActionModelChain(config: PluginConfig, state: LoopState): AuditorModelChoice[] {
+    const postCfg = resolvePostActionConfig(config, state)
+    const configured = postCfg.model ? parseModelString(postCfg.model) : undefined
+    const auditorChain = buildAuditorModelChain(config, state)
+    if (!configured) return auditorChain
+    const seen = new Set<string>()
+    const configuredKey = modelKey(configured)
+    if (configuredKey) seen.add(configuredKey)
+    return [
+      { model: configured, variant: postCfg.variant, source: 'postAction' },
+      ...auditorChain.filter((entry) => {
+        const key = modelKey(entry.model)
+        if (!key || seen.has(key)) return false
+        seen.add(key)
+        return true
+      }),
+    ]
+  }
+
+  function advanceRetryChainIndex(loopName: string, kind: ProviderChainKind, from: number, to: number): number | null {
+    return kind === 'execution'
+      ? loopService.advanceExecutionFallbackIndex(loopName, from, to)
+      : loopService.advanceAuditorFallbackIndex(loopName, from, to)
+  }
+
+  function resetRetryChainState(loopName: string, kind: ProviderChainKind): void {
+    if (kind === 'execution') loopService.resetExecutionFallbackIndex(loopName)
+    else loopService.resetAuditorFallbackIndex(loopName)
+    resetProviderRefusalState(loopName, kind)
+  }
 
   const stateLocks = processShared(STATE_LOCKS_SHARED_KEY, () => new Map())
 
@@ -633,7 +734,8 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       ? stored.count
       : 0
     if (nudges >= MAX_HANDOFF_NUDGES) {
-      logger.error(`Loop: ${state.phase} turn ended without a handoff after ${nudges} nudges for ${loopName}, terminating`)
+      logger.error(`Loop: ${state.phase} turn ended without a handoff after ${nudges} nudges for ${loopName}`)
+      if (await deferWhileLoopSessionsBusy(state)) return
       const trans = nextTransition(state, { type: 'handoff-missing' })
       if (trans.kind !== 'terminate') return
       await terminateLoop(loopName, state, trans.reason)
@@ -660,11 +762,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
 
   function activateLoopSession(loopName: string, previousSessionId: string | null, newSessionId: string): void {
     clearPromptPending(projectId, loopName, logger)
-    const oldRetryTimeout = retryTimeouts.get(loopName)
-    if (oldRetryTimeout) {
-      clearTimeout(oldRetryTimeout)
-      retryTimeouts.delete(loopName)
-    }
+    clearRetryTimeout(loopName)
     clearHandoffDeferTimer(loopName)
     handoffNudges.delete(loopName)
     loopService.registerLoopSession(newSessionId, loopName)
@@ -742,28 +840,40 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     phase: string,
     errorSignal?: { name?: string; message?: string; statusCode?: number } | null,
   ): Promise<{ assistantErrorDetected: boolean; currentState: LoopState } | null> {
-    if (!assistantError) {
+    const limitReason = classifyProviderLimit(errorSignal ?? {})
+    if (!assistantError && !limitReason) {
       return { assistantErrorDetected: false, currentState }
     }
 
-    logger.error(`Loop: assistant error detected in ${phase} phase: ${assistantError}`)
+    const errorLabel = assistantError ?? limitReason ?? 'provider error'
+    logger.error(`Loop: assistant error detected in ${phase} phase: ${errorLabel}`)
 
-    const limitReason = classifyProviderLimit(errorSignal ?? {})
+    let failedLimitCause: unknown
     if (limitReason) {
-      logger.error(`Loop: provider limit detected in ${phase} assistant error for ${loopName}: ${limitReason}, terminating`)
-      await terminateLoop(loopName, currentState, { kind: 'provider_limit', message: limitReason })
-      return null
+      logger.error(`Loop: provider limit detected in ${phase} assistant error for ${loopName}: ${limitReason}`)
+      const result = await handleAuditorProviderLimitWithResult(loopName, limitReason)
+      if (result.handled) return null
+      failedLimitCause = result.error
+      logger.error(`Loop: provider limit fallback failed in ${phase} phase for ${loopName}`, failedLimitCause)
     }
 
-    const isModelError = /provider|auth|model|api\s*error/i.test(assistantError)
+    const isModelError = limitReason !== null || /provider|auth|model|api\s*error/i.test(errorLabel)
     if (isModelError) {
+      if (await deferWhileLoopSessionsBusy(currentState)) return null
+      const freshState = loopService.getActiveState(loopName)
+      if (!freshState?.active) return null
+      const currentCount = freshState.errorCount ?? 0
+      if (currentCount >= MAX_RETRIES) {
+        logger.error(`Loop: assistant error budget exhausted (${currentCount}/${MAX_RETRIES}) in ${phase} phase for ${loopName}; stopping immediate retries`, failedLimitCause)
+        return null
+      }
       const nextErrorCount = loopService.incrementError(loopName)
       if (nextErrorCount >= MAX_RETRIES) {
-        await terminateLoop(loopName, currentState, { kind: 'error_max_retries', message: `assistant error: ${assistantError}` })
+        logger.error(`Loop: assistant error counted (error ${nextErrorCount}/${MAX_RETRIES}), stopping immediate retries for ${loopName}; leaving recovery to the watchdog`)
         return null
       }
       logger.log(`Loop: assistant error counted (error ${nextErrorCount}/${MAX_RETRIES}), will retry`)
-      return { assistantErrorDetected: true, currentState: loopService.getActiveState(loopName) ?? currentState }
+      return { assistantErrorDetected: true, currentState: loopService.getActiveState(loopName) ?? freshState }
     }
 
     return { assistantErrorDetected: true, currentState }
@@ -1006,11 +1116,9 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     watchdog.stop(loopName)
     loopRegistry.remove(projectId, loopName)
 
-    const retryTimeout = retryTimeouts.get(loopName)
-    if (retryTimeout) {
-      clearTimeout(retryTimeout)
-      retryTimeouts.delete(loopName)
-    }
+    clearRetryTimeout(loopName)
+    clearProviderRefusalStateForLoop(loopName)
+    pendingReviewStarts.delete(loopName)
 
     clearHandoffDeferTimer(loopName)
     handoffNudges.delete(loopName)
@@ -1145,7 +1253,11 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     | { kind: 'advanced' }
     | { kind: 'concurrent' }
     | { kind: 'exhausted' }
-    | { kind: 'failed' }
+    | { kind: 'failed'; error: unknown }
+
+  type ProviderLimitResult =
+    | { handled: true }
+    | { handled: false; error: unknown }
 
   async function advanceAuditorFallback(
     loopName: string,
@@ -1155,6 +1267,9 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     const chain = buildAuditorModelChain(getConfig(), state)
     let from = state.auditorFallbackIndex ?? 0
     let current: LoopState = state
+    const refusalState = getProviderRefusalState(loopName, 'auditor')
+    const initialKey = modelKey(chain[Math.min(Math.max(from, 0), chain.length - 1)]?.model)
+    if (initialKey) refusalState.refused.add(initialKey)
     while (true) {
       const next = nextAuditorFallbackIndex(chain, from)
       if (next === null) {
@@ -1175,11 +1290,14 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
 
       logger.log(`Loop: model fallback for ${loopName} (${reason}) → fallback #${committed}`)
 
+      const choice = chain[Math.min(Math.max(committed, 0), chain.length - 1)]
       const { error } = await resendPromptWithModel(loopName, current)
       if (!error) return { kind: 'advanced' }
       if (error instanceof ConcurrentPromptError) return { kind: 'concurrent' }
 
       if (classifyProviderLimit(extractErrorSignal(error)) !== null) {
+        const failedKey = modelKey(choice?.model)
+        if (failedKey) refusalState.refused.add(failedKey)
         const rechecked = loopService.getActiveState(loopName)
         if (!rechecked?.active) return { kind: 'concurrent' }
         current = rechecked
@@ -1188,8 +1306,75 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       }
 
       logger.error(`Loop: model fallback re-dispatch failed for ${loopName}`, error)
-      return { kind: 'failed' }
+      return { kind: 'failed', error }
     }
+  }
+
+  function buildProviderResendRetryFn(loopName: string): () => Promise<void> {
+    return async () => {
+      const current = loopService.getActiveState(loopName)
+      if (!current?.active || !usesAuditorModel(current.phase)) return
+      const { error } = await resendPromptWithModel(loopName, current)
+      if (error) throw error
+    }
+  }
+
+  function scheduleAuditorFallbackFromStart(loopName: string, state: LoopState, limitReason: string): void {
+    const fromIndex = state.auditorFallbackIndex ?? 0
+    if (fromIndex !== 0) {
+      const committed = loopService.advanceAuditorFallbackIndex(loopName, fromIndex, 0)
+      if (committed === null) {
+        logger.log(`Loop: auditor fallback index for ${loopName} moved before wrap; resending on the current choice`)
+      }
+    }
+    const delayMs = takeProviderWaitDelay(loopName, 'auditor')
+    clearRetryTimeout(loopName)
+    providerWaitLoops.add(loopName)
+    watchdog.recordActivity(loopName, 'provider-limit-wait')
+    const timeout = setTimeout(() => {
+      retryTimeouts.delete(loopName)
+      void withStateLock(loopName, async () => {
+        const fresh = loopService.getActiveState(loopName)
+        if (!fresh?.active || !usesAuditorModel(fresh.phase)) {
+          providerWaitLoops.delete(loopName)
+          return
+        }
+        logger.log(`Loop: resending ${fresh.phase} prompt for ${loopName} from the first model after ${delayMs}ms provider wait`)
+        const { error } = await resendPromptWithModel(loopName, fresh)
+        providerWaitLoops.delete(loopName)
+        if (!error) return
+        if (error instanceof ConcurrentPromptError) return
+        await handlePromptError(loopName, fresh, 'provider wait resend', error, buildProviderResendRetryFn(loopName))
+      })
+    }, delayMs)
+    retryTimeouts.set(loopName, timeout)
+    logger.log(`Loop: auditor fallback chain exhausted for ${loopName} (${limitReason}), waiting ${delayMs}ms before retrying from model #0`)
+  }
+
+  async function handleAuditorProviderLimitWithResult(
+    loopName: string,
+    limitReason: string,
+    opts?: { eventSessionId?: string; eventType?: 'status' | 'error' },
+  ): Promise<ProviderLimitResult> {
+    const state = loopService.getActiveState(loopName)
+    if (!state?.active || !usesAuditorModel(state.phase)) return { handled: false, error: new Error(limitReason) }
+    if (opts?.eventSessionId && opts.eventSessionId !== state.sessionId) return { handled: false, error: new Error(limitReason) }
+
+    if (opts?.eventType === 'error' || opts?.eventType === 'status') {
+      if (coalescedLimitSessions.get(loopName) === state.sessionId) {
+        logger.log(`Loop: coalescing duplicate auditor provider limit for ${loopName} (${limitReason})`)
+        return { handled: true }
+      }
+    }
+
+    const outcome = await advanceAuditorFallback(loopName, state, limitReason)
+    if (outcome.kind === 'exhausted') {
+      const fresh = loopService.getActiveState(loopName) ?? state
+      scheduleAuditorFallbackFromStart(loopName, fresh, limitReason)
+      return { handled: true }
+    }
+    if (outcome.kind === 'failed') return { handled: false, error: outcome.error }
+    return { handled: true }
   }
 
   async function handleAuditorProviderLimit(
@@ -1197,25 +1382,75 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     limitReason: string,
     opts?: { eventSessionId?: string; eventType?: 'status' | 'error' },
   ): Promise<boolean> {
-    const state = loopService.getActiveState(loopName)
-    if (!state?.active || !usesAuditorModel(state.phase)) return false
-    if (opts?.eventSessionId && opts.eventSessionId !== state.sessionId) return false
+    const result = await handleAuditorProviderLimitWithResult(loopName, limitReason, opts)
+    return result.handled
+  }
 
-    if (opts?.eventType === 'error' || opts?.eventType === 'status') {
-      if (coalescedLimitSessions.get(loopName) === state.sessionId) {
-        logger.log(`Loop: coalescing duplicate auditor provider limit for ${loopName} (${limitReason})`)
-        return true
+  async function handlePromptFailure(
+    loopName: string,
+    currentState: LoopState,
+    context: string,
+    cause: unknown,
+    retryFn: (() => Promise<void>) | undefined,
+    handleProviderLimit: boolean,
+  ): Promise<void> {
+    if (cause instanceof ConcurrentPromptError) {
+      logger.log(`Loop: ${context} — rejected as concurrent prompt (prior guard active), skipping retry`)
+      return
+    }
+
+    let failureContext = context
+    let failureCause: unknown = cause
+    if (handleProviderLimit) {
+      const signal = extractErrorSignal(cause)
+      const limitReason = classifyProviderLimit(signal)
+      if (limitReason) {
+        const result = await handleAuditorProviderLimitWithResult(loopName, limitReason)
+        if (result.handled) return
+        failureCause = result.error
+        failureContext = `${context} — provider limit fallback failed`
+        logger.error(`Loop: ${failureContext} for ${loopName}`, failureCause)
       }
     }
 
-    const outcome = await advanceAuditorFallback(loopName, state, limitReason)
-    if (outcome.kind === 'exhausted' || outcome.kind === 'failed') return false
-    return true
+    if (await deferWhileLoopSessionsBusy(currentState)) return
+    const freshState = loopService.getActiveState(loopName)
+    if (!freshState?.active) return
+    const currentCount = freshState.errorCount ?? 0
+    if (currentCount >= MAX_RETRIES) {
+      logger.error(`Loop: ${failureContext} (${currentCount}/${MAX_RETRIES}), stopping immediate retries for ${loopName}; leaving recovery to the watchdog`, failureCause)
+      return
+    }
+    const nextErrorCount = loopService.incrementError(loopName)
+    if (nextErrorCount < MAX_RETRIES) {
+      logger.error(`Loop: ${failureContext} (attempt ${nextErrorCount}/${MAX_RETRIES}), will retry`, failureCause)
+      if (retryFn) {
+        clearRetryTimeout(loopName)
+        const retryTimeout = setTimeout(() => {
+          void withStateLock(loopName, async () => {
+            const retryState = loopService.getActiveState(loopName)
+            if (!retryState?.active) {
+              logger.log(`Loop: loop cancelled, skipping retry`)
+              retryTimeouts.delete(loopName)
+              return
+            }
+            try {
+              await retryFn()
+            } catch (retryErr) {
+              await handlePromptError(loopName, retryState, context, retryErr, retryFn)
+            }
+          })
+        }, 2000)
+        retryTimeouts.set(loopName, retryTimeout)
+      }
+    } else {
+      logger.error(`Loop: ${failureContext} (${nextErrorCount}/${MAX_RETRIES}), stopping immediate retries for ${loopName}; leaving recovery to the watchdog`, failureCause)
+    }
   }
 
   async function handlePromptError(loopName: string, _state: LoopState, context: string, cause: unknown, retryFn?: () => Promise<void>): Promise<void> {
     if (cause instanceof ConcurrentPromptError) {
-      logger.log(`Loop: ${context} — rejected as concurrent prompt (prior guard active), skipping retry/termination`)
+      logger.log(`Loop: ${context} — rejected as concurrent prompt (prior guard active), skipping retry`)
       return
     }
 
@@ -1225,42 +1460,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       return
     }
 
-    const signal = extractErrorSignal(cause)
-    const limitReason = classifyProviderLimit(signal)
-    if (limitReason) {
-      if (await handleAuditorProviderLimit(loopName, limitReason)) return
-      logger.error(`Loop: ${context} — provider limit detected, terminating without retry`)
-      await terminateLoop(loopName, currentState, { kind: 'provider_limit', message: limitReason })
-      return
-    }
-
-    const nextErrorCount = (currentState.errorCount ?? 0) + 1
-    
-    if (nextErrorCount < MAX_RETRIES) {
-      logger.error(`Loop: ${context} (attempt ${nextErrorCount}/${MAX_RETRIES}), will retry`, cause)
-      loopService.incrementError(loopName)
-      if (retryFn) {
-        const retryTimeout = setTimeout(() => {
-          void withStateLock(loopName, async () => {
-            const freshState = loopService.getActiveState(loopName)
-            if (!freshState?.active) {
-              logger.log(`Loop: loop cancelled, skipping retry`)
-              retryTimeouts.delete(loopName)
-              return
-            }
-            try {
-              await retryFn()
-            } catch (retryErr) {
-              await handlePromptError(loopName, freshState, context, retryErr, retryFn)
-            }
-          })
-        }, 2000)
-        retryTimeouts.set(loopName, retryTimeout)
-      }
-    } else {
-      logger.error(`Loop: ${context} (attempt ${nextErrorCount}/${MAX_RETRIES}), giving up`, cause)
-      await terminateLoop(loopName, currentState, { kind: 'error_max_retries', message: context })
-    }
+    await handlePromptFailure(loopName, currentState, context, cause, retryFn, true)
   }
 
   interface PromptRetryOptions {
@@ -1350,6 +1550,10 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     await withStateLock(loopName, async () => {
       const freshState = loopService.getActiveState(loopName)
       if (!freshState?.active) return
+      if ((freshState.errorCount ?? 0) > 0) {
+        loopService.resetError(loopName)
+        logger.log(`Loop: reset error budget before watchdog recovery for ${loopName}`)
+      }
 
       try {
         await phaseRunners[freshState.phase](loopName, freshState)
@@ -1456,8 +1660,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     nudge: nudgeStuckSession,
     nudgeBackground,
     terminate: tryTerminateLoop,
-    handleAuditorProviderLimit: (loopName: string, limitReason: string) =>
-      withStateLock(loopName, () => handleAuditorProviderLimit(loopName, limitReason)),
+    isProviderWaitPending: (loopName: string) => providerWaitLoops.has(loopName),
     resolveSessionLoopName,
     isPromptQueued,
     getPendingBackgroundWork,
@@ -1714,17 +1917,14 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       return
     }
 
-    const assistantInfo = await getLastAssistantInfo(currentState.sessionId, currentState.worktreeDir)
-
-    if (assistantInfo.errorSignal) {
-      const limitReason = classifyProviderLimit(assistantInfo.errorSignal)
-      if (limitReason) {
-        if (await handleAuditorProviderLimit(loopName, limitReason)) return
-        logger.error(`Loop: provider limit in persisted coding error for ${loopName}: ${limitReason}, terminating`)
-        await terminateLoop(loopName, currentState, { kind: 'provider_limit', message: limitReason })
-        return
-      }
+    if (pendingReviewStarts.has(loopName)) {
+      logger.log(`Loop: retrying review creation for ${loopName} in coding phase`)
+      pendingReviewStarts.delete(loopName)
+      await startReview(loopName, currentState)
+      return
     }
+
+    const assistantInfo = await getLastAssistantInfo(currentState.sessionId, currentState.worktreeDir)
 
     const errorResult = await detectAndHandleAssistantError(loopName, currentState, assistantInfo.error, 'coding', assistantInfo.errorSignal)
     if (!errorResult) return
@@ -1743,7 +1943,8 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     }
 
     handoffNudges.delete(loopName)
-    loopService.resetAuditorFallbackIndex(loopName)
+    resetRetryChainState(loopName, 'auditor')
+    resetRetryChainState(loopName, 'execution')
     currentState = loopService.getActiveState(loopName) ?? { ...currentState, auditorFallbackIndex: 0 }
 
     const payload = record.payload
@@ -1817,6 +2018,9 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     for (let i = 0; i < attempts; i++) {
       const created = await createAuditSession({ client, ...input, logger })
       if (created) return created
+      const before = loopService.getActiveState(input.loopName)
+      if (!before?.active) return null
+      if ((before.errorCount ?? 0) >= MAX_RETRIES) return null
       loopService.incrementError(input.loopName)
       const state = loopService.getActiveState(input.loopName)
       if (!state?.active) return null
@@ -1844,10 +2048,11 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     })
 
     if (!created) {
-      logger.error(`Loop: review session creation failed after ${MAX_RETRIES} attempts for ${loopName}, terminating`)
-      await terminateLoop(loopName, currentState, { kind: 'session_creation_failed' })
+      logger.error(`Loop: review session creation failed after ${MAX_RETRIES} attempts for ${loopName}; stopping immediate retries and leaving recovery to the watchdog`)
+      pendingReviewStarts.add(loopName)
       return
     }
+    pendingReviewStarts.delete(loopName)
 
     if (created.bindFailed && currentState.workspaceId) {
       const recovered = await recoverFromMissingWorkspace(loopName, currentState, created.auditSessionId, 'during review bind', created.bindError)
@@ -1885,10 +2090,17 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
   }
 
   async function restartReview(loopName: string, state: LoopState, reason: string, eventType: string): Promise<void> {
+    const gateState = loopService.getActiveState(loopName)
+    if (!gateState?.active) return
+    if (await deferWhileLoopSessionsBusy(gateState)) return
+    const currentCount = gateState.errorCount ?? 0
+    if (currentCount >= MAX_RETRIES) {
+      logger.error(`Loop: review failed ${currentCount}/${MAX_RETRIES} times for ${loopName}: ${reason}; stopping immediate retries and leaving recovery to the watchdog`)
+      return
+    }
     const nextErrorCount = loopService.incrementError(loopName)
     if (nextErrorCount >= MAX_RETRIES) {
-      logger.error(`Loop: review failed ${nextErrorCount}/${MAX_RETRIES} times for ${loopName}: ${reason}`)
-      await terminateLoop(loopName, state, { kind: 'error_max_retries', message: `review failed: ${reason}` })
+      logger.error(`Loop: review failed ${nextErrorCount}/${MAX_RETRIES} times for ${loopName}: ${reason}; stopping immediate retries and leaving recovery to the watchdog`)
       return
     }
     loopService.discardPendingHandoff(loopName)
@@ -1922,6 +2134,13 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       return
     }
 
+    if (pendingReviewStarts.has(loopName)) {
+      logger.log(`Loop: retrying review creation for ${loopName} in auditing phase`)
+      pendingReviewStarts.delete(loopName)
+      await startReview(loopName, currentState)
+      return
+    }
+
     const auditSessionId = currentState.sessionId
 
     const { error: assistantError, errorSignal: auditErrorSignal, lastMessageRole: auditLastMessageRole } = await getLastAssistantInfo(auditSessionId, currentState.worktreeDir)
@@ -1929,10 +2148,13 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     if (auditErrorSignal) {
       const limitReason = classifyProviderLimit(auditErrorSignal)
       if (limitReason) {
-        if (await handleAuditorProviderLimit(loopName, limitReason)) return
-        logger.error(`Loop: provider limit in persisted auditing error for ${loopName}: ${limitReason}, terminating`)
-        await terminateLoop(loopName, currentState, { kind: 'provider_limit', message: limitReason })
-        return
+        const result = await handleAuditorProviderLimitWithResult(loopName, limitReason)
+        if (result.handled) return
+        logger.error(`Loop: provider limit in persisted auditing error for ${loopName}: ${limitReason} — fallback resend failed`, result.error)
+        if (!assistantError) {
+          await handlePromptFailure(loopName, currentState, `failed to handle persisted auditing provider limit for ${loopName}`, result.error, undefined, false)
+          return
+        }
       }
     }
 
@@ -1961,7 +2183,8 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     }
     handoffNudges.delete(loopName)
 
-    loopService.resetAuditorFallbackIndex(loopName)
+    resetRetryChainState(loopName, 'auditor')
+    resetRetryChainState(loopName, 'execution')
     currentState = loopService.getActiveState(loopName) ?? { ...currentState, auditorFallbackIndex: 0 }
     const newAuditCount = (currentState.auditCount ?? 0) + 1
     logger.log(`Loop audit ${newAuditCount} at iteration ${currentState.iteration ?? 0}`)
@@ -2164,14 +2387,21 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
           message: errorProps?.error?.data?.message,
           statusCode: errorProps?.error?.data?.statusCode,
         })
+        const isCurrentSession = state.sessionId === eventSessionId
         if (limitReason) {
-          if (await handleAuditorProviderLimit(loopName, limitReason, { eventSessionId, eventType: 'error' })) return
-          logger.error(`Loop: provider limit detected for ${loopName}: ${limitReason}, terminating`)
-          await terminateLoop(loopName, state, { kind: 'provider_limit', message: limitReason })
-          return
+          if (!isCurrentSession) {
+            logger.log(`Loop: ignoring provider limit error from non-current session ${eventSessionId} for ${loopName}: ${limitReason}`)
+            return
+          }
+          if (usesAuditorModel(state.phase)) {
+            const result = await handleAuditorProviderLimitWithResult(loopName, limitReason, { eventSessionId, eventType: 'error' })
+            if (result.handled) return
+            logger.error(`Loop: provider limit fallback failed for ${loopName}: ${limitReason}`, result.error)
+            await handlePromptFailure(loopName, state, `provider limit handling failed for ${loopName}`, result.error, undefined, false)
+            return
+          }
         }
 
-        const isCurrentSession = state.sessionId === eventSessionId
         if (!isCurrentSession) {
           logger.log(`Loop: ignoring stale error event for session ${eventSessionId} (current=${state.sessionId})`)
           return
@@ -2224,26 +2454,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     }
 
     if (status?.type === 'retry') {
-      let loopName: string | null = null
-      try {
-        loopName = await resolveSessionLoopName(sessionId)
-      } catch (err) {
-        logger.error(`Loop: ancestry lookup failed for retry status session=${sessionId}, ignoring event`, err)
-        return
-      }
-      if (!loopName) return
-      const limitReason = classifyProviderLimit({ message: status.message })
-      if (!limitReason) {
-        logger.debug(`Loop: provider retry in progress for ${loopName} (attempt=${status.attempt ?? '?'})`)
-        return
-      }
-      await withStateLock(loopName, async () => {
-        const state = loopService.getActiveState(loopName)
-        if (!state?.active) return
-        if (await handleAuditorProviderLimit(loopName, limitReason, { eventSessionId: sessionId, eventType: 'status' })) return
-        logger.error(`Loop: provider limit detected via retry status for ${loopName}: ${limitReason}, terminating`)
-        await terminateLoop(loopName, state, { kind: 'provider_limit', message: limitReason })
-      })
+      logger.debug(`Loop: provider retry in progress for session=${sessionId} (attempt=${status.attempt ?? '?'})`)
       return
     }
 
@@ -2389,6 +2600,9 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       clearTimeout(timeout)
       retryTimeouts.delete(worktreeName)
     }
+    providerWaitLoops.clear()
+    pendingReviewStarts.clear()
+    providerRefusalStates.clear()
     for (const [worktreeName, timeout] of handoffDeferTimers.entries()) {
       clearTimeout(timeout)
       handoffDeferTimers.delete(worktreeName)
@@ -2450,12 +2664,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
 
   async function clearLoopTimers(loopName: string): Promise<void> {
     watchdog.stop(loopName)
-
-    const retryTimeout = retryTimeouts.get(loopName)
-    if (retryTimeout) {
-      clearTimeout(retryTimeout)
-      retryTimeouts.delete(loopName)
-    }
+    clearRetryTimeout(loopName)
 
     clearHandoffDeferTimer(loopName)
     handoffNudges.delete(loopName)
@@ -2535,11 +2744,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
           return { kind: 'failed', message: err instanceof Error ? err.message : String(err) }
         }
 
-        const retryTimeout = retryTimeouts.get(name)
-        if (retryTimeout) {
-          clearTimeout(retryTimeout)
-          retryTimeouts.delete(name)
-        }
+        clearRetryTimeout(name)
         clearHandoffDeferTimer(name)
         coalescedLimitSessions.delete(name)
         watchdog.stop(name)
@@ -2634,7 +2839,114 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     return await terminateLoopByName(name, reason)
   }
 
+  async function handleProviderRetry(input: {
+    sessionId: string
+    agent: string
+    model: { providerID: string; modelID: string }
+    error: ProviderErrorSignal
+    willRetry: boolean
+    attempt: number
+  }): Promise<{ model?: { providerID: string; modelID: string }; variant?: string; delayMs: number } | null> {
+    if (!shouldMoveToNextProviderModel(input.error, { willRetry: input.willRetry, attempt: input.attempt })) return null
+    const limitReason = classifyProviderLimit(input.error)
+    const statusCode = input.error.statusCode
+
+    let loopName: string | null = null
+    try {
+      loopName = await resolveSessionLoopName(input.sessionId)
+    } catch (err) {
+      logger.error(`Loop: provider retry loop resolution failed for session ${input.sessionId}, leaving it to OpenCode`, err)
+      return null
+    }
+    if (!loopName) return null
+
+    return await withStateLock(loopName, async () => {
+      const state = loopService.getActiveState(loopName)
+      if (!state?.active) return null
+      if (!ownsLoopWorktree(state.worktreeDir)) return null
+
+      let kind: ProviderChainKind
+      let chain: AuditorModelChoice[]
+      let index: number
+      if (state.sessionId === input.sessionId) {
+        kind = 'auditor'
+        chain = state.phase === 'post_action'
+          ? buildPostActionModelChain(getConfig(), state)
+          : buildAuditorModelChain(getConfig(), state)
+        index = state.auditorFallbackIndex ?? 0
+      } else if (input.agent === 'minion') {
+        kind = 'execution'
+        chain = buildExecutionModelChain(getConfig(), state)
+        index = state.executionFallbackIndex ?? 0
+      } else {
+        return null
+      }
+
+      const currentIndex = Math.min(Math.max(index, 0), Math.max(chain.length - 1, 0))
+      const currentChoice = chain[currentIndex]
+      const refusalState = getProviderRefusalState(loopName, kind)
+      const remainingWaitMs = refusalState.waitUntil - Date.now()
+      if (remainingWaitMs > 0) {
+        return { model: currentChoice?.model, variant: currentChoice?.variant, delayMs: remainingWaitMs }
+      }
+      const currentKey = modelKey(currentChoice?.model)
+      const inputKey = currentKey === undefined ? 'default' : modelKey(input.model)
+      if (currentKey !== undefined && currentKey !== inputKey) {
+        logger.log(`Loop: provider retry for ${loopName} session ${input.sessionId} sees the ${kind} index already at ${currentKey} (refused model ${inputKey}), keeping the current model`)
+        return { model: currentChoice?.model, variant: currentChoice?.variant, delayMs: 0 }
+      }
+
+      if (inputKey) refusalState.refused.add(inputKey)
+      const allRefused = chain.every((entry) => refusalState.refused.has(modelKey(entry.model) ?? 'default'))
+      const reason = limitReason ?? `provider unavailable (${String(statusCode ?? 'unknown')})`
+
+      if (allRefused) {
+        const delayMs = takeProviderWaitDelay(loopName, kind)
+        if (currentIndex !== 0) {
+          const committed = advanceRetryChainIndex(loopName, kind, currentIndex, 0)
+          if (committed === null) {
+            const fresh = loopService.getActiveState(loopName)
+            if (!fresh?.active) return null
+            const freshIndex = kind === 'execution' ? (fresh.executionFallbackIndex ?? 0) : (fresh.auditorFallbackIndex ?? 0)
+            const freshChoice = chain[Math.min(Math.max(freshIndex, 0), Math.max(chain.length - 1, 0))]
+            return { model: freshChoice?.model, variant: freshChoice?.variant, delayMs }
+          }
+        }
+        const targetChoice = chain[0]
+        logger.log(`Loop: all ${kind} models refused for ${loopName} (${reason}); waiting ${delayMs}ms before retrying ${modelKey(targetChoice?.model) ?? 'the default model'}`)
+        return { model: targetChoice?.model, variant: targetChoice?.variant, delayMs }
+      }
+
+      const nextIndex = currentIndex + 1 < chain.length ? currentIndex + 1 : 0
+      if (nextIndex === currentIndex) {
+        return { model: currentChoice?.model, variant: currentChoice?.variant, delayMs: 0 }
+      }
+      const committed = advanceRetryChainIndex(loopName, kind, currentIndex, nextIndex)
+      if (committed === null) {
+        const fresh = loopService.getActiveState(loopName)
+        if (!fresh?.active) return null
+        const freshIndex = kind === 'execution' ? (fresh.executionFallbackIndex ?? 0) : (fresh.auditorFallbackIndex ?? 0)
+        const freshChoice = chain[Math.min(Math.max(freshIndex, 0), Math.max(chain.length - 1, 0))]
+        logger.log(`Loop: ${kind} provider retry for ${loopName} raced another model change; keeping the current model ${modelKey(freshChoice?.model) ?? 'default'}`)
+        return { model: freshChoice?.model, variant: freshChoice?.variant, delayMs: 0 }
+      }
+      const targetChoice = chain[Math.min(Math.max(committed, 0), Math.max(chain.length - 1, 0))]
+      logger.log(`Loop: provider retry for ${loopName} ${kind} (${reason}) moves to model #${committed} ${modelKey(targetChoice?.model) ?? 'default'}`)
+      return { model: targetChoice?.model, variant: targetChoice?.variant, delayMs: 0 }
+    })
+  }
+
   function recordActivity(name: string, source?: string): void {
+    if (source) {
+      const tool = source.startsWith('tool-before:')
+        ? source.slice('tool-before:'.length)
+        : source.startsWith('tool-after:')
+          ? source.slice('tool-after:'.length)
+          : null
+      if (tool !== null && !LOOP_PHASE_TOOL_NAMES.some((name) => name === tool)) {
+        handoffNudges.delete(name)
+      }
+    }
     watchdog.recordActivity(name, source)
   }
 
@@ -2687,6 +2999,8 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     loopService.registerLoopSession(state.sessionId, state.loopName)
     sessionToLoop.set(state.sessionId, state.loopName)
     loopRegistry.add(projectId, state.loopName)
+    clearProviderRefusalStateForLoop(state.loopName)
+    pendingReviewStarts.delete(state.loopName)
     logger.log(`Loop: started loop=${state.loopName} session=${state.sessionId}`)
   }
 
@@ -2700,6 +3014,8 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       sessionToLoop.set(oldState.sessionId, name)
     }
     loopRegistry.add(projectId, name)
+    clearProviderRefusalStateForLoop(name)
+    pendingReviewStarts.delete(name)
     if (fromPhase !== params.newState.phase) {
       loopService.recordTransition(name, {
         eventType: 'restart',
@@ -2769,6 +3085,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       getParentSessionId = lookup
     },
     handleAuditorProviderLimit,
+    handleProviderRetry,
     recordHandoff,
     service: loopService,
   }

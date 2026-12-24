@@ -19,7 +19,7 @@ Forge is built for plan-driven implementation with lower token cost: plan with a
 Configure default models in `~/.config/opencode/forge-config.jsonc` (or override execution and auditor models per loop in the TUI execution dialog):
 
 - `executionModel` / `executionVariant` — model and variant for `minion` subagents in a loop and for plans run outside a loop.
-- `auditorModel` / `auditorVariant` — model and variant for loop leads and the whole-branch reviewer; `auditorFallbackModels` is their fallback chain on provider limits.
+- `auditorModel` / `auditorVariant` — model and variant for loop leads and the whole-branch reviewer; `auditorFallbackModels` is their fallback chain on provider limits. `executionFallbackModels` is the corresponding chain for minions; when unset they inherit `auditorFallbackModels`.
 - `agents.minion.model` / `agents.minion.variant` — override for `minion` subagents outside a loop (falls back to `executionModel` / `executionVariant`, or OpenCode's default model when both are unset).
 
 See [Configuration Reference](docs/configuration.md) and [Agents and Slash Commands](docs/agents-and-commands.md) for full details.

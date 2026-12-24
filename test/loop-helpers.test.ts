@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { resolveLoopModel, resolveLoopAuditorChoice, buildAuditorModelChain, auditorModelChoiceAt, nextAuditorFallbackIndex, resolveUsageFallbackModelLabel, formatDuration, computeElapsedSeconds, normalizeAgentName, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../src/utils/loop-helpers'
+import { resolveLoopModel, resolveLoopAuditorChoice, buildAuditorModelChain, buildExecutionModelChain, auditorModelChoiceAt, nextAuditorFallbackIndex, resolveUsageFallbackModelLabel, formatDuration, computeElapsedSeconds, normalizeAgentName, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../src/utils/loop-helpers'
 import type { PluginConfig } from '../src/types'
 
 describe('resolveLoopModel', () => {
@@ -294,6 +294,119 @@ describe('buildAuditorModelChain', () => {
     const chain = buildAuditorModelChain(config, state)
     expect(chain).toHaveLength(2)
     expect(chain[1].variant).toBe('max')
+  })
+})
+
+describe('buildExecutionModelChain', () => {
+  it('uses the state execution fallback list with variants and sources', () => {
+    const state: any = {
+      active: true,
+      executionModel: 'provider/primary',
+      executionVariant: 'high',
+      executionFallbackModels: ['provider/fb', { model: 'provider/fb2', variant: 'max' }],
+    }
+    const config = {
+      executionFallbackModels: ['provider/config-fb'],
+      auditorFallbackModels: ['provider/aud-fb'],
+    } as PluginConfig
+    const chain = buildExecutionModelChain(config, state)
+    expect(chain.map((c) => [c.model, c.variant])).toEqual([
+      [{ providerID: 'provider', modelID: 'primary' }, 'high'],
+      [{ providerID: 'provider', modelID: 'fb' }, undefined],
+      [{ providerID: 'provider', modelID: 'fb2' }, 'max'],
+    ])
+    expect(chain[1].source).toBe('state.executionFallbackModels[0]=provider/fb')
+    expect(chain[2].source).toBe('state.executionFallbackModels[1]=provider/fb2 variant=max')
+  })
+
+  it('uses config execution fallback models before inheriting auditor fallbacks', () => {
+    const state: any = { active: true, executionModel: 'provider/primary' }
+    const config = {
+      executionFallbackModels: ['provider/exec-fb'],
+      auditorFallbackModels: ['provider/aud-fb'],
+    } as PluginConfig
+    const chain = buildExecutionModelChain(config, state)
+    expect(chain.map((c) => c.model)).toEqual([
+      { providerID: 'provider', modelID: 'primary' },
+      { providerID: 'provider', modelID: 'exec-fb' },
+    ])
+    expect(chain[1].source).toBe('config.executionFallbackModels[0]=provider/exec-fb')
+  })
+
+  it('inherits the auditor fallback list when execution fallbacks are unset', () => {
+    const state: any = {
+      active: true,
+      executionModel: 'provider/primary',
+      auditorFallbackModels: ['state/aud-fb', { model: 'state/aud-fb2', variant: 'low' }],
+    }
+    const config = { auditorFallbackModels: ['provider/config-aud'] } as PluginConfig
+    const chain = buildExecutionModelChain(config, state)
+    expect(chain.map((c) => [c.model, c.variant])).toEqual([
+      [{ providerID: 'provider', modelID: 'primary' }, undefined],
+      [{ providerID: 'state', modelID: 'aud-fb' }, undefined],
+      [{ providerID: 'state', modelID: 'aud-fb2' }, 'low'],
+    ])
+    expect(chain[1].source).toBe('state.auditorFallbackModels[0]=state/aud-fb')
+
+    const configOnly = buildExecutionModelChain(
+      { auditorFallbackModels: ['provider/aud-fb'] } as PluginConfig,
+      { ...state, auditorFallbackModels: undefined },
+    )
+    expect(configOnly.map((c) => c.model)).toEqual([
+      { providerID: 'provider', modelID: 'primary' },
+      { providerID: 'provider', modelID: 'aud-fb' },
+    ])
+    expect(configOnly[1].source).toBe('config.auditorFallbackModels[0]=provider/aud-fb')
+  })
+
+  it('dedupes the primary and fallback entries keeping the first occurrence', () => {
+    const state: any = {
+      active: true,
+      executionModel: 'provider/same',
+      executionFallbackModels: [
+        'provider/same',
+        { model: 'provider/other', variant: 'max' },
+        'provider/other',
+        'provider/third',
+      ],
+    }
+    const chain = buildExecutionModelChain({} as PluginConfig, state)
+    expect(chain.map((c) => [c.model, c.variant])).toEqual([
+      [{ providerID: 'provider', modelID: 'same' }, undefined],
+      [{ providerID: 'provider', modelID: 'other' }, 'max'],
+      [{ providerID: 'provider', modelID: 'third' }, undefined],
+    ])
+  })
+
+  it('keeps the primary variant from config and preserves embedded #variant in the model', () => {
+    const configChain = buildExecutionModelChain(
+      { executionModel: 'provider/config', executionVariant: 'low' } as PluginConfig,
+      { active: true } as any,
+    )
+    expect(configChain[0]).toEqual({
+      model: { providerID: 'provider', modelID: 'config' },
+      variant: 'low',
+      source: 'config.executionModel=provider/config',
+    })
+
+    const embedded = buildExecutionModelChain(
+      { executionVariant: 'ignored' } as PluginConfig,
+      { active: true, executionModel: 'provider/model#high', executionVariant: 'ignored' } as any,
+    )
+    expect(embedded[0].model).toEqual({ providerID: 'provider', modelID: 'model' })
+    expect(embedded[0].variant).toBe('high')
+  })
+
+  it('disables inherited fallbacks when execution fallback list is explicitly empty', () => {
+    const state: any = {
+      active: true,
+      executionModel: 'provider/primary',
+      executionFallbackModels: [],
+    }
+    const config = { auditorFallbackModels: ['provider/aud-fb'] } as PluginConfig
+    const chain = buildExecutionModelChain(config, state)
+    expect(chain).toHaveLength(1)
+    expect(chain[0].model).toEqual({ providerID: 'provider', modelID: 'primary' })
   })
 })
 

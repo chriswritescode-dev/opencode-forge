@@ -529,6 +529,98 @@ describe('LoopsRepo', () => {
     })
   })
 
+  describe('executionFallbackIndex and executionFallbackModels', () => {
+    const restartOpts = (overrides: Partial<Parameters<typeof repo.restart>[2]> = {}) => ({
+      sessionId: 'restart-session',
+      phase: 'coding' as const,
+      iteration: 0,
+      auditCount: 0,
+      sandbox: false,
+      sandboxContainer: null,
+      workspaceId: null,
+      auditorModel: null,
+      currentSectionIndex: 0,
+      totalSections: 0,
+      startedAt: Date.now(),
+      startOwner: 'test-owner',
+      ...overrides,
+    })
+
+    test('a freshly inserted row defaults to index 0 and no execution fallback models', () => {
+      repo.insert(testRow, testLarge)
+      const retrieved = repo.get(testRow.projectId, testRow.loopName)!
+      expect(retrieved.executionFallbackIndex).toBe(0)
+      expect(retrieved.executionFallbackModels).toBeNull()
+    })
+
+    test('round-trips execution fallback models and index through storage and state mapping', () => {
+      const models = ['prov/a', { model: 'prov/b', variant: 'high' }]
+      repo.insert({ ...testRow, executionFallbackModels: models, executionFallbackIndex: 2 }, testLarge)
+
+      const retrieved = repo.get(testRow.projectId, testRow.loopName)!
+      expect(retrieved.executionFallbackModels).toEqual(models)
+      expect(retrieved.executionFallbackIndex).toBe(2)
+
+      const state = loopRowToState(retrieved, null)
+      expect(state.executionFallbackModels).toEqual(models)
+      expect(state.executionFallbackIndex).toBe(2)
+      const mapped = loopStateToRow(state, retrieved.projectId)
+      expect(mapped.executionFallbackModels).toEqual(models)
+      expect(mapped.executionFallbackIndex).toBe(2)
+    })
+
+    test('advance persists via CAS and a second stale call returns null', () => {
+      repo.insert(testRow, testLarge)
+
+      const first = repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 0, 1)
+      expect(first).toBe(1)
+      expect(repo.get(testRow.projectId, testRow.loopName)!.executionFallbackIndex).toBe(1)
+
+      const second = repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 0, 2)
+      expect(second).toBeNull()
+      expect(repo.get(testRow.projectId, testRow.loopName)!.executionFallbackIndex).toBe(1)
+
+      const third = repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 1, 2)
+      expect(third).toBe(2)
+    })
+
+    test('advance can wrap back to 0', () => {
+      repo.insert({ ...testRow, executionFallbackIndex: 2 }, testLarge)
+
+      const wrapped = repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 2, 0)
+      expect(wrapped).toBe(0)
+      expect(repo.get(testRow.projectId, testRow.loopName)!.executionFallbackIndex).toBe(0)
+    })
+
+    test('reset returns the index to 0 and reports a change', () => {
+      repo.insert(testRow, testLarge)
+      repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 0, 1)
+
+      const changed = repo.resetExecutionFallbackIndex(testRow.projectId, testRow.loopName)
+      expect(changed).toBe(true)
+      expect(repo.get(testRow.projectId, testRow.loopName)!.executionFallbackIndex).toBe(0)
+
+      expect(repo.resetExecutionFallbackIndex(testRow.projectId, testRow.loopName)).toBe(false)
+    })
+
+    test('restart resets the execution fallback index, preserves models when omitted, and overrides when supplied', () => {
+      const models = ['prov/a', { model: 'prov/b', variant: 'high' }]
+      repo.insert({ ...testRow, executionFallbackModels: models, executionFallbackIndex: 1 }, testLarge)
+
+      repo.restart(testRow.projectId, testRow.loopName, restartOpts())
+      let retrieved = repo.get(testRow.projectId, testRow.loopName)!
+      expect(retrieved.executionFallbackIndex).toBe(0)
+      expect(retrieved.executionFallbackModels).toEqual(models)
+
+      repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 0, 1)
+      const overridden = ['prov/new-fb']
+      repo.restart(testRow.projectId, testRow.loopName, restartOpts({ executionFallbackModels: overridden }))
+      retrieved = repo.get(testRow.projectId, testRow.loopName)!
+      expect(retrieved.executionFallbackIndex).toBe(0)
+      expect(retrieved.executionFallbackModels).toEqual(overridden)
+    })
+  })
+
   describe('restart auditor overrides', () => {
     const restartOpts = (overrides: Partial<Parameters<typeof repo.restart>[2]> = {}) => ({
       sessionId: 'restart-session',

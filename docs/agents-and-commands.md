@@ -32,7 +32,7 @@ Loop sessions choose their agents independently of the interactive `code` agent:
 
 Each accepts any Forge or user-defined agent name, so a custom agent can replace a role. Configure defaults in `forge-config.jsonc`; the TUI execution and restart dialogs override them per run (`Execution agent`, `Auditor agent`, and `Loop settings → Post-action agent`), and `FORGE_RPC` carries the same per-run values through `executePlan`, `loopRestart`, `loopDefaults`, `loops`, and `loopDetail`. See [Configuration → Loop](configuration.md#loop) and [Configuration → Post-Action](configuration.md#post-action).
 
-Leads and the reviewer use `auditorModel` and `auditorVariant`; minions use the loop's `executionModel` and `executionVariant`. `auditorFallbackModels` is the fallback chain for leads and the reviewer on provider limits. The post-action phase has its own optional `loop.postAction.model` and `loop.postAction.variant`. Its variant is independent and never inherited across models: it applies only with an explicitly configured post-action model, and the auditor model chain keeps the lead/reviewer variant.
+Leads and the reviewer use `auditorModel` and `auditorVariant`; minions use the loop's `executionModel` and `executionVariant`. `auditorFallbackModels` is the fallback chain for leads and the reviewer on provider limits; minions use `executionFallbackModels` when set, otherwise they inherit `auditorFallbackModels`. The post-action phase has its own optional `loop.postAction.model` and `loop.postAction.variant`. Its variant is independent and never inherited across models: it applies only with an explicitly configured post-action model, and the auditor model chain keeps the lead/reviewer variant.
 
 ## Architect restrictions
 

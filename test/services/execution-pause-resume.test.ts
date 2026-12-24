@@ -1,4 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
 import { __resetLoopRuntimeSharedState, type Loop } from '../../src/loop/runtime'
 import { __resetIdleGate } from '../../src/loop/idle-gate'
 import { __resetInFlightGuard } from '../../src/loop/in-flight-guard'
@@ -43,14 +46,14 @@ describe('loop pause and resume execution commands', () => {
     __resetLoopRuntimeSharedState()
   })
 
-  function setup() {
+  function setup(config: PluginConfig = mockConfig) {
     const { client } = createFakeForgeClient()
-    const runtime = buildLoopRuntime(db, { projectId: PROJECT_ID, client, config: mockConfig })
+    const runtime = buildLoopRuntime(db, { projectId: PROJECT_ID, client, config })
     currentLoop = runtime.loop
     const service = createForgeExecutionService(buildExecutionDeps(db, {
       projectId: PROJECT_ID,
       client,
-      config: mockConfig,
+      config,
       loop: runtime.loop,
       loopsRepo: runtime.loopsRepo,
       sectionPlansRepo: runtime.sectionPlansRepo,
@@ -188,16 +191,148 @@ describe('loop pause and resume execution commands', () => {
     const cancelled = await service.dispatch(ctx, {
       type: 'loop.cancel',
       selector: { kind: 'exact', name: state.loopName },
+      cleanupWorktree: false,
+      idempotent: true,
     })
 
     expect(cancelled.ok).toBe(true)
     if (!cancelled.ok) return
-    expect(cancelled.data.loopName).toBe(state.loopName)
-    expect(cancelled.data.sessionId).toBe(state.sessionId)
+    expect(cancelled.data).toMatchObject({
+      loopName: state.loopName,
+      sessionId: state.sessionId,
+      status: 'cancelled',
+      changed: true,
+      worktreeRemoved: false,
+    })
 
     const after = loopService.getAnyState(state.loopName)!
     expect(after.status).toBe('cancelled')
     expect(after.terminationReason).toBe('user_aborted')
     expect(after.active).toBe(false)
+  })
+
+  test('cancels a running loop and reports an already ended loop without changing it', async () => {
+    const { service, loop, loopService } = setup()
+    const state = makeLoopState({ loopName: 'cancel-running-loop', worktree: false })
+    loop.start({ state })
+
+    const cancelled = await service.dispatch(ctx, {
+      type: 'loop.cancel',
+      selector: { kind: 'exact', name: state.loopName },
+      cleanupWorktree: false,
+      idempotent: true,
+    })
+    expect(cancelled.ok).toBe(true)
+    if (!cancelled.ok) return
+    expect(cancelled.data).toMatchObject({
+      loopName: state.loopName,
+      status: 'cancelled',
+      changed: true,
+      worktreeRemoved: false,
+    })
+    expect(loopService.getAnyState(state.loopName)!.status).toBe('cancelled')
+
+    const retried = await service.dispatch(ctx, {
+      type: 'loop.cancel',
+      selector: { kind: 'exact', name: state.loopName },
+      cleanupWorktree: false,
+      idempotent: true,
+    })
+    expect(retried.ok).toBe(true)
+    if (!retried.ok) return
+    expect(retried.data).toMatchObject({
+      loopName: state.loopName,
+      status: 'cancelled',
+      changed: false,
+      worktreeRemoved: false,
+    })
+
+    const completed = makeLoopState({ loopName: 'cancel-completed-loop', worktree: false })
+    loop.start({ state: completed })
+    await loop.terminate(completed.loopName, { kind: 'completed' })
+
+    const ended = await service.dispatch(ctx, {
+      type: 'loop.cancel',
+      selector: { kind: 'exact', name: completed.loopName },
+      cleanupWorktree: false,
+      idempotent: true,
+    })
+    expect(ended.ok).toBe(true)
+    if (!ended.ok) return
+    expect(ended.data).toMatchObject({
+      loopName: completed.loopName,
+      status: 'completed',
+      changed: false,
+      worktreeRemoved: false,
+    })
+  })
+
+  test('an exact-name cancel rejects unknown and partial names and cancels nothing', async () => {
+    const { service, loop, loopService } = setup()
+    const state = makeLoopState({ loopName: 'cancel-exact-target', worktree: false })
+    loop.start({ state })
+
+    const partial = await service.dispatch(ctx, {
+      type: 'loop.cancel',
+      selector: { kind: 'exact', name: 'cancel-exact' },
+      cleanupWorktree: false,
+      idempotent: true,
+    })
+    expect(partial).toEqual({
+      ok: false,
+      error: {
+        code: 'not_found',
+        status: 404,
+        message: 'No loop named "cancel-exact".',
+        details: undefined,
+        candidates: undefined,
+      },
+    })
+    expect(loopService.getAnyState(state.loopName)!.status).toBe('running')
+
+    const unknown = await service.dispatch(ctx, {
+      type: 'loop.cancel',
+      selector: { kind: 'exact', name: 'no-such-loop' },
+      cleanupWorktree: false,
+      idempotent: true,
+    })
+    expect(unknown).toEqual({
+      ok: false,
+      error: {
+        code: 'not_found',
+        status: 404,
+        message: 'No loop named "no-such-loop".',
+        details: undefined,
+        candidates: undefined,
+      },
+    })
+    expect(loopService.getAnyState(state.loopName)!.status).toBe('running')
+  })
+
+  test('keeps the worktree when loop.cleanupWorktree is enabled but the cancel disables cleanup', async () => {
+    const worktreeDir = mkdtempSync(join(tmpdir(), 'forge-cancel-worktree-'))
+    const marker = join(worktreeDir, 'keep.txt')
+    writeFileSync(marker, 'keep')
+    try {
+      const { service, loop } = setup({
+        ...mockConfig,
+        loop: { ...mockConfig.loop, cleanupWorktree: true },
+      })
+      const state = makeLoopState({ loopName: 'cancel-keep-worktree', worktree: true, worktreeDir })
+      loop.start({ state })
+
+      const cancelled = await service.dispatch(ctx, {
+        type: 'loop.cancel',
+        selector: { kind: 'exact', name: state.loopName },
+        cleanupWorktree: false,
+        idempotent: true,
+      })
+      expect(cancelled.ok).toBe(true)
+      if (!cancelled.ok) return
+      expect(cancelled.data.worktreeRemoved).toBe(false)
+      expect(existsSync(marker)).toBe(true)
+    } finally {
+      rmSync(worktreeDir, { recursive: true, force: true })
+    }
   })
 })

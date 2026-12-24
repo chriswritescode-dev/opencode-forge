@@ -463,7 +463,7 @@ describe('lead-directed loop flow', () => {
     expect(prompts[0].text).toContain('provider limit')
   })
 
-  test('audit session errors start fresh review sessions and three errors end as error_max_retries', async () => {
+  test('audit session errors start fresh review sessions and stop immediate retries after three errors without ending the loop', async () => {
     const harness = buildHarness()
     const loopName = 'lead-review-errors'
     startLoop(harness, loopName)
@@ -500,9 +500,14 @@ describe('lead-directed loop flow', () => {
       },
     })
 
-    const ended = harness.service.getAnyState(loopName)!
-    expect(ended.status).toBe('errored')
-    expect(ended.terminationReason).toBe('error_max_retries: review failed: boom')
+    const afterThird = harness.service.getActiveState(loopName)!
+    expect(afterThird).not.toBeNull()
+    expect(afterThird.active).toBe(true)
+    expect(afterThird.status).toBe('running')
+    expect(afterThird.phase).toBe('auditing')
+    expect(afterThird.errorCount).toBe(3)
+    expect(afterThird.sessionId).toBe(third.sessionId)
+    expect(afterThird.terminationReason).toBeUndefined()
     expect(reviewSessionIds).toHaveLength(3)
     expect(new Set(reviewSessionIds).size).toBe(3)
   })

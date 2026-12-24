@@ -2,7 +2,7 @@ import { describe, test, expect, vi } from 'vitest'
 import { buildAgents } from '../../src/agents'
 import { createConfigHandler } from '../../src/config'
 import { registerForgeAgentsV2, registerForgeCommandsV2, registerLoopModelSettingsV2, resolveForgeConfigMaps } from '../../src/host/v2-config'
-import { LOOP_MODEL_INPUT_LIMIT } from '../../src/constants/loop'
+import { DEFAULT_LOOP_MODEL_INPUT_LIMIT } from '../../src/constants/loop'
 import { createFakeV2Context, type RecordedCommand } from '../helpers/fake-v2-context'
 
 function configMaps() {
@@ -608,11 +608,23 @@ describe('registerForgeCommandsV2', () => {
 
     const limits = Object.fromEntries(fake.models.map((model) => [model.id, model.limit.input]))
     expect(limits).toEqual({
-      large: LOOP_MODEL_INPUT_LIMIT,
+      large: DEFAULT_LOOP_MODEL_INPUT_LIMIT,
       small: undefined,
       zero: 0,
       'small-input': 128_000,
     })
+  })
+
+  test('registerLoopModelSettingsV2 uses a configured input limit and leaves limits alone at 0', async () => {
+    for (const [limit, expected] of [[150_000, 150_000], [0, undefined]] as const) {
+      const fake = createFakeV2Context({
+        models: [{ providerID: 'prov', id: 'large', limit: { context: 1_000_000, output: 32_000 }, cost: [] }],
+      })
+
+      await registerLoopModelSettingsV2(fake.ctx, limit)
+
+      expect(fake.models[0].limit.input).toBe(expected)
+    }
   })
 
   test('registerLoopModelSettingsV2 enables cache warming only for models with a cached-read price', async () => {
@@ -680,7 +692,7 @@ describe('registerForgeCommandsV2', () => {
     await registerLoopModelSettingsV2(ctx)
 
     expect(updates).toEqual([['prov', 'both']])
-    expect(models[0].limit).toMatchObject({ input: LOOP_MODEL_INPUT_LIMIT })
+    expect(models[0].limit).toMatchObject({ input: DEFAULT_LOOP_MODEL_INPUT_LIMIT })
     expect((models[0] as { settings?: unknown }).settings).toEqual({ cache: { warming: true } })
   })
 

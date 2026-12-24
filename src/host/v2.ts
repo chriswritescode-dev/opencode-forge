@@ -124,6 +124,7 @@ const executePlanRpcInputSchema = z.object({
   executionVariant: z.string().optional(),
   auditorVariant: z.string().optional(),
   auditorFallbackModels: z.array(auditorFallbackModelRpcSchema).optional(),
+  executionFallbackModels: z.array(auditorFallbackModelRpcSchema).optional(),
   executionAgent: z.string().optional(),
   auditorAgent: z.string().optional(),
   postActionAgent: z.string().optional(),
@@ -146,6 +147,7 @@ const loopRestartRpcInputSchema = z.object({
   auditorModel: z.string().min(1),
   auditorVariant: z.string(),
   auditorFallbackModels: z.array(auditorFallbackModelRpcSchema).optional(),
+  executionFallbackModels: z.array(auditorFallbackModelRpcSchema).optional(),
   executionModel: z.string().optional(),
   executionVariant: z.string().optional(),
   executionAgent: z.string().optional(),
@@ -255,6 +257,8 @@ export async function setupForgeV2(ctx: Plugin.Context): Promise<() => Promise<v
           active.tui.pauseLoop(input))),
         loopResume: rpcHandler(loopNameRpcInputSchema, async (input) => withCore((active) =>
           active.tui.resumeLoop(input))),
+        loopCancel: rpcHandler(loopNameRpcInputSchema, async (input) => withCore((active) =>
+          active.tui.cancelLoop(input))),
         hostSandboxState: jsonOutput(() => withCore((active) => active.tui.getHostSandboxState())),
         hostSandboxSet: rpcHandler(hostSandboxSetRpcInputSchema, async (input) => withCore((active) =>
           active.tui.requestHostSandbox(input))),
@@ -362,7 +366,7 @@ export async function setupForgeV2(ctx: Plugin.Context): Promise<() => Promise<v
     const cfg = await resolveForgeConfigMaps(applyConfig, ctx.options)
     await registerForgeAgentsV2(ctx, cfg.agent)
     if (isForgeWorktreeDir(canonicalizePath(dataDir), canonicalizePath(directory))) {
-      await registerLoopModelSettingsV2(ctx)
+      await registerLoopModelSettingsV2(ctx, config.loop?.modelInputLimit)
     }
     await registerForgeCommandsV2(ctx, cfg.command, {
       run: async (name, sessionID, rawArgs) => {

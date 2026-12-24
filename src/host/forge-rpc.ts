@@ -1,7 +1,7 @@
 import type { Rpc } from '@opencode/plugin/rpc'
 import { z } from 'zod'
 import { FORGE_PLUGIN_ID } from '../constants/plugin'
-import { LOOP_STATUSES } from '../constants/loop'
+import { LOOP_STATUSES, type LoopStatus } from '../constants/loop'
 import type { SandboxBuildStage } from '../sandbox/template'
 import type { LoopSidebarRow } from '../storage/repos/loops-repo'
 import {
@@ -71,7 +71,7 @@ export type ForgeTuiEvent =
 
 export const FORGE_EXECUTION_MODES = ['new-session', 'execute-here', 'loop'] as const
 
-export const FORGE_RPC_CAPABILITIES = ['loopPause'] as const
+export const FORGE_RPC_CAPABILITIES = ['loopPause', 'loopCancel', 'modelFallback'] as const
 
 export type ForgeExecutionMode = (typeof FORGE_EXECUTION_MODES)[number]
 
@@ -88,6 +88,7 @@ export interface ForgeExecutePlanInput {
   executionVariant?: string
   auditorVariant?: string
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -168,6 +169,7 @@ export interface ForgeLoopRestartInput {
   auditorModel: string
   auditorVariant: string
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   executionModel?: string
   executionVariant?: string
   executionAgent?: string
@@ -185,6 +187,8 @@ export type ForgeLoopRestartOutput = { sessionId: string } | ForgeRpcError
 export type ForgeLoopRefInput = { loopName: string }
 
 export type ForgeLoopPauseOutput = { loopName: string; status: 'paused'; changed: boolean } | ForgeRpcError
+
+export type ForgeLoopCancelOutput = { loopName: string; status: LoopStatus; changed: boolean } | ForgeRpcError
 
 export type ForgeLoopResumeOutput = { loopName: string; status: 'running'; sessionId: string; changed: boolean } | ForgeRpcError
 
@@ -299,6 +303,17 @@ const LOOP_PAUSE_OUTPUT = {
   properties: {
     loopName: OPTIONAL_STRING,
     status: { type: 'string' },
+    changed: { type: 'boolean' },
+    error: OPTIONAL_STRING,
+  },
+  additionalProperties: false,
+} as const
+
+const LOOP_CANCEL_OUTPUT = {
+  type: 'object',
+  properties: {
+    loopName: OPTIONAL_STRING,
+    status: { type: 'string', enum: LOOP_STATUSES },
     changed: { type: 'boolean' },
     error: OPTIONAL_STRING,
   },
@@ -498,6 +513,7 @@ export const FORGE_RPC = {
           executionVariant: OPTIONAL_STRING,
           auditorVariant: OPTIONAL_STRING,
           auditorFallbackModels: AUDITOR_FALLBACK_MODELS_SCHEMA,
+          executionFallbackModels: AUDITOR_FALLBACK_MODELS_SCHEMA,
           executionAgent: OPTIONAL_STRING,
           auditorAgent: OPTIONAL_STRING,
           postActionAgent: OPTIONAL_STRING,
@@ -602,6 +618,7 @@ export const FORGE_RPC = {
           auditorModel: { type: 'string', minLength: 1 },
           auditorVariant: { type: 'string' },
           auditorFallbackModels: AUDITOR_FALLBACK_MODELS_SCHEMA,
+          executionFallbackModels: AUDITOR_FALLBACK_MODELS_SCHEMA,
           executionModel: OPTIONAL_STRING,
           executionVariant: OPTIONAL_STRING,
           executionAgent: OPTIONAL_STRING,
@@ -640,6 +657,10 @@ export const FORGE_RPC = {
     loopResume: {
       input: LOOP_REF_INPUT,
       output: LOOP_RESUME_OUTPUT,
+    },
+    loopCancel: {
+      input: LOOP_REF_INPUT,
+      output: LOOP_CANCEL_OUTPUT,
     },
     hostSandboxState: {
       input: EMPTY_INPUT,

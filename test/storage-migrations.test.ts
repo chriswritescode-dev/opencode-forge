@@ -2563,6 +2563,52 @@ test('migration 165 is a no-op when applied twice', () => {
   db.close()
 })
 
+test('migration 168 adds execution fallback columns to loops', () => {
+  const dbPath = createTempDb()
+  const before = new Database(dbPath)
+  applyMigrationsThrough(before, '167')
+  before.prepare(`
+    INSERT INTO loops (project_id, loop_name, status, current_session_id, worktree, worktree_dir, project_dir, max_iterations, iteration, audit_count, error_count, phase, started_at)
+    VALUES ('proj-1', 'loop-exec-fallback', 'running', 'sess-exec-fallback', 0, '/tmp/wt', '/tmp/proj', 5, 0, 0, 0, 'coding', 1)
+  `).run()
+  before.close()
+
+  const db = openForgeDatabase(dbPath)
+
+  const cols = db.prepare('PRAGMA table_info(loops)').all() as Array<{ name: string; notnull: number }>
+  const modelsCol = cols.find((c) => c.name === 'execution_fallback_models')
+  expect(modelsCol).toBeDefined()
+  expect(modelsCol!.notnull).toBe(0)
+  const indexCol = cols.find((c) => c.name === 'execution_fallback_index')
+  expect(indexCol).toBeDefined()
+  expect(indexCol!.notnull).toBe(1)
+
+  const row = db.prepare(
+    "SELECT execution_fallback_models, execution_fallback_index FROM loops WHERE project_id = 'proj-1' AND loop_name = 'loop-exec-fallback'",
+  ).get() as { execution_fallback_models: string | null; execution_fallback_index: number }
+  expect(row).toEqual({ execution_fallback_models: null, execution_fallback_index: 0 })
+
+  const count = db.prepare('SELECT COUNT(*) as count FROM migrations WHERE id = ?').get('168') as { count: number }
+  expect(count.count).toBe(1)
+
+  db.close()
+})
+
+test('migration 168 is a no-op when applied twice', () => {
+  const dbPath = createTempDb()
+  const db = new Database(dbPath)
+  applyMigrationsThrough(db, '167')
+
+  applySingleMigration(db, '168')
+  expect(() => applySingleMigration(db, '168')).not.toThrow()
+
+  const cols = db.prepare('PRAGMA table_info(loops)').all() as Array<{ name: string }>
+  expect(cols.filter((c) => c.name === 'execution_fallback_models').length).toBe(1)
+  expect(cols.filter((c) => c.name === 'execution_fallback_index').length).toBe(1)
+
+  db.close()
+})
+
 test('migration 166 creates the loop_checks table and lookup index', () => {
   const dbPath = createTempDb()
   const db = openForgeDatabase(dbPath)

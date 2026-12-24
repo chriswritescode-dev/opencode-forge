@@ -41,7 +41,8 @@ The loop system provides autonomous iterative development: each plan section run
 - Resuming re-adopts the loop's sandbox — creating it when it is missing — restores the loop to the in-process registry, and prompts the same session to continue: the full phase prompt when the session has no messages, otherwise a short resume notice telling it to check where it left off and finish the turn. The watchdog restarts with the loop. A paused loop whose worktree no longer exists cannot resume; restart it instead.
 - A paused loop is ignored by stall detection, session-event handling, the completion TTL sweep, the stale-workspace sweep, and plugin shutdown, so it stays paused across an OpenCode restart.
 - A paused loop can still be cancelled, or restarted without `force` (a restart starts a fresh session, like restarting a cancelled or errored loop).
-- Pause and resume are exposed to TUI clients as the `loopPause` and `loopResume` `FORGE_RPC` methods, and `version` reports a `capabilities` list containing `loopPause` so callers can detect pause support.
+- Pause and resume are exposed to TUI clients as the `loopPause` and `loopResume` `FORGE_RPC` methods, and `version` reports a `capabilities` list containing `loopPause` and `loopCancel` so callers can detect pause and cancel support.
+- Cancellation is exposed as the `loopCancel` `FORGE_RPC` method: it requires an exact loop name and cancels through the execution service with worktree cleanup disabled, returning `status: 'cancelled'` with `changed: true` for a running or paused loop and the loop's terminal status with `changed: false` when it has already ended.
 
 ## Loop Lifecycle
 
@@ -58,6 +59,7 @@ stateDiagram-v2
     Coding --> [*]: 3 turns without loop-handoff (handoff_missing, errored) / max iterations / stall timeout / cancellation
     Auditing --> [*]: 3 turns without loop-handoff (handoff_missing, errored)
     PostAction --> [*]: 3 turns without loop-complete (completed)
+    note right of Coding: Provider refusals switch models in the same session and wait when the chain is exhausted; they never end a loop or stop a session
 ```
 
 ### Phases
@@ -159,16 +161,16 @@ Recording rules:
 
 Turn-end sequence:
 
-1. In coding and auditing, a persisted provider-limit error is classified first and either terminates the loop or advances the auditor fallback chain (used by the lead and reviewer).
-2. The persisted assistant error is charged to the phase's error budget next: a model error marks the model as failed, and the third consecutive error terminates with `error_max_retries`. The turn then defers while any loop session — the current session included — is busy or retrying, or a prompt is still queued in the session inbox. The deferral fails closed: a session status that cannot be verified keeps the turn deferred. In coding and auditing this wait runs before the phase acts on an assistant error, so an errored turn proceeds only after every other loop session has settled. Post-action is the exception: an assistant error applies any pending record and completes best-effort before the wait.
+1. In coding and auditing, a persisted provider-limit error or a `session.error` provider limit is classified first and advances the auditor fallback chain for the lead or reviewer and resends the phase prompt on the next model. When every model has refused, the loop waits 60 s, doubling to at most 5 minutes, and retries from the first model; it never ends the loop with `provider_limit`. A child minion's provider refusal only affects that minion's execution chain. `session.status` retry events never change the model index; the OpenCode retry hook handles switching in the same session before publishing them.
+2. The persisted assistant error is charged to the phase's error budget next: a model error marks the model as failed. After the third consecutive error the runtime stops immediate retries and leaves recovery to the watchdog instead of terminating with `error_max_retries`; repeated deferred runs do not recount the same error while sessions are busy. The turn then defers while any loop session — the current session included — is busy or retrying, or a prompt is still queued in the session inbox. The deferral fails closed: a session status that cannot be verified keeps the turn deferred. In coding and auditing this wait runs before the phase acts on an assistant error, so an errored turn proceeds only after every other loop session has settled. Post-action is the exception: a non-provider assistant error applies any pending record and completes best-effort before the wait.
 3. `applyPendingHandoff` runs scoped to the current session and role and applies the record atomically, once, only while it is `pending`.
 
 With a record the runner proceeds to `nextTransition`; a repeat resolution or a row recorded by a different session yields nothing. A pending row recorded by this session for the other role is left pending and logged, so the role that wrote it stays the one to apply it. Without a record:
 
 - A turn with no reply at all — its last message role is `none` or `user` — is re-sent the full phase prompt.
 - Any other turn receives the short nudge "You ended your turn without calling `loop-handoff`/`loop-complete`. Finish the work, then call it.", including one whose assistant reply was cut off (`finish` reason `length` or `tool-calls`).
-- Each phase turn gets 3 nudges (`MAX_HANDOFF_NUDGES`); the count resets whenever a session is activated or the phase changes, so a previous turn's spent nudges never shorten the new turn's budget.
-- After the third nudge the next idle ends the turn: coding and auditing terminate with `terminationReason: 'handoff_missing'` and status `errored`, while post-action completes as `completed`.
+- Each phase turn gets 3 nudges (`MAX_HANDOFF_NUDGES`); the count resets whenever a session is activated, the phase changes, or real tool work is recorded for any loop session after a nudge (calls to `loop-handoff`/`loop-complete` themselves do not reset it), so a previous turn's spent nudges never shorten the new turn's budget.
+- After the third nudge the next idle ends the turn once no loop session is busy: coding and auditing terminate with `terminationReason: 'handoff_missing'` and status `errored`, while post-action completes as `completed`.
 
 An abort-and-resend the loop itself initiates — auditor model fallback after a provider limit, or the busy-stall continue nudge — discards the pending handoff recorded in the aborted turn, so the resent turn starts with no record.
 
@@ -176,7 +178,7 @@ An abort-and-resend the loop itself initiates — auditor model fallback after a
 
 **Auditing.** A non-abort review session error discards the pending auditor handoff and restarts a fresh review session without incrementing the audit count; an aborted review turn that already holds an `auditor` record for the session is processed as a handoff instead, and one without a record restarts the review. With an `auditor` record the verdict comes only from the findings store, never from the payload: no outstanding `bug` finding is clean, any `bug` finding is dirty; warnings never block. `lastAuditResult` is rendered from the payload's notes and the verdict for display, and transitions are logged as `auditor-handoff` (`audit-clear` terminates completed or enters post-action; `audit-dirty` rotates to a fresh lead fix session at the next iteration).
 
-**Post-action.** A `post_action` record sets `postActionReport` from `formatPostActionReport` and `completionSummary` from `formatPostActionSummary`, then completes the loop. An assistant error applies any pending record best-effort and completes. The loop status is always `completed` regardless of the reported outcome, but a failed send of a post-action nudge goes through the normal prompt-error handling, so it can end the loop with `provider_limit` or count toward `error_max_retries`.
+**Post-action.** A `post_action` record sets `postActionReport` from `formatPostActionReport` and `completionSummary` from `formatPostActionSummary`, then completes the loop. A provider refusal is handled by the `retry` hook like any other loop session; an assistant error that still ends the turn applies any pending record best-effort and completes. The loop status is always `completed` regardless of the reported outcome. A failed send of a post-action nudge goes through the normal prompt-error handling: model errors count toward the error budget until immediate retries stop, and recovery is left to the watchdog, not terminated.
 
 ## Session Rotation
 
@@ -193,7 +195,7 @@ When a loop completes and its worktree is removed, its final session is deleted 
 
 Prompts are built by `buildLeadPrompt` (a section, whole-plan, or fix round, decided from state) and `buildReviewPrompt` in `src/loop/prompts.ts`. Lead prompts compose the master goal and plan framing, the finished-section digest, plan amendments, the current section content and code-graph block, open bug findings in full, recurring-finding warnings, review history, and handoff instructions. Review prompts compose the review scope, section plans or master goal, the last lead report, review history, open findings summary, and the review rules. Findings are inlined in full through the shared finding renderer; the reviewer's response prose is never injected into a lead prompt. `buildModelSwitchPrompt` resends the full phase prompt with a note that earlier work still counts after a provider-limit fallback.
 
-**Loop model settings and compaction.** In a loop worktree instance, `registerLoopModelSettingsV2` (`src/host/v2-config.ts`) caps each model's input limit at `LOOP_MODEL_INPUT_LIMIT` (280,000 tokens) when both its input and context limits are higher, and turns on OpenCode's prompt-cache warming (`settings.cache.warming`) for models that have a cache-read price when warming is not already configured. When compaction runs, the custom compaction prompt is used when `compaction.customPrompt` is true (default); the active coding lead session also receives `LOOP_COMPACTION_CONTEXT` guidance telling it what to retain (the unit, acceptance criteria, contracts given to minions, each minion session's state, checks with report paths, and deviations).
+**Loop model settings and compaction.** In a loop worktree instance, `registerLoopModelSettingsV2` (`src/host/v2-config.ts`) caps each model's input limit at `loop.modelInputLimit` (default 280,000 tokens, `0` disables the cap) when both its input and context limits are higher, and turns on OpenCode's prompt-cache warming (`settings.cache.warming`) for models that have a cache-read price when warming is not already configured. When compaction runs, the custom compaction prompt is used when `compaction.customPrompt` is true (default); the active coding lead session also receives `LOOP_COMPACTION_CONTEXT` guidance telling it what to retain (the unit, acceptance criteria, contracts given to minions, each minion session's state, checks with report paths, and deviations).
 
 ## Usage Tracking
 
@@ -220,7 +222,7 @@ const BUSY_STALL_TIMEOUT_MS = 900_000
 const MAX_CONSECUTIVE_STALLS = 5
 ```
 
-Retries reset the activity timer and suppress the ordinary recovery path; a provider-limit retry is either absorbed through model fallback or terminates the loop. A queued prompt suppresses the ordinary non-busy recovery tick. After 5 consecutive stalls, the loop terminates with `terminationReason: 'stall_timeout'`.
+Retries, including provider-limit retries, reset the activity timer and suppress the ordinary recovery path; a pending provider wait also suppresses stalls. A retry never terminates the loop or stops the session. A queued prompt suppresses the ordinary non-busy recovery tick. Status lookup failures are not treated as inactivity: they never count a stall while any known loop session has an active tool call or while the last activity or streamed session content is within `busyStallTimeoutMs`; with `busyStallTimeoutMs` at `0` they are only logged. Streamed content since the last stall resets the consecutive stall counter (busy alone does not). After 5 consecutive stalls, the loop terminates with `terminationReason: 'stall_timeout'`.
 
 ## Review Finding Persistence
 
@@ -327,11 +329,11 @@ In addition to a clean review, the loop terminates when:
 
 - **Max iterations** — The `maxIterations` cap is exceeded (0 = unlimited).
 - **Stall timeout** — After `maxConsecutiveStalls` consecutive stalls (default: 5). Use `loop-status` with `restart` to resume from the persisted section progress in a fresh session.
-- **Consecutive errors** — 3 consecutive errors in either phase.
-- **Missing handoff** — 3 turns in coding or auditing without a `loop-handoff` record terminate with `terminationReason: 'handoff_missing'`; a post-action turn without `loop-complete` completes instead.
-- **Provider limit** — A provider limit with no next model in the auditor fallback chain terminates with `terminationReason: 'provider_limit'`.
+- **Missing handoff** — 3 turns in coding or auditing without a `loop-handoff` record and without real tool work between nudges terminate with `terminationReason: 'handoff_missing'` once no loop session is busy; a post-action turn without `loop-complete` completes instead.
 - **Interrupted start** — A loop persisted `running` that never sent its first prompt terminates with `terminationReason: 'start_interrupted'` when reconciliation reads it (see [Loop Start and First Prompt](#loop-start-and-first-prompt)).
 - **First prompt failed** — A start whose first prompt cannot be sent terminates with `terminationReason: 'first_prompt_failed: <message>'` (or `provider_limit` for a provider limit).
+
+Provider refusals and repeated model errors never end a running loop: a refusal moves the same session to the next model in its chain and, when the chain is exhausted, waits 60 s (doubling to 5 minutes) and starts again from the first model; repeated errors stop immediate retries and leave recovery to the watchdog. The only automatic ending for them is genuine inactivity ending with `stall_timeout`, and all automatic failure endings wait until no loop session is busy.
 
 ## Post-Completion Action Phase
 
@@ -364,7 +366,7 @@ After a clean whole-branch review, before worktree teardown, the loop may run a 
 - Runs only after a clean whole-branch review completes.
 - Runs **inside the worktree** as the configured post-action agent (`code-loop` by default), with access to the full worktree state (including uncommitted changes).
 - **Best-effort:** The post-action result is not reviewed. When a skill is configured, that skill's unattended workflow governs the fixes and validation; without one, the phase applies only safe, scoped fixes. The question tool is blocked — any finding requiring clarification is auto-deferred.
-- **Completion record:** The prompt requires the agent to finish every step (subagents, merges, saved records) and then call `loop-complete` with `outcome`, one `steps` entry per workflow step, `followUps`, and optional `notes`. When the session goes idle, Forge first waits until every loop session, subagents included, is not busy or retrying and no prompt is queued in the session inbox, then applies the pending record; a session that stays busy is left to the watchdog's stall handling. An assistant error skips that wait: it applies any pending record and completes best-effort. Without a record it nudges up to 3 times, then completes best-effort; a post-action nudge that cannot be sent goes through the normal prompt-error handling rather than completing.
+- **Completion record:** The prompt requires the agent to finish every step (subagents, merges, saved records) and then call `loop-complete` with `outcome`, one `steps` entry per workflow step, `followUps`, and optional `notes`. When the session goes idle, Forge first waits until every loop session, subagents included, is not busy or retrying and no prompt is queued in the session inbox, then applies the pending record; a session that stays busy is left to the watchdog's stall handling. A non-provider assistant error skips that wait: it applies any pending record and completes best-effort; a provider refusal waits for model fallback instead. Without a record it nudges up to 3 times, then completes best-effort; a post-action nudge that cannot be sent goes through the normal prompt-error handling rather than completing.
 - An applied record completes the loop normally, including one recorded in response to a nudge.
 - An aborted post-action session with a pending record processes that record; without one, the loop completes with no report.
 - If the post-action session fails to create, the loop completes as `completed` without retrying, and no record is applied.
@@ -386,9 +388,9 @@ Cancellation:
 
 | Error Type | Behavior |
 |------------|----------|
-| Provider limit | In a lead or review session, advances to the next model in the auditor fallback chain and resends the full phase prompt; a configured post-action model falls back to the auditor model chain; terminates with `terminationReason: 'provider_limit'` when no fallback remains |
-| Model error | Counts toward the error budget and retries; 3 consecutive errors terminate with `terminationReason: 'error_max_retries'` |
-| Missing handoff | Loop terminates with `terminationReason: 'handoff_missing'` after 3 turns without a handoff |
+| Provider limit | Never ends a loop or stops a session. The OpenCode `retry` hook or the runtime moves the session to the next model in its chain (leads and the reviewer use the auditor chain, a `minion` child uses the execution chain, post-action uses its configured model then the auditor chain) and waits when every model has refused: 60 s, doubling to at most 5 minutes, then restarts at the first model. Usage limits, authentication failures, and 401/402/403 switch at once; other provider errors switch on the third attempt or when OpenCode stops retrying. Context overflow never switches models. |
+| Model error | Counts toward the error budget and retries; after 3 consecutive errors immediate retries stop and the watchdog's recovery tries again, with only genuine inactivity able to end the loop as `stall_timeout` |
+| Missing handoff | Loop terminates with `terminationReason: 'handoff_missing'` after 3 turns without a handoff or real tool work, once no loop session is busy |
 | Stall timeout | Loop terminates with `terminationReason: 'stall_timeout'` after the configured consecutive stall limit |
 
 ## Model Configuration

@@ -386,7 +386,7 @@ describe('loop pause and resume', () => {
       expect(params.parts[0]!.text).toBe(loopService.buildReviewPrompt(state))
     })
 
-    test('returns failed when the resume prompt fails and the loop ends', async () => {
+    test('keeps the loop running when the resume prompt fails', async () => {
       const { client } = createFakeForgeClient({
         session: {
           messages: async () => [
@@ -404,8 +404,9 @@ describe('loop pause and resume', () => {
 
       const outcome = await loop.resume(state.loopName)
 
-      expect(outcome.kind).toBe('failed')
-      expect(loopService.getActiveState(state.loopName)).toBeNull()
+      expect(outcome.kind).toBe('resumed')
+      expect(loopService.getActiveState(state.loopName)?.status).toBe('running')
+      await loop.cancel(state.loopName)
     })
 
     test('returns failed and restores the paused status when sending the resume prompt throws unexpectedly', async () => {

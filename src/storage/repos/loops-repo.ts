@@ -22,7 +22,7 @@ import {
 
 const loopStatusSchema = z.enum(LOOP_STATUSES)
 const loopPhaseSchema = z.enum(['coding', 'auditing', 'post_action'])
-const auditorFallbackModelsSchema = z.array(
+const fallbackModelsSchema = z.array(
   z.union([z.string(), z.object({ model: z.string(), variant: z.string().optional() })]),
 )
 
@@ -57,6 +57,8 @@ const loopRowSchema = z.object({
   auditor_variant: z.string().nullable(),
   auditor_fallback_index: z.number(),
   auditor_fallback_models: z.string().nullable(),
+  execution_fallback_index: z.number(),
+  execution_fallback_models: z.string().nullable(),
   sandbox_settings: z.string().nullable(),
   base_commit: z.string().nullable(),
   standby_session_id: z.string().nullable(),
@@ -107,6 +109,7 @@ const loopHandoffRowsSchema = z.array(loopHandoffRowSchema)
 
 const errorCountRowSchema = z.object({ error_count: z.number() })
 const auditorFallbackIndexRowSchema = z.object({ auditor_fallback_index: z.number() })
+const executionFallbackIndexRowSchema = z.object({ execution_fallback_index: z.number() })
 
 export interface LoopRow {
   projectId: string
@@ -135,6 +138,8 @@ export interface LoopRow {
   hostSessionId: string | null
   auditorFallbackIndex?: number
   auditorFallbackModels?: Array<string | AuditorFallbackModel> | null
+  executionFallbackIndex?: number
+  executionFallbackModels?: Array<string | AuditorFallbackModel> | null
   currentSectionIndex: number
   totalSections: number
   executionVariant: string | null
@@ -185,6 +190,8 @@ export interface LoopsRepo {
   resetError(projectId: string, loopName: string): void
   advanceAuditorFallbackIndex(projectId: string, loopName: string, fromIndex: number, toIndex: number): number | null
   resetAuditorFallbackIndex(projectId: string, loopName: string): boolean
+  advanceExecutionFallbackIndex(projectId: string, loopName: string, fromIndex: number, toIndex: number): number | null
+  resetExecutionFallbackIndex(projectId: string, loopName: string): boolean
   setCurrentSessionId(projectId: string, loopName: string, sessionId: string): void
   setFirstPromptSentAt(projectId: string, loopName: string, at: number): void
   setWorkspaceId(projectId: string, loopName: string, workspaceId: string): void
@@ -226,6 +233,7 @@ export interface LoopsRepo {
       auditorModel: string | null
       auditorVariant?: string | null
       auditorFallbackModels?: Array<string | AuditorFallbackModel> | null
+      executionFallbackModels?: Array<string | AuditorFallbackModel> | null
       executionModel?: string | null
       executionVariant?: string | null
       sandboxSettings?: LoopSandboxSettings | null
@@ -293,7 +301,9 @@ function mapRow(row: z.infer<typeof loopRowSchema>): LoopRow {
     executionVariant: row.execution_variant,
     auditorVariant: row.auditor_variant,
     auditorFallbackIndex: row.auditor_fallback_index ?? 0,
-    auditorFallbackModels: parseAuditorFallbackModels(row.auditor_fallback_models),
+    auditorFallbackModels: parseFallbackModels(row.auditor_fallback_models),
+    executionFallbackIndex: row.execution_fallback_index ?? 0,
+    executionFallbackModels: parseFallbackModels(row.execution_fallback_models),
     sandboxSettings: parseSandboxSettings(row.sandbox_settings),
     baseCommit: row.base_commit,
     standbySessionId: row.standby_session_id,
@@ -321,17 +331,17 @@ function serializeSandboxSettings(settings: LoopSandboxSettings | null | undefin
   return settings ? JSON.stringify(settings) : null
 }
 
-function parseAuditorFallbackModels(value: string | null): Array<string | AuditorFallbackModel> | null {
+function parseFallbackModels(value: string | null): Array<string | AuditorFallbackModel> | null {
   if (value === null) return null
   try {
-    const parsed = auditorFallbackModelsSchema.safeParse(JSON.parse(value))
+    const parsed = fallbackModelsSchema.safeParse(JSON.parse(value))
     return parsed.success ? parsed.data : null
   } catch {
     return null
   }
 }
 
-function serializeAuditorFallbackModels(models: Array<string | AuditorFallbackModel> | null | undefined): string | null {
+function serializeFallbackModels(models: Array<string | AuditorFallbackModel> | null | undefined): string | null {
   return models != null ? JSON.stringify(models) : null
 }
 
@@ -343,7 +353,8 @@ const LOOP_COLUMNS = `project_id, loop_name, status, current_session_id, worktre
   current_section_index, total_sections,
   execution_variant, auditor_variant, auditor_fallback_index, sandbox_settings, base_commit,
   standby_session_id, execution_agent, auditor_agent, post_action_agent, post_action_model,
-  post_action_variant, request_key, first_prompt_sent_at, start_owner, auditor_fallback_models`
+  post_action_variant, request_key, first_prompt_sent_at, start_owner, auditor_fallback_models,
+  execution_fallback_index, execution_fallback_models`
 
 const LOOP_COLUMN_PLACEHOLDERS = LOOP_COLUMNS.split(',').map(() => '?').join(', ')
 
@@ -533,6 +544,17 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
     WHERE project_id = ? AND loop_name = ? AND status = 'running' AND auditor_fallback_index != 0
   `)
 
+  const advanceExecutionFallbackIndexStmt = db.prepare(`
+    UPDATE loops SET execution_fallback_index = ?
+    WHERE project_id = ? AND loop_name = ? AND status = 'running' AND execution_fallback_index = ?
+    RETURNING execution_fallback_index
+  `)
+
+  const resetExecutionFallbackIndexStmt = db.prepare(`
+    UPDATE loops SET execution_fallback_index = 0
+    WHERE project_id = ? AND loop_name = ? AND status = 'running' AND execution_fallback_index != 0
+  `)
+
   const setCurrentSessionIdStmt = db.prepare(`
     UPDATE loops SET current_session_id = ?
     WHERE project_id = ? AND loop_name = ?
@@ -614,6 +636,7 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
       error_count = 0,
       model_failed = 0,
       auditor_fallback_index = 0,
+      execution_fallback_index = 0,
       standby_session_id = NULL,
       first_prompt_sent_at = NULL,
       start_owner = ?,
@@ -626,6 +649,7 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
       execution_variant = CASE WHEN ? = 1 THEN ? ELSE execution_variant END,
       sandbox_settings = CASE WHEN ? = 1 THEN ? ELSE sandbox_settings END,
       auditor_fallback_models = CASE WHEN ? = 1 THEN ? ELSE auditor_fallback_models END,
+      execution_fallback_models = CASE WHEN ? = 1 THEN ? ELSE execution_fallback_models END,
       execution_agent = CASE WHEN ? = 1 THEN ? ELSE execution_agent END,
       auditor_agent = CASE WHEN ? = 1 THEN ? ELSE auditor_agent END,
       post_action_agent = CASE WHEN ? = 1 THEN ? ELSE post_action_agent END,
@@ -662,7 +686,8 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
       sandbox_settings = ?, base_commit = ?, standby_session_id = ?,
       execution_agent = ?, auditor_agent = ?, post_action_agent = ?, post_action_model = ?,
       post_action_variant = ?, request_key = ?, first_prompt_sent_at = COALESCE(?, first_prompt_sent_at), start_owner = ?,
-      auditor_fallback_models = ?
+      auditor_fallback_models = ?,
+      execution_fallback_index = ?, execution_fallback_models = ?
     WHERE project_id = ? AND loop_name = ?
   `)
 
@@ -756,7 +781,9 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
       row.requestKey ?? null,
       row.firstPromptSentAt ?? null,
       row.startOwner ?? null,
-      serializeAuditorFallbackModels(row.auditorFallbackModels),
+      serializeFallbackModels(row.auditorFallbackModels),
+      row.executionFallbackIndex ?? 0,
+      serializeFallbackModels(row.executionFallbackModels),
     ]
   }
 
@@ -876,6 +903,16 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
       return changes > 0
     },
 
+    advanceExecutionFallbackIndex(projectId: string, loopName: string, fromIndex: number, toIndex: number): number | null {
+      const result = executionFallbackIndexRowSchema.nullish().parse(advanceExecutionFallbackIndexStmt.get(toIndex, projectId, loopName, fromIndex))
+      return result?.execution_fallback_index ?? null
+    },
+
+    resetExecutionFallbackIndex(projectId: string, loopName: string): boolean {
+      const changes = statementChanges(resetExecutionFallbackIndexStmt.run(projectId, loopName))
+      return changes > 0
+    },
+
     setCurrentSessionId(projectId: string, loopName: string, sessionId: string): void {
       setCurrentSessionIdStmt.run(sessionId, projectId, loopName)
     },
@@ -950,6 +987,7 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
         const setsExecutionVariant = opts.executionVariant !== undefined ? 1 : 0
         const setsSandboxSettings = opts.sandboxSettings !== undefined ? 1 : 0
         const setsAuditorFallbackModels = opts.auditorFallbackModels !== undefined ? 1 : 0
+        const setsExecutionFallbackModels = opts.executionFallbackModels !== undefined ? 1 : 0
         const setsExecutionAgent = opts.executionAgent !== undefined ? 1 : 0
         const setsAuditorAgent = opts.auditorAgent !== undefined ? 1 : 0
         const setsPostActionAgent = opts.postActionAgent !== undefined ? 1 : 0
@@ -974,7 +1012,9 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
           setsSandboxSettings,
           setsSandboxSettings ? serializeSandboxSettings(opts.sandboxSettings) : null,
           setsAuditorFallbackModels,
-          setsAuditorFallbackModels ? serializeAuditorFallbackModels(opts.auditorFallbackModels) : null,
+          setsAuditorFallbackModels ? serializeFallbackModels(opts.auditorFallbackModels) : null,
+          setsExecutionFallbackModels,
+          setsExecutionFallbackModels ? serializeFallbackModels(opts.executionFallbackModels) : null,
           setsExecutionAgent,
           setsExecutionAgent ? (opts.executionAgent ?? null) : null,
           setsAuditorAgent,

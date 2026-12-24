@@ -246,7 +246,7 @@ describe('Runtime transition logging', () => {
   })
 
   describe('Bug 5: audit-error recovery row precedes any prompt-failure terminate row', () => {
-    test('audit-error branch with a provider-limit prompt failure logs the recovery row before the terminate row', async () => {
+    test('audit-error branch with a provider-limit prompt failure keeps the recovery row and does not terminate', async () => {
       const state = makeLoopState({
         ...STATE_DEFAULTS,
         loopName,
@@ -259,18 +259,12 @@ describe('Runtime transition logging', () => {
       const loopInstance = buildLoop({
         clientTweaks: {
           session: {
-            // Assistant message carries a non-provider error so
-            // detectAndHandleAssistantError returns assistantErrorDetected=true.
             messages: async () => [
               {
                 info: { role: 'assistant', finish: 'stop', error: { name: 'RuntimeError', data: { message: 'boom while auditing' } } },
                 parts: [{ type: 'text', text: 'partial audit' }],
               },
             ],
-            // The recovery continuation prompt's send fails as a provider auth
-            // error — classifyProviderLimit returns non-null and handlePromptError
-            // terminates immediately. We assert the rotate row precedes the
-            // terminate row chronologically (by id).
             promptAsync: async () => {
               const err = new Error('auth refused')
               err.name = 'ProviderAuthError'
@@ -284,20 +278,16 @@ describe('Runtime transition logging', () => {
       await tickIdle(loopInstance, 'audit-sess')
 
       const rows = getRows()
-      // The recovery transition row is recorded inside rotateAndSendContinuation
-      // AFTER replaceSession (the phase commit) and BEFORE the prompt send,
-      // so a prompt-send failure that terminates does not reverse chronology.
-      expect(rows).toHaveLength(2)
+      expect(rows).toHaveLength(1)
       expect(rows[0].eventType).toBe('audit-error')
       expect(rows[0].transitionKind).toBe('error-recovery')
       expect(rows[0].fromPhase).toBe('auditing')
       expect(rows[0].toPhase).toBe('auditing')
-      expect(rows[1].eventType).toBe('provider_limit')
-      expect(rows[1].transitionKind).toBe('terminate')
-      expect(rows[1].fromPhase).toBe('auditing')
-      expect(rows[1].toPhase).toBeNull()
-      // Strict id ordering: recovery row was inserted before the terminate row.
-      expect(rows[0].id).toBeLessThan(rows[1].id)
+      const afterState = loopInstance.service.getActiveState(loopName)!
+      expect(afterState).not.toBeNull()
+      expect(afterState.active).toBe(true)
+      expect(afterState.phase).toBe('auditing')
+      expect(afterState.terminationReason).toBeUndefined()
     })
   })
 
@@ -408,12 +398,8 @@ describe('Runtime transition logging', () => {
     })
   })
 
-  describe('Bug 8: terminateLoop records the authoritative phase on provider-limit', () => {
-    test('persisted audit error with usage-limit terminates with fromPhase=auditing', async () => {
-      // A loop in auditing whose assistant message carries a provider-limit
-      // error signal must terminate with fromPhase=auditing. This guards the
-      // defensive fix in terminateLoop that adopts the authoritative
-      // under-admission-guard state rather than the caller's snapshot.
+  describe('Bug 8: persisted provider-limit errors do not terminate the loop', () => {
+    test('persisted audit error with usage-limit keeps the loop active in auditing with no terminal row', async () => {
       const state = makeLoopState({
         ...STATE_DEFAULTS,
         loopName,
@@ -447,20 +433,14 @@ describe('Runtime transition logging', () => {
 
       await tickIdle(loopInstance, 'audit-sess')
 
-      const afterState = loopInstance.service.getAnyState(loopName)!
+      const afterState = loopInstance.service.getActiveState(loopName)!
       expect(afterState).not.toBeNull()
-      expect(afterState.active).toBe(false)
-      expect(afterState.status).toBe('errored')
-      expect(afterState.terminationReason).toContain('provider_limit:')
+      expect(afterState.active).toBe(true)
+      expect(afterState.phase).toBe('auditing')
+      expect(afterState.terminationReason).toBeUndefined()
 
       const rows = getRows()
-      expect(rows).toHaveLength(1)
-      expect(rows[0].transitionKind).toBe('terminate')
-      expect(rows[0].eventType).toBe('provider_limit')
-      expect(rows[0].fromPhase).toBe('auditing')
-      expect(rows[0].toPhase).toBeNull()
-      expect(rows[0].status).toBe('errored')
-      expect(rows[0].iteration).toBe(2)
+      expect(rows).toHaveLength(0)
     })
   })
 
@@ -907,28 +887,22 @@ describe('Runtime transition logging', () => {
       await terminateAllPromise
 
       const rows = getRows()
-      // Exactly two rows: the audit-error → coding recovery row (recorded
-      // during the tick under the tick's lock), plus the terminal
-      // error_max_retries row (recorded by the retry body's exhausted
-      // termination, serialized under the retry's lock). No duplicate
-      // shutdown row from terminateAll (it observed inactive state under its
-      // queued lock body).
       expect(rows).toHaveLength(2)
       expect(rows[0].eventType).toBe('audit-error')
       expect(rows[0].transitionKind).toBe('error-recovery')
       expect(rows[0].fromPhase).toBe('auditing')
       expect(rows[0].toPhase).toBe('auditing')
-      expect(rows[1].eventType).toBe('error_max_retries')
+      expect(rows[1].eventType).toBe('shutdown')
       expect(rows[1].transitionKind).toBe('terminate')
       expect(rows[1].fromPhase).toBe('auditing')
       expect(rows[1].toPhase).toBeNull()
-      expect(rows[1].status).toBe('errored')
+      expect(rows[1].status).toBe('cancelled')
       expect(rows[0].id).toBeLessThan(rows[1].id)
 
       const persisted = loopInstance.service.getAnyState(loopName)!
       expect(persisted.active).toBe(false)
       expect(persisted.phase).toBe('auditing')
-      expect(persisted.status).toBe('errored')
+      expect(persisted.status).toBe('cancelled')
       expect(rows[1].fromPhase).toBe(persisted.phase)
     })
   })
