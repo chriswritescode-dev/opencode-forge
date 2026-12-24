@@ -303,14 +303,20 @@ export type LoopCheckRunResult =
   | { ok: true; text: string; check: LoopCheckRow; reportError?: string }
   | { ok: false; error: string }
 
-const COMMAND_PREFIX = /^(?:(?:!|if|then|elif|else|while|until|do|time|exec|command|env|nohup|sudo|[A-Za-z_]\w*=\S*)\s+)+/
+const COMMAND_WRAPPER = /^(?:!|if|then|elif|else|while|until|do|time|timeout|nice|exec|command|env|nohup|sudo|xargs|[A-Za-z_]\w*=.*)$/
+
+function denyCandidates(segment: string): string[] {
+  const tokens = segment.split(/\s+/)
+  return COMMAND_WRAPPER.test(tokens[0]) ? tokens.map((_, index) => tokens.slice(index).join(' ')) : [segment]
+}
 
 function findDenyMatch(command: string, denyRules: readonly AutoApproveDenyRule[]) {
   if (denyRules.length === 0) return undefined
   const segments = command
     .split(/[;|&\n(){}`]/)
-    .map((segment) => segment.trim().replace(COMMAND_PREFIX, ''))
+    .map((segment) => segment.trim())
     .filter((segment) => segment.length > 0)
+    .flatMap(denyCandidates)
   const resources = [command, ...segments]
   for (const action of SHELL_DENY_ACTIONS) {
     const match = findLastMatchingDenyRule(action, resources, denyRules)

@@ -500,6 +500,9 @@ describe('runLoopCheck unsandboxed', () => {
     'echo $(rm -rf build)',
     'if true; then rm -rf build; fi',
     'for d in a b; do rm -rf $d; done',
+    'env -i rm -rf build',
+    'sudo -u root FORCE=1 rm -rf build',
+    'timeout 5 rm -rf build',
   ])('refuses the denied command in %s', async (command) => {
     const worktreeDir = createRepo()
     const { repo, projectId, loopName, baseDeps, input } = setupRun(worktreeDir)
