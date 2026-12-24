@@ -286,11 +286,11 @@ describe('tool call runShell', () => {
   }
 
   test('runs the OpenCode shell tool with pipefail, waiting for the exit code', async () => {
-    const execute = vi.fn(async () => ({ output: { exitCode: 3, output: 'boom', truncated: false } }))
+    const execute = vi.fn(async () => ({ output: { exitCode: 3, output: 'boom' } }))
 
     expect(await runShell(execute)).toEqual({ exitCode: 3, output: 'boom' })
     expect(execute).toHaveBeenCalledWith(
-      { command: 'set -o pipefail\nfalse | cat', workdir: '/project-a/pkg', timeout: 50 },
+      { command: 'set -o pipefail || exit 2\nfalse | cat', workdir: '/project-a/pkg', timeout: 50 },
       expect.objectContaining({ sessionID: 'ses_a', id: 'call_v2', codemode: true }),
     )
   })
@@ -300,7 +300,7 @@ describe('tool call runShell', () => {
     try {
       const fullOutputPath = join(dir, 'out')
       writeFileSync(fullOutputPath, 'everything')
-      expect(await runShell(async () => ({ output: { exitCode: 0, output: 'part', truncated: true, fullOutputPath } })))
+      expect(await runShell(async () => ({ output: { exitCode: 0, output: 'part', fullOutputPath } })))
         .toEqual({ exitCode: 0, output: 'everything' })
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -308,16 +308,22 @@ describe('tool call runShell', () => {
   })
 
   test('never reports a command ended by a signal as passed', async () => {
-    expect(await runShell(async () => ({ output: { exitCode: null, signal: 'SIGKILL', output: '', truncated: false } })))
+    expect(await runShell(async () => ({ output: { exitCode: null, signal: 'SIGKILL', output: '' } })))
       .toEqual({ exitCode: 137, output: '' })
   })
 
-  test('reports a timeout as exit 124 and rethrows a refusal', async () => {
-    const timedOut = async () => {
+  test('reports a stopped or backgrounded command as timed out', async () => {
+    const message = '`sleep 9` was stopped at its 0.05-second timeout. If it needs longer, pass a larger timeout.'
+    expect(await runShell(async () => { throw new Error(message) })).toEqual({ exitCode: 124, output: message })
+    expect(await runShell(async () => ({ output: { exitCode: null, output: 'moved to the background', shellID: 'sh_1' } })))
+      .toEqual({ exitCode: 124, output: 'moved to the background' })
+  })
+
+  test('rethrows a refusal that arrives after the timeout', async () => {
+    const refuse = async () => {
       await new Promise((resolve) => setTimeout(resolve, 60))
-      throw new Error('Command timed out')
+      throw new Error('Permission denied: shell')
     }
-    expect(await runShell(timedOut)).toEqual({ exitCode: 124, output: 'Command timed out' })
-    await expect(runShell(async () => { throw new Error('Permission denied') })).rejects.toThrow('Permission denied')
+    await expect(runShell(refuse)).rejects.toThrow('Permission denied: shell')
   })
 })

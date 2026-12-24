@@ -194,7 +194,7 @@ Arguments:
 | `cwd` | Working directory relative to the worktree root (default `.`). |
 | `timeout` | Timeout in milliseconds; default 600000, maximum 1800000. |
 
-The command runs in the session's shell (bash inside a sandbox) after `set -o pipefail`, with stdout and stderr combined. The result supports the coder handoff in `loop-handoff`, which compares each claimed command and `cwd` with the latest recorded run and the current worktree state. When the latest recorded run of the same command and `cwd` passed on exactly the current worktree state, whichever loop session ran it, `loop-check` returns that result without running the command again; a failed command always runs again.
+The command runs in the session's shell (bash inside a sandbox) after `set -o pipefail` (a shell without that option fails the check), with stdout and stderr combined. The result supports the coder handoff in `loop-handoff`, which compares each claimed command and `cwd` with the latest recorded run and the current worktree state. When the latest recorded run of the same command and `cwd` passed on exactly the current worktree state, whichever loop session ran it, `loop-check` returns that result without running the command again; a failed command always runs again.
 
 ## Loop Handoff Tools
 
