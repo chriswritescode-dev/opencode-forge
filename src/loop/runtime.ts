@@ -1359,6 +1359,10 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     const state = loopService.getActiveState(loopName)
     if (!state?.active || !usesAuditorModel(state.phase)) return { handled: false, error: new Error(limitReason) }
     if (opts?.eventSessionId && opts.eventSessionId !== state.sessionId) return { handled: false, error: new Error(limitReason) }
+    if (providerWaitLoops.has(loopName)) {
+      logger.log(`Loop: provider wait already pending for ${loopName} (${limitReason}), keeping it`)
+      return { handled: true }
+    }
 
     if (opts?.eventType === 'error' || opts?.eventType === 'status') {
       if (coalescedLimitSessions.get(loopName) === state.sessionId) {
@@ -2897,13 +2901,14 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       }
 
       if (inputKey) refusalState.refused.add(inputKey)
-      const allRefused = chain.every((entry) => refusalState.refused.has(modelKey(entry.model) ?? 'default'))
+      const firstIndex = currentIndex === 0 ? 0 : Math.max(chain.findIndex((entry) => entry.model !== undefined), 0)
+      const allRefused = chain.slice(firstIndex).every((entry) => refusalState.refused.has(modelKey(entry.model) ?? 'default'))
       const reason = limitReason ?? `provider unavailable (${String(statusCode ?? 'unknown')})`
 
       if (allRefused) {
         const delayMs = takeProviderWaitDelay(loopName, kind)
-        if (currentIndex !== 0) {
-          const committed = advanceRetryChainIndex(loopName, kind, currentIndex, 0)
+        if (currentIndex !== firstIndex) {
+          const committed = advanceRetryChainIndex(loopName, kind, currentIndex, firstIndex)
           if (committed === null) {
             const fresh = loopService.getActiveState(loopName)
             if (!fresh?.active) return null
@@ -2912,12 +2917,12 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
             return { model: freshChoice?.model, variant: freshChoice?.variant, delayMs }
           }
         }
-        const targetChoice = chain[0]
+        const targetChoice = chain[firstIndex]
         logger.log(`Loop: all ${kind} models refused for ${loopName} (${reason}); waiting ${delayMs}ms before retrying ${modelKey(targetChoice?.model) ?? 'the default model'}`)
         return { model: targetChoice?.model, variant: targetChoice?.variant, delayMs }
       }
 
-      const nextIndex = currentIndex + 1 < chain.length ? currentIndex + 1 : 0
+      const nextIndex = currentIndex + 1 < chain.length ? currentIndex + 1 : firstIndex
       if (nextIndex === currentIndex) {
         return { model: currentChoice?.model, variant: currentChoice?.variant, delayMs: 0 }
       }

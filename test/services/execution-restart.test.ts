@@ -2226,7 +2226,7 @@ describe('handleLoopRestart restartability rules', () => {
     }, { lastAuditResult: null })
   }
 
-  async function createMockService(opts?: { sandboxManager?: unknown; terminate?: (name: string, reason: any) => Promise<boolean>; config?: Record<string, any>; runExclusive?: (name: string, fn: () => Promise<any>) => Promise<any>; recordFirstPromptSent?: (name: string) => void }) {
+  async function createMockService(opts?: { sandboxManager?: unknown; terminate?: (name: string, reason: any) => Promise<boolean>; handleAuditorProviderLimit?: (name: string, reason: string) => Promise<boolean>; config?: Record<string, any>; runExclusive?: (name: string, fn: () => Promise<any>) => Promise<any>; recordFirstPromptSent?: (name: string) => void }) {
     const noopFn = () => {}
     const mockLoopService = mockLoopServiceFor(loopService, {
       recordFirstPromptSent: opts?.recordFirstPromptSent ?? noopFn,
@@ -2276,6 +2276,7 @@ describe('handleLoopRestart restartability rules', () => {
         loop: {
           service: mockLoopService as LoopService,
           terminate: opts?.terminate ?? defaultTerminate,
+          ...(opts?.handleAuditorProviderLimit ? { handleAuditorProviderLimit: opts.handleAuditorProviderLimit } : {}),
         },
         loopHandler: opts?.runExclusive ? { runExclusive: opts.runExclusive } : undefined,
         sandboxManager: opts?.sandboxManager as any,
@@ -2932,7 +2933,7 @@ describe('handleLoopRestart restartability rules', () => {
     expect(newState).toBeNull()
   })
 
-  test('restart prompt failure with provider limit terminates loop instead of rolling back', async () => {
+  test('restart prompt refused by the provider keeps the loop running and hands it to model fallback outside the lock', async () => {
     const loopName = 'provider-limit-restart-loop'
     insertLoop({
       loopName,
@@ -2941,19 +2942,23 @@ describe('handleLoopRestart restartability rules', () => {
       phase: 'coding',
     })
 
-    const terminateSpy = vi.fn(async (name: string, reason: any) => {
-      const state = loopService.getActiveState(name)
-      if (!state?.active) return false
-      loopService.terminate(name, {
-        status: 'errored',
-        reason: reason.kind === 'provider_limit' ? `provider_limit: ${reason.message}` : reason.kind,
-        completedAt: Date.now(),
-      })
+    const mutex = createNonReentrantMutex()
+    const terminateSpy = vi.fn(async () => true)
+    const recordFirstPromptSent = vi.fn()
+    const lockedDuringFallback: boolean[] = []
+    const handleAuditorProviderLimit = vi.fn(async (_name: string, _reason: string) => {
+      lockedDuringFallback.push(mutex.isLocked())
       return true
     })
-    const { service, client } = await createMockService({ terminate: terminateSpy })
-
-    // Prompt fails with a usage-limit error
+    const { service, client } = await createMockService({
+      terminate: terminateSpy,
+      handleAuditorProviderLimit,
+      recordFirstPromptSent,
+      runExclusive: async (_name: string, fn: () => Promise<any>) => {
+        await mutex.acquire()
+        try { return await fn() } finally { mutex.release() }
+      },
+    })
     ;(client.session.promptAsync as any).mockImplementation(async () => {
       throw { name: 'APIError', data: { message: 'You have reached your usage limit', statusCode: 429 } }
     })
@@ -2966,23 +2971,16 @@ describe('handleLoopRestart restartability rules', () => {
       },
     )
 
-    expect(result.ok).toBe(false)
-    if (result.ok) return
-
-    // Terminate was called with provider_limit reason
-    expect(terminateSpy).toHaveBeenCalledOnce()
-    const [terminatedName, reason] = terminateSpy.mock.calls[0]
-    expect(terminatedName).toBe(loopName)
-    expect(reason).toEqual({ kind: 'provider_limit', message: expect.stringContaining('usage limit') })
-
-    // State is errored with provider_limit reason (set by the default terminate mock)
-    const newState = loopService.getAnyState(loopName)
-    expect(newState).not.toBeNull()
-    expect(newState?.status).toBe('errored')
-    expect(newState?.terminationReason).toContain('provider_limit')
-
-    // New session was NOT rolled back (state was terminated, not reverted)
+    expect(result.ok).toBe(true)
+    expect(handleAuditorProviderLimit).toHaveBeenCalledOnce()
+    expect(handleAuditorProviderLimit).toHaveBeenCalledWith(loopName, expect.stringContaining('usage limit'))
+    expect(lockedDuringFallback).toEqual([false])
+    expect(terminateSpy).not.toHaveBeenCalled()
+    const newState = loopService.getActiveState(loopName)
+    expect(newState?.status).toBe('running')
     expect(newState?.sessionId).toBe('new-session-restart')
+    expect(recordFirstPromptSent).toHaveBeenCalledWith(loopName)
+    expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false)
   })
 
   test('restart prompt failure with non-provider-limit error still rolls back', async () => {
@@ -3199,243 +3197,6 @@ describe('handleLoopRestart restartability rules', () => {
     expect(restoredState.status).toBe('errored')
     expect(restoredState.terminationReason).toBe('restart_prompt_failed')
     expect(restoredState.phase).toBe('coding')
-  })
-
-  test('provider-limit restart records only the terminal transition row and fires terminate notify', async () => {
-    const loopName = 'provider-limit-transition-row'
-    insertLoop({
-      loopName,
-      status: 'stalled',
-      terminationReason: 'stall_timeout',
-      phase: 'auditing',
-      iteration: 2,
-      totalSections: 0,
-    })
-
-    // Use the default mock terminate (sets errored + provider_limit reason).
-    const { service, client } = await createMockService()
-    ;(client.session.promptAsync as any).mockImplementation(async () => {
-      throw { name: 'APIError', data: { message: 'You have reached your usage limit', statusCode: 429 } }
-    })
-
-    const result = await service.dispatch(
-      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
-      { type: 'loop.restart' as const, selector: { kind: 'exact' as const, name: loopName } },
-    )
-
-    expect(result.ok).toBe(false)
-    if (result.ok) return
-
-    // Provider-limit branch routes through deps.loop.terminate (the runtime
-    // helper) — that path emits the terminate notify via the spy'd mock
-    // defaultTerminate. No rollback rows: the limit branch returns before the
-    // generic rollback path.
-    const terminateNotify = notifySpy.mock.calls.find(
-      (c: any[]) => c[0] === 'terminate' && c[1] === loopName,
-    )
-    expect(terminateNotify).toBeDefined()
-  })
-
-  test('provider-limit termination runs outside the runExclusive lock (non-reentrant deadlock regression)', async () => {
-    // Regression guard: the buggy implementation called `deps.loop.terminate`
-    // inside the runExclusive callback. `deps.loop.terminate` ->
-    // `terminateLoopByName` -> `withStateLock` is non-reentrant, so while the
-    // runExclusive callback still held the per-loop state lock, the inner
-    // lock acquisition would block forever and the restart request would hang.
-    // The fix defers termination to AFTER runExclusive releases the lock.
-    //
-    // We emulate the runtime's per-loop non-reentrant mutex here and route both
-    // `runExclusive` and `deps.loop.terminate` through it. With the regression
-    // present, the inner terminate's acquire() would never resolve and the
-    // Promise.race would reject with the deadlock sentinel. With the fix, the
-    // callback returns the provider-limit outcome WITHOUT calling terminate; the
-    // outer flow performs the canonical termination after the lock is released.
-    const loopName = 'provider-limit-deadlock-regression'
-    insertLoop({
-      loopName,
-      status: 'stalled',
-      terminationReason: 'stall_timeout',
-      phase: 'coding',
-      iteration: 2,
-      totalSections: 0,
-    })
-
-    const mutex = createNonReentrantMutex()
-    let terminateAttemptedInsideLock = false
-    let terminateCalls = 0
-    let lastTerminateArgs: { name: string; reason: any } | null = null
-    const terminateSpy = async (name: string, reason: any) => {
-      terminateCalls++
-      lastTerminateArgs = { name, reason }
-      // Emulate runtime.terminate -> terminateLoopByName -> terminateLoop ->
-      // withStateLock by attempting to acquire the SAME per-loop mutex. If
-      // runExclusive still holds it (regression), this await never resolves.
-      if (mutex.isLocked()) terminateAttemptedInsideLock = true
-      await mutex.acquire()
-      try {
-        const state = loopService.getActiveState(name)
-        if (!state?.active) return false
-        const status = 'errored' as const
-        const reasonText = reason.kind === 'provider_limit' ? `provider_limit: ${reason.message}` : reason.kind
-        // Mirror runtime.terminateLoop: record the terminal transition row
-        // inside the admission guard, then persist the cancellation.
-        loopService.recordTransition(name, {
-          eventType: reason.kind,
-          transitionKind: 'terminate',
-          fromPhase: state.phase,
-          toPhase: null,
-          status,
-          reason: reasonText,
-          iteration: state.iteration ?? 0,
-          sectionIndex: state.totalSections > 0 ? (state.currentSectionIndex ?? 0) : null,
-        })
-        loopService.terminate(name, {
-          status,
-          reason: reasonText,
-          completedAt: Date.now(),
-        })
-      } finally {
-        mutex.release()
-      }
-      return true
-    }
-
-    const noopFn = () => {}
-    const mockLoopService = mockLoopServiceFor(loopService)
-
-    const { client } = createFakeForgeClient({
-      session: {
-        create: async () => ({ id: 'new-session-restart' }),
-        get: async () => ({}),
-        promptAsync: async () => {
-          throw { name: 'APIError', data: { message: 'You have reached your usage limit', statusCode: 429 } }
-        },
-        abort: async () => {},
-        delete: async () => {},
-        messages: async () => [],
-        status: async () => ({}),
-      },
-      workspace: {
-        create: async () => ({ id: 'ws-new', directory: '/tmp', branch: 'main' }),
-        list: async () => [],
-        remove: async () => {},
-        warp: async () => {},
-      },
-      toast: async () => {},
-    })
-
-    const { createForgeExecutionService } = await import('../../src/services/execution')
-    const service = createForgeExecutionService(
-      buildExecutionDeps(db, {
-        client,
-        loop: { service: mockLoopService as LoopService, terminate: terminateSpy },
-        loopHandler: {
-          runExclusive: async <T>(_name: string, fn: () => Promise<T>): Promise<T> => {
-            await mutex.acquire()
-            try { return await fn() } finally { mutex.release() }
-          },
-        },
-      }).deps,
-    )
-
-    // Race the dispatch against a deadlock sentinel. With the regression, the
-    // inner terminate await would block forever and the race rejects. With the
-    // fix, the dispatch completes well within the timeout.
-    const result = await Promise.race([
-      service.dispatch(
-        { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
-        { type: 'loop.restart' as const, selector: { kind: 'exact' as const, name: loopName } },
-      ),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('provider-limit restart deadlocked')), 2000)),
-    ]) as any
-
-    expect(result.ok).toBe(false)
-
-    // Termination ran exactly once — outside the runExclusive lock.
-    expect(terminateCalls).toBe(1)
-    expect(terminateAttemptedInsideLock).toBe(false)
-    expect((lastTerminateArgs as any)?.name).toBe(loopName)
-    expect((lastTerminateArgs as any)?.reason).toEqual({ kind: 'provider_limit', message: expect.stringContaining('usage limit') })
-
-    // Persisted state: errored + provider_limit reason.
-    const newState = loopService.getAnyState(loopName)
-    expect(newState).not.toBeNull()
-    expect(newState?.active).toBe(false)
-    expect(newState?.status).toBe('errored')
-    expect(newState?.terminationReason).toContain('provider_limit')
-
-    // Exactly one terminal transition row (provider_limit), and no rollback
-    // rows — the provider-limit branch returns before the generic rollback.
-    const rows = loopTransitionsRepo.listForLoop(PROJECT_ID, loopName)
-    expect(rows.filter((r) => r.transitionKind === 'terminate')).toHaveLength(1)
-    const termRow = rows.find((r) => r.transitionKind === 'terminate')!
-    expect(termRow.eventType).toBe('provider_limit')
-    expect(termRow.fromPhase).toBe('coding')
-    expect(termRow.toPhase).toBeNull()
-    expect(termRow.status).toBe('errored')
-    expect(termRow.reason).toContain('provider_limit')
-    expect(rows.filter((r) => r.transitionKind === 'rollback')).toHaveLength(0)
-  })
-
-  test('a provider-limit restart keeps its start in flight past runExclusive so a reconcile cannot mark it start-interrupted', async () => {
-    const loopName = 'provider-limit-in-flight-window'
-    insertLoop({
-      loopName,
-      status: 'stalled',
-      terminationReason: 'stall_timeout',
-      phase: 'coding',
-      iteration: 2,
-      totalSections: 0,
-    })
-
-    const inFlightAfterLockRelease: boolean[] = []
-    const inFlightDuringTerminate: boolean[] = []
-    const reconcileTerminations: string[] = []
-
-    const terminate = async (name: string, reason: any) => {
-      inFlightDuringTerminate.push(isStartInFlight(PROJECT_ID, name))
-      const state = loopService.getActiveState(name)
-      if (!state?.active) return false
-      loopService.terminate(name, {
-        status: 'errored',
-        reason: reason.kind === 'provider_limit' ? `provider_limit: ${reason.message}` : reason.kind,
-        completedAt: Date.now(),
-      })
-      return true
-    }
-
-    const { service, client } = await createMockService({
-      terminate,
-      runExclusive: async (name: string, fn: () => Promise<any>) => {
-        const result = await fn()
-        const inFlight = isStartInFlight(PROJECT_ID, name)
-        inFlightAfterLockRelease.push(inFlight)
-        if (!inFlight) {
-          reconcileTerminations.push(name)
-          await terminate(name, { kind: 'start_interrupted' })
-        }
-        return result
-      },
-    })
-
-    ;(client.session.promptAsync as any).mockImplementation(async () => {
-      throw { name: 'APIError', data: { message: 'You have reached your usage limit', statusCode: 429 } }
-    })
-
-    const result = await service.dispatch(
-      { surface: 'api', projectId: PROJECT_ID, directory: '/tmp/test' },
-      { type: 'loop.restart' as const, selector: { kind: 'exact' as const, name: loopName } },
-    )
-
-    expect(result.ok).toBe(false)
-    expect(inFlightAfterLockRelease).toEqual([true])
-    expect(inFlightDuringTerminate).toEqual([true])
-    expect(reconcileTerminations).toEqual([])
-    const row = loopsRepo.get(PROJECT_ID, loopName)
-    expect(row).not.toBeNull()
-    expect(row!.status).toBe('errored')
-    expect(row!.terminationReason).toContain('provider_limit')
-    expect(isStartInFlight(PROJECT_ID, loopName)).toBe(false)
   })
 
   test('a transient first-prompt write failure keeps the restart start-in-flight until the retry persists it', async () => {

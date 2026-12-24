@@ -733,9 +733,7 @@ export async function attachLoopToSession(
             if (await deps.loop.handleAuditorProviderLimit(loopName, limitReason)) {
               deps.logger.log('attachLoopToSession: initial prompt hit provider limit, fallback model prompted')
             } else {
-              deps.logger.error('attachLoopToSession: initial prompt hit provider limit, terminating loop', promptResult.result.error)
-              await deps.loop.terminate(loopName, { kind: 'provider_limit', message: limitReason })
-              return
+              deps.logger.error('attachLoopToSession: initial prompt hit provider limit and no fallback was prompted; leaving recovery to the watchdog', promptResult.result.error)
             }
           } else {
             deps.logger.error('attachLoopToSession: failed to send prompt', promptResult.result.error)
@@ -1739,8 +1737,8 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
     type RestartOutcome =
       | { ok: true; newSessionId: string; previousSessionId: string; sandbox: boolean; bindFailed: boolean }
       | { ok: false; error: string }
-      | { ok: false; error: string; providerLimitMessage: string }
 
+    let restartLimitReason: string | null = null
     let restartStartToken: string | undefined = markStartInFlight(ctx.projectId, stoppedState.loopName)
     const outcome = await deps.loopHandler.runExclusive<RestartOutcome>(stoppedState.loopName, async () => {
       const latestState = deps.loop.service.getActiveState(stoppedState.loopName)
@@ -2114,19 +2112,10 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         await new Promise((resolve) => setTimeout(resolve, backoffMs))
       }
 
-      if (promptResult.error) {
-        const limitReason = classifyProviderLimit(extractErrorSignal(promptResult.error))
-        if (limitReason) {
-          deps.logger.error(`loop-restart: provider limit detected for ${stoppedState.loopName}: ${limitReason}, terminating`)
-          clearPromptPending(ctx.projectId, stoppedState.loopName, deps.logger)
-          deps.loop.unregisterSessionReverseIndex(effectiveSessionId)
-          return {
-            ok: false as const,
-            error: `Provider limit on restart prompt: ${limitReason}`,
-            providerLimitMessage: limitReason,
-          }
-        }
+      if (promptResult.error) restartLimitReason = classifyProviderLimit(extractErrorSignal(promptResult.error))
+      if (restartLimitReason) clearPromptPending(ctx.projectId, stoppedState.loopName, deps.logger)
 
+      if (promptResult.error && !restartLimitReason) {
         const isConcurrent = promptResult.error instanceof ConcurrentPromptError
         if (!isConcurrent) {
           clearPromptPending(ctx.projectId, stoppedState.loopName, deps.logger)
@@ -2199,11 +2188,6 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       }
 
       return { ok: true, newSessionId: effectiveSessionId, previousSessionId, sandbox: restartSandbox, bindFailed }
-    }).then(async (result) => {
-      if (!result.ok && 'providerLimitMessage' in result) {
-        await deps.loop.terminate(stoppedState.loopName, { kind: 'provider_limit', message: result.providerLimitMessage })
-      }
-      return result
     }).finally(() => {
       if (restartStartToken) clearStartInFlight(ctx.projectId, stoppedState.loopName, restartStartToken)
     })
@@ -2236,14 +2220,11 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       })
     }
 
-    if (!outcome.ok && 'providerLimitMessage' in outcome) {
-      if (restartSandbox && deps.sandboxManager) {
-        await deps.sandboxManager.stop(stoppedState.loopName).catch(() => {})
-      }
-      return fail('internal_error', 500, outcome.error)
-    }
-
     if (!outcome.ok) return fail('internal_error', 500, outcome.error)
+
+    if (restartLimitReason && !(await deps.loop.handleAuditorProviderLimit(stoppedState.loopName, restartLimitReason))) {
+      deps.logger.error(`loop-restart: restart prompt for ${stoppedState.loopName} hit a provider limit (${restartLimitReason}) and no fallback was prompted; leaving recovery to the watchdog`)
+    }
 
     return restartSucceeded(outcome.newSessionId, outcome.previousSessionId, outcome.bindFailed)
   }

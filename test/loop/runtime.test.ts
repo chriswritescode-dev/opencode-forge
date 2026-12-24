@@ -2750,6 +2750,35 @@ describe('stall handling terminates with stall timeout when configured cap is re
       }
     })
 
+    test('a duplicate provider error during the wait does not resend early', async () => {
+      vi.useFakeTimers()
+      try {
+        const { client, calls } = createFakeForgeClient()
+        const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a'] } })
+        const state = makeLoopState({ phase: 'coding', auditorFallbackIndex: 1 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession(state.sessionId, state.loopName)
+        const refuse = () => loop.tick({
+          type: 'session.error',
+          properties: {
+            sessionID: state.sessionId,
+            error: { name: 'APIError', data: { message: 'forbidden', statusCode: 403 } },
+          },
+        })
+        const prompts = () => calls.filter(c => c.method === 'session.promptAsync')
+
+        await refuse()
+        await refuse()
+        expect(prompts()).toHaveLength(0)
+
+        await vi.advanceTimersByTimeAsync(60_500)
+        expect(prompts()).toHaveLength(1)
+        expect(prompts()[0].params).toMatchObject({ model: { providerID: 'test', modelID: 'auditor' } })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
     test('session.error ProviderAuthError stays active in coding phase', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
@@ -4423,6 +4452,31 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(afterState.terminationReason).toBeUndefined()
       expect(calls.filter(c => c.method === 'session.abort')).toHaveLength(0)
       expect(calls.filter(c => c.method === 'session.promptAsync')).toHaveLength(0)
+    })
+
+    test('an exhausted chain with a default first model wraps to the first named fallback', async () => {
+      const { client } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { executionModel: undefined, auditorModel: undefined, auditorFallbackModels: ['fb/a', 'fb/b'] } })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, executionModel: undefined, auditorModel: undefined })
+      loop.start({ state })
+      const refuse = async (providerID: string, modelID: string) => {
+        const result = await loop.handleProviderRetry({
+          sessionId: state.sessionId,
+          agent: 'lead-loop',
+          model: { providerID, modelID },
+          error: { message: 'You have reached your usage limit' },
+          willRetry: true,
+          attempt: 1,
+        })
+        return [result?.model?.modelID, result?.delayMs]
+      }
+
+      expect(await refuse('host', 'default')).toEqual(['a', 0])
+      expect(await refuse('fb', 'a')).toEqual(['b', 0])
+      expect(await refuse('fb', 'b')).toEqual(['a', 60_000])
+      vi.setSystemTime(Date.now() + 60_000)
+      expect(await refuse('fb', 'a')).toEqual(['b', 0])
+      expect(await refuse('fb', 'b')).toEqual(['a', 120_000])
     })
 
     test('a single-model chain keeps that model and waits', async () => {
