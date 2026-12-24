@@ -565,7 +565,7 @@ AUDIT_SESSION_DENIED_TOOL_NAMES: readonly string[]        // Every tool a review
 resolveLoopPermissionOptions(config?): LoopPermissionRulesetOptions // Local resolver: configured loop.permissions deny rules
 DEFAULT_LOOP_EXECUTION_AGENT = 'lead-loop'               // Lead agent default; DEFAULT_LOOP_AUDITOR_AGENT = 'auditor-loop'; DEFAULT_LOOP_POST_ACTION_AGENT = 'code-loop'
 LOOP_CHECK_TOOL_NAME = 'loop-check'
-DEFAULT_LOOP_MODEL_INPUT_LIMIT = 280_000
+DEFAULT_LOOP_MODEL_INPUT_LIMIT = 300_000
 ```
 
 Only `deny` entries are honoured; Forge-managed permissions and blanket denies of Forge-required
@@ -631,7 +631,7 @@ The loop follows a strict phase-based state machine:
 
 Every phase turn that moves to a new unit of work starts a fresh session. A new lead session is created for each section and each fix round, and a fresh reviewer session is created for each review; the previous session is queued for usage capture and deletion (`SESSION_RETENTION` is 0). Findings and review attempts are loop-wide (`REVIEW_SCOPE = 'plan'`); a finding's `sectionIndex` is only a label.
 
-In a loop worktree instance, `registerLoopModelSettingsV2` in `src/host/v2-config.ts` caps each model's `limit.input` at `loop.modelInputLimit` (default 280,000, `0` disables the cap) when its input and context limits are higher, and enables `settings.cache.warming` for models with a cache-read price. Compaction uses the custom prompt when `compaction.customPrompt` is true (default), and `LOOP_COMPACTION_CONTEXT` is added to compaction for the active coding lead session.
+In a loop worktree instance, `registerLoopModelSettingsV2` in `src/host/v2-config.ts` caps each model's `limit.input` at `loop.modelInputLimit` (default 300,000, `0` disables the cap) when its input and context limits are higher, and enables `settings.cache.warming` for models with a cache-read price. Compaction uses the custom prompt when `compaction.customPrompt` is true (default), and `LOOP_COMPACTION_CONTEXT` is added to compaction for the active coding lead session.
 
 `src/loop/checks.ts` owns `loop-check`: `runLoopCheck` executes the command in the worktree or sandbox, stores the exit code and before/after worktree state in `loop_checks`, and appends full output to `.forge/checks/<sessionId>.md`; `validateCheckClaims` validates a coder handoff's `verification` against the latest recorded run and the current worktree state and requires every command named in the section's Verification. `runtime.ts` `recordHandoff` calls `validateCheckClaims` before accepting a coding handoff.
 

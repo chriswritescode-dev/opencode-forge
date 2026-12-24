@@ -24,7 +24,7 @@ export type PermissionRule = { permission: string; pattern: string; action: 'all
 
 export const MAX_TOTAL_SECTIONS = 24
 
-export const DEFAULT_LOOP_MODEL_INPUT_LIMIT = 280_000
+export const DEFAULT_LOOP_MODEL_INPUT_LIMIT = 300_000
 
 export const PLAN_AUTHORING_TOOL_NAMES = ['plan-write', 'plan-edit'] as const
 
