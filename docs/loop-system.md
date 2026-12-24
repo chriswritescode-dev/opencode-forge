@@ -331,7 +331,7 @@ In addition to a clean review, the loop terminates when:
 - **Stall timeout** — After `maxConsecutiveStalls` consecutive stalls (default: 5). Use `loop-status` with `restart` to resume from the persisted section progress in a fresh session.
 - **Missing handoff** — 3 turns in coding or auditing without a `loop-handoff` record and without real tool work between nudges terminate with `terminationReason: 'handoff_missing'` once no loop session is busy; a post-action turn without `loop-complete` completes instead.
 - **Interrupted start** — A loop persisted `running` that never sent its first prompt terminates with `terminationReason: 'start_interrupted'` when reconciliation reads it (see [Loop Start and First Prompt](#loop-start-and-first-prompt)).
-- **First prompt failed** — A start whose first prompt cannot be sent terminates with `terminationReason: 'first_prompt_failed: <message>'` A provider refusal does not end the start or a restart; it moves to the next model like any other refusal.
+- **First prompt failed** — A start whose first prompt cannot be sent terminates with `terminationReason: 'first_prompt_failed: <message>'`. A provider refusal does not end the start or a restart; it moves to the next model like any other refusal.
 
 Provider refusals and repeated model errors never end a running loop: a refusal moves the same session to the next model in its chain and, when the chain is exhausted, waits 60 s (doubling to 5 minutes) and starts again from the first model; repeated errors stop immediate retries and leave recovery to the watchdog. The only automatic ending for them is genuine inactivity ending with `stall_timeout`, and all automatic failure endings wait until no loop session is busy.
 
