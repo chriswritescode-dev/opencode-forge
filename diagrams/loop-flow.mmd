@@ -9,8 +9,8 @@ stateDiagram-v2
     Auditing --> PostAction: loop-handoff, no bug finding open, post-action configured
     Auditing --> [*]: loop-handoff, no bug finding open
     PostAction --> [*]: loop-complete
-    Coding --> [*]: 3 turns without loop-handoff (handoff_missing) / max iterations / 3 consecutive errors / stall timeout / cancellation
-    Auditing --> [*]: 3 turns without loop-handoff (handoff_missing) / 3 consecutive errors
+    Coding --> [*]: 3 turns without loop-handoff (handoff_missing) / max iterations / stall timeout / cancellation
+    Auditing --> [*]: 3 turns without loop-handoff (handoff_missing) / stall timeout / cancellation
     PostAction --> [*]: 3 turns without loop-complete (completed)
     note right of Coding
         Loops start by creating a git worktree, an

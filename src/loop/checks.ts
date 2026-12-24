@@ -1,14 +1,14 @@
 import { appendFile, mkdir } from 'fs/promises'
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'path'
-import type { AutoApproveDenyRule, Logger } from '../types'
+import type { Logger } from '../types'
 import type { LoopCheckRow, LoopChecksRepo } from '../storage/repos/loop-checks-repo'
 import type { SandboxContext } from '../sandbox/context'
-import { COMMAND_TIMEOUT_EXIT_CODE, runCommand, type CommandResult } from '../sandbox/process'
+import { COMMAND_TIMEOUT_EXIT_CODE } from '../sandbox/process'
+import type { ShellRunner } from '../tools/tool'
 import { quoteShellArg, writeSandboxTextFile } from '../sandbox/exec-fs'
 import { computeWorktreeState } from '../utils/audit-snapshot'
 import { decomposePlanSections, isSectionMarkerLine } from '../services/deterministic-decomposer'
 import { computeFenceMask } from '../utils/markdown-fences'
-import { findLastMatchingDenyRule } from '../utils/auto-approve-policy'
 import { errorMessage } from '../utils/error-message'
 
 export const DEFAULT_LOOP_CHECK_TIMEOUT_MS = 600000
@@ -19,7 +19,6 @@ const KEEP_OUTPUT_HEAD = 10000
 const KEEP_OUTPUT_TAIL = 50000
 const RETURN_TAIL_MAX_CHARS = 6000
 const REPORT_WRITE_TIMEOUT_MS = 30000
-const SHELL_DENY_ACTIONS = ['shell', 'bash'] as const
 
 export interface NormalizedCheck {
   command: string
@@ -43,8 +42,13 @@ export function normalizeCheck(input: { command: string; cwd?: string }): Normal
   while (true) {
     const match = cdPattern.exec(command)
     if (!match) break
-    const dir = match[1] ?? match[2] ?? match[3]
-    if (!dir) break
+    const singleQuoted = match[1]
+    const doubleQuoted = match[2]
+    const unquoted = match[3]
+    const dir = singleQuoted ?? doubleQuoted ?? unquoted
+    if (!dir || dir === '-') break
+    if (doubleQuoted !== undefined && /[$`\\]/.test(doubleQuoted)) break
+    if (unquoted !== undefined && /(?:^~|[$`\\*?[{])/.test(unquoted)) break
     command = command.slice(match[0].length).trim()
     if (simple) command = command.replace(/\s+/g, ' ')
     cwd = normalizeRelativePath(dir.startsWith('/') || isAbsolute(dir) ? dir : posix.join(cwd, dir))
@@ -216,6 +220,18 @@ export interface ValidateCheckClaimsInput {
   findLatest: (command: string, cwd: string) => LatestCheckFacts | null
 }
 
+const SEARCH_COMMANDS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack', 'ug', 'ugrep'])
+
+function isSearchCommand(command: string): boolean {
+  const tokens = command.trim().split(/\s+/)
+  let index = 0
+  while (index < tokens.length && ENV_ASSIGNMENT.test(tokens[index])) index++
+  const first = tokens[index]
+  if (!first) return false
+  if (SEARCH_COMMANDS.has(first)) return true
+  return first === 'git' && tokens[index + 1] === 'grep'
+}
+
 function stripSearchNegation(command: string): string {
   return command.replace(/^!\s+/, '')
 }
@@ -262,7 +278,8 @@ export function validateCheckClaims(input: ValidateCheckClaimsInput): string[] {
 
   const isListed = (required: NormalizedCheck): boolean => entries.some(({ normalized }) =>
     (required.cwd === '.' || normalized.cwd === required.cwd)
-    && (normalized.command === required.command || normalized.command === `! ${required.command}`))
+    && (normalized.command === required.command
+      || (isSearchCommand(required.command) && normalized.command === `! ${required.command}`)))
   for (const rawRequired of input.requiredCommands) {
     const required = normalizeCheck({ command: rawRequired, cwd: '.' })
     if (isListed(required)) continue
@@ -285,7 +302,7 @@ export interface LoopCheckDeps {
   logger: Logger
   sandbox: SandboxContext | null
   sandboxRequired: boolean
-  denyRules: readonly AutoApproveDenyRule[]
+  runShell: ShellRunner
 }
 
 export interface LoopCheckInput {
@@ -302,32 +319,6 @@ export interface LoopCheckInput {
 export type LoopCheckRunResult =
   | { ok: true; text: string; check: LoopCheckRow; reportError?: string }
   | { ok: false; error: string }
-
-const ASSIGNMENT_VALUES = /\b([A-Za-z_]\w*)=(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s"'\\;|&])*/g
-const COMMAND_PREFIX = /^(?:(?:!|if|then|elif|else|while|until|do|[A-Za-z_]\w*=\S*)\s+)+/
-const COMMAND_WRAPPERS = new Set(['time', 'timeout', 'nice', 'exec', 'command', 'env', 'nohup', 'sudo', 'xargs'])
-
-function denyCandidates(segment: string): string[] {
-  const command = segment.replace(COMMAND_PREFIX, '')
-  const tokens = command.split(/\s+/)
-  return COMMAND_WRAPPERS.has(tokens[0]) ? tokens.map((_, index) => tokens.slice(index).join(' ')) : [tokens.join(' ')]
-}
-
-function findDenyMatch(command: string, denyRules: readonly AutoApproveDenyRule[]) {
-  if (denyRules.length === 0) return undefined
-  const segments = [command, command.replace(/\\\n/g, '')]
-    .flatMap((text) => [text, text.replace(ASSIGNMENT_VALUES, '$1=_')])
-    .flatMap((text) => text.split(/[;|&\n(){}`]/))
-    .map((segment) => segment.replace(/^["'\s]+/, '').trimEnd())
-    .filter((segment) => segment.length > 0)
-    .flatMap(denyCandidates)
-  const resources = [command, ...segments]
-  for (const action of SHELL_DENY_ACTIONS) {
-    const match = findLastMatchingDenyRule(action, resources, denyRules)
-    if (match) return match
-  }
-  return undefined
-}
 
 function loopCheckReportPath(sessionId: string): string {
   return `.forge/checks/${sessionId.replace(/[^A-Za-z0-9_-]/g, '-')}.md`
@@ -434,14 +425,6 @@ export async function runLoopCheck(deps: LoopCheckDeps, input: LoopCheckInput): 
     return { ok: false, error: `loop-check refused: cwd "${normalized.cwd}" escapes the loop worktree.` }
   }
   const cwd = toWorktreeCwd(input.worktreeDir, normalized.cwd)
-  const denied = findDenyMatch(normalized.command, deps.denyRules)
-  if (denied) {
-    return {
-      ok: false,
-      error: `loop-check refused: \`${normalized.command}\` matches the deny rule \`${denied.rule.action}: ${denied.rule.resource}\`.`,
-    }
-  }
-
   const stateBefore = await computeStateOrNull(input.worktreeDir, deps.logger, 'before')
   const previous = stateBefore === null
     ? null
@@ -454,34 +437,16 @@ export async function runLoopCheck(deps: LoopCheckDeps, input: LoopCheckInput): 
     ].join('\n')
     return { ok: true, text, check: previous }
   }
-  const script = `exec 2>&1\nexec bash -o pipefail -c ${quoteShellArg(normalized.command)}`
   const startedAt = Date.now()
-  let commandResult: CommandResult
-  try {
-    if (sandbox) {
-      commandResult = await sandbox.runtime.exec(sandbox.containerName, script, {
-        cwd: absoluteCwd,
-        timeout: input.timeoutMs,
-        abort: input.signal,
-      })
-    } else {
-      commandResult = await runCommand('sh', ['-c', script], {
-        cwd: absoluteCwd,
-        timeout: input.timeoutMs,
-        abort: input.signal,
-        logger: deps.logger,
-        logLabel: 'loop-check',
-      })
-    }
-  } catch (err) {
-    if (input.signal?.aborted) return { ok: false, error: 'loop-check was aborted; nothing was recorded.' }
-    return { ok: false, error: `loop-check failed to run: ${errorMessage(err)}` }
-  }
+  const { exitCode, output: rawOutput } = await deps.runShell({
+    command: normalized.command,
+    cwd: absoluteCwd,
+    timeoutMs: input.timeoutMs,
+  })
   const durationMs = Date.now() - startedAt
   if (input.signal?.aborted) return { ok: false, error: 'loop-check was aborted; nothing was recorded.' }
   const stateAfter = await computeStateOrNull(input.worktreeDir, deps.logger, 'after')
   if (input.signal?.aborted) return { ok: false, error: 'loop-check was aborted; nothing was recorded.' }
-  const rawOutput = `${commandResult.stdout}${commandResult.stderr}`
   const reportPath = loopCheckReportPath(input.sessionId)
   const check = deps.repo.record({
     projectId: deps.projectId,
@@ -490,7 +455,7 @@ export async function runLoopCheck(deps: LoopCheckDeps, input: LoopCheckInput): 
     sectionIndex: input.sectionIndex,
     command: normalized.command,
     cwd,
-    exitCode: commandResult.exitCode,
+    exitCode,
     durationMs,
     stateBefore,
     stateAfter,

@@ -1,5 +1,5 @@
 import type { SessionStatusEntry } from '../client/port'
-import type { ToolDefinition } from '../tools/tool'
+import type { LocationTools } from '../host/v2-tools'
 import type { SandboxContext } from '../sandbox/context'
 import type { SharedSessionSandboxController } from '../host/forge-core'
 import type { ForgeTuiEventEmitter } from '../host/tui-events'
@@ -20,7 +20,7 @@ export interface ForgeSharedRegistries {
   'loop-pending-code-graph-snapshots.v1': Map<string, string>
   'session-sandbox-controllers.v1': Map<string, SharedSessionSandboxController>
   'tui-event-emitters.v1': Map<string, Set<ForgeTuiEventEmitter>>
-  'v2-location-tools.v2': Map<string, Promise<Record<string, ToolDefinition>>>
+  'v2-location-tools.v3': LocationTools
   'pending-shell-sandboxes.v1': Map<string, SandboxContext>
   'v2-session-status.v1': LRUCache<SessionStatusEntry>
   'v2-deleted-sessions.v1': LRUCache<true>

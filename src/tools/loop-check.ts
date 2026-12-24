@@ -1,29 +1,14 @@
 import { tool } from './tool'
 import type { ToolContext } from './types'
-import { resolveLoopPermissionRules } from '../constants/loop'
 import {
   DEFAULT_LOOP_CHECK_TIMEOUT_MS,
   MAX_LOOP_CHECK_TIMEOUT_MS,
   runLoopCheck,
 } from '../loop/checks'
 import { resolveSandboxContextForLoop, type SandboxContext } from '../sandbox/context'
-import { parseAutoApproveDenyRules, type AutoApproveDenyRule } from '../utils/auto-approve-policy'
 import { errorMessage } from '../utils/error-message'
 
 const z = tool.schema
-
-function resolveDenyRules(ctx: ToolContext, sandboxed: boolean): AutoApproveDenyRule[] {
-  const loopRules = resolveLoopPermissionRules(ctx.config)
-    .filter((rule) => rule.permission === 'shell' || rule.permission === 'bash')
-    .map((rule) => ({ action: rule.permission, resource: rule.pattern }))
-  const modeRules = sandboxed
-    ? ctx.config.sandbox?.permissions?.sandboxed?.deny
-    : ctx.config.sandbox?.permissions?.host?.deny
-  const label = sandboxed ? 'sandbox.permissions.sandboxed.deny' : 'sandbox.permissions.host.deny'
-  const parsed = parseAutoApproveDenyRules(modeRules, label)
-  for (const warning of parsed.warnings) ctx.logger.log(warning)
-  return [...loopRules, ...parsed.rules]
-}
 
 export function createLoopCheckTool(ctx: ToolContext) {
   return tool({
@@ -55,15 +40,14 @@ export function createLoopCheckTool(ctx: ToolContext) {
         ctx.logger.log(`[loop-check] sandbox restore failed for loop ${state.loopName}: ${errorMessage(err)}`)
         return `loop-check could not start the sandbox for loop "${state.loopName}": ${errorMessage(err)}`
       }
-      const sandboxed = state.sandbox === true
       const result = await runLoopCheck(
         {
           repo: ctx.loopChecksRepo,
           projectId: ctx.projectId,
           logger: ctx.logger,
           sandbox,
-          sandboxRequired: sandboxed,
-          denyRules: resolveDenyRules(ctx, sandboxed),
+          sandboxRequired: state.sandbox === true,
+          runShell: toolCtx.runShell,
         },
         {
           loopName: state.loopName,

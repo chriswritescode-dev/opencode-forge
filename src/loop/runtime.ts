@@ -1334,17 +1334,30 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     const timeout = setTimeout(() => {
       retryTimeouts.delete(loopName)
       void withStateLock(loopName, async () => {
-        const fresh = loopService.getActiveState(loopName)
-        if (!fresh?.active || !usesAuditorModel(fresh.phase)) {
+        let fresh: LoopState | null = null
+        try {
+          fresh = loopService.getActiveState(loopName)
+          if (!fresh?.active || !usesAuditorModel(fresh.phase)) {
+            providerWaitLoops.delete(loopName)
+            return
+          }
+          logger.log(`Loop: resending ${fresh.phase} prompt for ${loopName} from the first model after ${delayMs}ms provider wait`)
+          const { error } = await resendPromptWithModel(loopName, fresh)
           providerWaitLoops.delete(loopName)
-          return
+          if (!error) return
+          if (error instanceof ConcurrentPromptError) return
+          await handlePromptError(loopName, fresh, 'provider wait resend', error, buildProviderResendRetryFn(loopName))
+        } catch (err) {
+          providerWaitLoops.delete(loopName)
+          if (fresh?.active) {
+            await handlePromptError(loopName, fresh, 'provider wait resend', err, buildProviderResendRetryFn(loopName))
+          } else {
+            logger.error(`Loop: provider wait resend failed for ${loopName}`, err)
+          }
         }
-        logger.log(`Loop: resending ${fresh.phase} prompt for ${loopName} from the first model after ${delayMs}ms provider wait`)
-        const { error } = await resendPromptWithModel(loopName, fresh)
+      }).catch((err) => {
         providerWaitLoops.delete(loopName)
-        if (!error) return
-        if (error instanceof ConcurrentPromptError) return
-        await handlePromptError(loopName, fresh, 'provider wait resend', error, buildProviderResendRetryFn(loopName))
+        logger.error(`Loop: provider wait resend failed for ${loopName}`, err)
       })
     }, delayMs)
     retryTimeouts.set(loopName, timeout)
@@ -1922,6 +1935,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     }
 
     if (pendingReviewStarts.has(loopName)) {
+      if (await deferWhileLoopSessionsBusy(currentState)) return
       logger.log(`Loop: retrying review creation for ${loopName} in coding phase`)
       pendingReviewStarts.delete(loopName)
       await startReview(loopName, currentState)
@@ -2139,6 +2153,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     }
 
     if (pendingReviewStarts.has(loopName)) {
+      if (await deferWhileLoopSessionsBusy(currentState)) return
       logger.log(`Loop: retrying review creation for ${loopName} in auditing phase`)
       pendingReviewStarts.delete(loopName)
       await startReview(loopName, currentState)
@@ -2751,6 +2766,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         clearRetryTimeout(name)
         clearHandoffDeferTimer(name)
         coalescedLimitSessions.delete(name)
+        pendingReviewStarts.delete(name)
         watchdog.stop(name)
         clearPromptPending(projectId, name, logger)
         clearPromptInFlight(projectId, name)

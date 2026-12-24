@@ -1,4 +1,4 @@
-import { execSync } from 'child_process'
+import { execSync, spawnSync } from 'child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -16,6 +16,7 @@ import {
   type LoopCheckInput,
 } from '../../src/loop/checks'
 import type { SandboxContext } from '../../src/sandbox/context'
+import type { ShellRunner } from '../../src/tools/tool'
 import { createLoopChecksRepo } from '../../src/storage/repos/loop-checks-repo'
 import { createMockLogger } from '../helpers/logger'
 import { createTestDb, type TestDb } from '../helpers/test-db'
@@ -43,6 +44,11 @@ function createRepo(): string {
   return dir
 }
 
+const runBash: ShellRunner = async ({ command, cwd }) => {
+  const result = spawnSync('bash', ['-c', `exec 2>&1\nset -o pipefail\n${command}`], { cwd, encoding: 'utf-8' })
+  return { exitCode: result.status ?? 1, output: result.stdout }
+}
+
 function setupRun(worktreeDir: string, overrides: { projectId?: string; loopName?: string } = {}) {
   testDb = createTestDb()
   const db = testDb.db
@@ -60,7 +66,7 @@ function setupRun(worktreeDir: string, overrides: { projectId?: string; loopName
     logger,
     sandbox: null,
     sandboxRequired: false,
-    denyRules: [],
+    runShell: runBash,
     ...deps,
   })
   const input = (overridesInput: Partial<LoopCheckInput> = {}): LoopCheckInput => ({
@@ -95,6 +101,17 @@ describe('normalizeCheck', () => {
       command: 'echo "a   b"',
       cwd: 'my dir',
     })
+  })
+
+  test('leaves cd targets that require shell expansion in the command', () => {
+    for (const command of [
+      'cd "$(git rev-parse --show-toplevel)" && pnpm test',
+      'cd $PKG && pnpm test',
+      'cd ~/project && pnpm test',
+      'cd - && pnpm test',
+    ]) {
+      expect(normalizeCheck({ command, cwd: '.' })).toEqual({ command, cwd: '.' })
+    }
   })
 
   test('normalises cwd to a posix relative path', () => {
@@ -313,16 +330,20 @@ describe('validateCheckClaims', () => {
     ).toEqual([])
   })
 
-  test('accepts a negated run for a plan search, but never the plain search for a negated check', () => {
+  test('accepts a negated run for a plan search, but never the plain search for a negated check or a negated non-search command', () => {
     const findLatest = () => ({ exitCode: 0, stateBefore: currentState, stateAfter: currentState })
     const plain = 'rg -n "oldSymbol" src'
     const negated = `! ${plain}`
 
     expect(validate([passClaim({ command: negated })], findLatest, { requiredCommands: [plain] })).toEqual([])
+    expect(validate([passClaim({ command: '! git grep oldSymbol' })], findLatest, { requiredCommands: ['git grep oldSymbol'] })).toEqual([])
     expect(validate([passClaim({ command: negated })], findLatest, { requiredCommands: [negated] })).toEqual([])
     const wrongWay = validate([passClaim({ command: plain })], findLatest, { requiredCommands: [negated] })
     expect(wrongWay).toHaveLength(1)
     expect(wrongWay[0]).toContain('missing from `verification`')
+    const negatedTest = validate([passClaim({ command: '! pnpm test' })], findLatest, { requiredCommands: ['pnpm test'] })
+    expect(negatedTest).toHaveLength(1)
+    expect(negatedTest[0]).toContain('missing from `verification`')
   })
 
   test('looks up the recorded run of the exact claimed command', () => {
@@ -477,63 +498,15 @@ describe('runLoopCheck unsandboxed', () => {
     expect(reportB).not.toContain('echo one')
   })
 
-  test('refuses a command matching a deny rule', async () => {
+  test('records nothing when the shell refuses the command', async () => {
     const worktreeDir = createRepo()
     const { repo, projectId, loopName, baseDeps, input } = setupRun(worktreeDir)
+    const runShell = async () => { throw new Error('denied by permission rule') }
 
-    const result = await runLoopCheck(
-      baseDeps({ denyRules: [{ action: 'shell', resource: 'rm -rf *' }] }),
-      input({ command: 'touch should-not-exist && rm -rf build' }),
-    )
+    await expect(runLoopCheck(baseDeps({ runShell }), input())).rejects.toThrow('denied by permission rule')
 
-    expect(result.ok).toBe(false)
-    if (result.ok) return
-    expect(result.error).toContain('deny rule')
-    expect(existsSync(join(worktreeDir, 'should-not-exist'))).toBe(false)
     expect(repo.list(projectId, loopName)).toEqual([])
     expect(existsSync(join(worktreeDir, '.forge/checks/ses_a.md'))).toBe(false)
-  })
-
-  test.each([
-    '! rm -rf build',
-    'rm  -rf "build"',
-    'rm \\\n-rf build',
-    'rm -r\\\nf build',
-    '# note \\\nA="x;y" rm -rf build',
-    'true & rm -rf build',
-    'FORCE=1 rm -rf build',
-    '(rm -rf build)',
-    'echo $(rm -rf build)',
-    'if true; then rm -rf build; fi',
-    'for d in a b; do rm -rf $d; done',
-    'env -i rm -rf build',
-    'sudo -u root FORCE=1 rm -rf build',
-    'timeout 5 rm -rf build',
-    'OPTS="--a --b" rm -rf build',
-    `true; A="x;y" B='p q' C=a\\ b rm -rf build`,
-    'OUT="$(rm -rf build)" true',
-    'SHA="$(git log -1 --format="%h %s")" rm -rf build',
-    'OPTS="--a \\\n--b" rm -rf build',
-  ])('refuses the denied command in %s', async (command) => {
-    const worktreeDir = createRepo()
-    const { repo, projectId, loopName, baseDeps, input } = setupRun(worktreeDir)
-
-    const result = await runLoopCheck(baseDeps({ denyRules: [{ action: 'shell', resource: 'rm -rf *' }] }), input({ command }))
-
-    expect(result.ok).toBe(false)
-    expect(repo.list(projectId, loopName)).toEqual([])
-  })
-
-  test('runs a negated search for the name of a denied command', async () => {
-    const worktreeDir = createRepo()
-    const { baseDeps, input } = setupRun(worktreeDir)
-
-    const result = await runLoopCheck(
-      baseDeps({ denyRules: [{ action: 'shell', resource: 'sudo *' }] }),
-      input({ command: '! grep sudo file.txt' }),
-    )
-
-    expect(result.ok && result.check.exitCode).toBe(0)
   })
 
   test('refuses to run on the host when the sandbox is required but unavailable', async () => {
@@ -551,14 +524,15 @@ describe('runLoopCheck unsandboxed', () => {
 })
 
 describe('runLoopCheck sandboxed', () => {
-  test('runs the command and writes the report through the sandbox runtime only', async () => {
+  test('runs the command through the shell and writes the report through the sandbox runtime', async () => {
     const worktreeDir = createRepo()
     const { repo, projectId, loopName, baseDeps, input } = setupRun(worktreeDir)
     const calls: Array<{ container: string; command: string; opts: unknown }> = []
     const exec = vi.fn(async (container: string, command: string, opts?: unknown) => {
       calls.push({ container, command, opts })
-      return { exitCode: 0, stdout: command.includes('sandbox-pass') ? 'sandbox ok\n' : '', stderr: '' }
+      return { exitCode: 0, stdout: '', stderr: '' }
     })
+    const runShell = vi.fn(async () => ({ exitCode: 0, output: 'sandbox ok\n' }))
     const sandbox = {
       runtime: { exec },
       containerName: 'forge-test-container',
@@ -567,19 +541,18 @@ describe('runLoopCheck sandboxed', () => {
     } as unknown as SandboxContext
 
     const result = await runLoopCheck(
-      baseDeps({ sandbox, sandboxRequired: true }),
+      baseDeps({ sandbox, sandboxRequired: true, runShell }),
       input({ sessionId: 'ses_sandbox', command: 'echo sandbox-pass' }),
     )
 
     expect(result.ok).toBe(true)
     if (!result.ok) return
     expect(result.check.exitCode).toBe(0)
-    expect(exec).toHaveBeenCalledTimes(2)
+    expect(runShell).toHaveBeenCalledWith({ command: 'echo sandbox-pass', cwd: worktreeDir, timeoutMs: 30000 })
+    expect(exec).toHaveBeenCalledOnce()
     expect(calls[0].container).toBe('forge-test-container')
-    expect(calls[0].command).toContain("exec bash -o pipefail -c 'echo sandbox-pass'")
-    expect(calls[0].opts).toMatchObject({ cwd: worktreeDir, timeout: 30000 })
-    expect(calls[1].command).toContain('.forge/checks/ses_sandbox.md')
-    expect(calls[1].command).toContain('base64 -d >>')
+    expect(calls[0].command).toContain('.forge/checks/ses_sandbox.md')
+    expect(calls[0].command).toContain('base64 -d >>')
     expect(existsSync(join(worktreeDir, '.forge/checks/ses_sandbox.md'))).toBe(false)
     expect(repo.latest(projectId, loopName, 'echo sandbox-pass', '.')?.reportPath).toBe('.forge/checks/ses_sandbox.md')
     expect(result.text).toContain('Report: .forge/checks/ses_sandbox.md (check #1)')

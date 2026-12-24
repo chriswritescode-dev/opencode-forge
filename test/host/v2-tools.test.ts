@@ -1,8 +1,12 @@
-import { describe, test, expect, afterEach } from 'vitest'
+import { mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { describe, test, expect, afterEach, vi } from 'vitest'
 import { createTools, createToolManifest } from '../../src/tools'
 import { registerForgeToolsV2 } from '../../src/host/v2-tools'
 import { createFakeV2Context, type FakeV2Context, type RecordedTool } from '../helpers/fake-v2-context'
 import type { ToolContext } from '../../src/tools/types'
+import type { ShellRunInput, ShellRunResult, ToolDefinition } from '../../src/tools/tool'
 
 const PLAN = '# Plan\n\nLine A\nLine B'
 const PLAN_A = '# Plan A\n\nproject A content'
@@ -255,5 +259,65 @@ describe('createToolManifest', () => {
 
     await expect(manifest['plan-read'].execute({}, callContext('ses_manifest')))
       .rejects.toThrow('Forge tool manifest context is not executable')
+  })
+})
+
+describe('tool call runShell', () => {
+  const input: ShellRunInput = { command: 'false | cat', cwd: '/project-a/pkg', timeoutMs: 50 }
+
+  async function runShell(execute: (input: unknown, context: Record<string, unknown>) => Promise<unknown>): Promise<ShellRunResult> {
+    const fake = createFakeV2Context({
+      location: { directory: '/project-a' },
+      session: { get: sessionAt('/project-a') },
+      tool: { list: async () => [{ id: 'read' }, { id: 'shell', execute }] },
+    })
+    let result: ShellRunResult | undefined
+    const planRead: ToolDefinition = {
+      description: '',
+      args: {},
+      execute: async (_args, context) => {
+        result = await context.runShell(input)
+        return ''
+      },
+    }
+    unregisters.push(await registerForgeToolsV2(fake.ctx, Promise.resolve({ 'plan-read': planRead })))
+    await fake.tools.find((tool) => tool.name === 'plan-read')!.execute({}, callContext('ses_a'))
+    return result!
+  }
+
+  test('runs the OpenCode shell tool with pipefail, waiting for the exit code', async () => {
+    const execute = vi.fn(async () => ({ output: { exitCode: 3, output: 'boom', truncated: false } }))
+
+    expect(await runShell(execute)).toEqual({ exitCode: 3, output: 'boom' })
+    expect(execute).toHaveBeenCalledWith(
+      { command: 'set -o pipefail\nfalse | cat', workdir: '/project-a/pkg', timeout: 50 },
+      expect.objectContaining({ sessionID: 'ses_a', id: 'call_v2', codemode: true }),
+    )
+  })
+
+  test('returns the full output of a truncated run', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'forge-shell-output-'))
+    try {
+      const fullOutputPath = join(dir, 'out')
+      writeFileSync(fullOutputPath, 'everything')
+      expect(await runShell(async () => ({ output: { exitCode: 0, output: 'part', truncated: true, fullOutputPath } })))
+        .toEqual({ exitCode: 0, output: 'everything' })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('never reports a command ended by a signal as passed', async () => {
+    expect(await runShell(async () => ({ output: { exitCode: null, signal: 'SIGKILL', output: '', truncated: false } })))
+      .toEqual({ exitCode: 137, output: '' })
+  })
+
+  test('reports a timeout as exit 124 and rethrows a refusal', async () => {
+    const timedOut = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      throw new Error('Command timed out')
+    }
+    expect(await runShell(timedOut)).toEqual({ exitCode: 124, output: 'Command timed out' })
+    await expect(runShell(async () => { throw new Error('Permission denied') })).rejects.toThrow('Permission denied')
   })
 })

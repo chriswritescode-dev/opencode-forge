@@ -346,8 +346,22 @@ export function createLoopService(
 
   function getRequiredChecks(state: LoopState): string[] {
     if (state.totalSections > 0) {
-      const section = getSectionPlan(state, state.currentSectionIndex)
-      return section ? extractRequiredCheckCommands(section.content) : []
+      if (isCurrentSectionOpen(state)) {
+        const section = getSectionPlan(state, state.currentSectionIndex)
+        return section ? extractRequiredCheckCommands(section.content) : []
+      }
+      const sections = getSectionPlans(state)
+      if (sections.length === 0) return []
+      const seen = new Set<string>()
+      const commands: string[] = []
+      for (const section of sections) {
+        for (const command of extractRequiredCheckCommands(section.content)) {
+          if (seen.has(command)) continue
+          seen.add(command)
+          commands.push(command)
+        }
+      }
+      return commands
     }
     const planText = getPlanTextForState(state)
     return planText ? extractRequiredCheckCommands(planText) : []

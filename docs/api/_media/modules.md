@@ -78,6 +78,7 @@ Host-neutral core plus the thin adapter that maps the OpenCode V2 plugin context
 | `forge-rpc-dashboard.ts` | Dashboard RPC method schemas, null-free DTOs, and result readers |
 | `v2-hooks.ts` | Registers the core handlers through V2's hook API |
 | `v2-tools.ts` | Registers the shared Forge tools on V2 |
+| `v2-shell.ts` | `runHostShell()` — runs a command through the location's registered OpenCode `shell` tool and returns its exit code and full output |
 | `v2-config.ts` | Resolves and registers agents and commands on V2 |
 
 ### Public API
@@ -196,7 +197,7 @@ The heart of Forge. Implements autonomous iterative development with phases: `co
 | `termination.ts` | `TerminationReason` union, `terminationStatusFor()` |
 | `handoff.ts` | Per-role handoff schemas (`coderHandoffSchema`, `auditorHandoffSchema`, `postActionCompleteSchema`), record types, renderers (`formatCoderHandoff`, `formatSectionSummary`, `formatReviewResult`, `formatPostActionReport`, `formatPostActionSummary`), `parseHandoffWriteInput()`, `handoffSchemaForRole()`, `handoffRoleForPhase()`, `handoffCompletionKey()` |
 | `prompts.ts` | Prompt builders: `buildLeadPrompt()` (section, whole-plan, or fix round), `buildReviewPrompt()`, `buildPostActionPrompt()`, `buildHandoffNudgePrompt()`, `buildLoopResumePrompt()`, `buildBackgroundStallPrompt()`, `buildModelSwitchPrompt()`, `buildAttemptHistoryBlock()` |
-| `checks.ts` | `normalizeCheck()`, `toWorktreeCwd()`, `extractRequiredCheckCommands()`, `validateCheckClaims()`, and `runLoopCheck()` — executes `loop-check` commands in the worktree or sandbox, records exit code and worktree state in `loop_checks`, appends the full output to `.forge/checks/<sessionId>.md`, and validates coder handoff claims |
+| `checks.ts` | `normalizeCheck()`, `toWorktreeCwd()`, `extractRequiredCheckCommands()`, `validateCheckClaims()`, and `runLoopCheck()` — runs `loop-check` commands through the OpenCode `shell` tool, records exit code and worktree state in `loop_checks`, appends the full output to `.forge/checks/<sessionId>.md`, and validates coder handoff claims |
 | `finding-recurrence.ts` | Recurrence keys and `RECURRENCE_ESCALATION_THRESHOLD`, shared by prompt escalation and review-round recurrence tracking |
 | `post-action-config.ts` | `ResolvedPostActionConfig` interface and `resolvePostActionConfig()` resolver |
 | `idle-gate.ts` | Session busy detection and timeout tracking |
@@ -444,7 +445,7 @@ Each created via `createXxxRepo(db)` factory with project-scoped queries:
 
 ### Migrations
 
-Migrations are registered explicitly, in execution order, in the `migrations` array (ids 100–167; inline migrations are valid, so not every id ships a `.sql` file) and tracked in a `migrations` table. `156` creates `loop_handoffs`; `157` drops the removed goals feature's `goals` and `goal_chunks` tables; `158` adds the nullable `code_graph` report column to `section_plans` and `loop_attempts`; `159` adds the nullable `checkpoint_commit` sha to `section_plans`; `166` creates `loop_checks`; `167` rebuilds `loop_session_usage` with the `lead` usage role.
+Migrations are registered explicitly, in execution order, in the `migrations` array (ids 100–168; inline migrations are valid, so not every id ships a `.sql` file) and tracked in a `migrations` table. `156` creates `loop_handoffs`; `157` drops the removed goals feature's `goals` and `goal_chunks` tables; `158` adds the nullable `code_graph` report column to `section_plans` and `loop_attempts`; `159` adds the nullable `checkpoint_commit` sha to `section_plans`; `166` creates `loop_checks`; `167` rebuilds `loop_session_usage` with the `lead` usage role; `168` adds `execution_fallback_models` and `execution_fallback_index` to `loops`.
 
 See [storage/migrations/README.md](../src/storage/migrations/README.md) for migration details.
 
@@ -633,7 +634,7 @@ Every phase turn that moves to a new unit of work starts a fresh session. A new 
 
 In a loop worktree instance, `registerLoopModelSettingsV2` in `src/host/v2-config.ts` caps each model's `limit.input` at `loop.modelInputLimit` (default 300,000, `0` disables the cap) when its input and context limits are higher, and enables `settings.cache.warming` for models with a cache-read price. Compaction uses the custom prompt when `compaction.customPrompt` is true (default), and `LOOP_COMPACTION_CONTEXT` is added to compaction for the active coding lead session.
 
-`src/loop/checks.ts` owns `loop-check`: `runLoopCheck` executes the command in the worktree or sandbox, stores the exit code and before/after worktree state in `loop_checks`, and appends full output to `.forge/checks/<sessionId>.md`; `validateCheckClaims` validates a coder handoff's `verification` against the latest recorded run and the current worktree state and requires every command named in the section's Verification. `runtime.ts` `recordHandoff` calls `validateCheckClaims` before accepting a coding handoff.
+`src/loop/checks.ts` owns `loop-check`: `runLoopCheck` runs the command through the OpenCode `shell` tool (the `runShell` of the tool call context, implemented by `runHostShell` in `src/host/v2-shell.ts`), which applies permission rules and sandbox routing, stores the exit code and before/after worktree state in `loop_checks`, and appends full output to `.forge/checks/<sessionId>.md`; `validateCheckClaims` validates a coder handoff's `verification` against the latest recorded run and the current worktree state and requires every command named in the section's Verification. `runtime.ts` `recordHandoff` calls `validateCheckClaims` before accepting a coding handoff.
 
 ### Notification Pattern
 

@@ -54,17 +54,10 @@
     "maxConsecutiveStalls": 5,  // 0 = disabled; default 5
     "busyStallTimeoutMs": 900000,  // busy with no tool activity or streamed content → abort + continue; 0 = disabled
     "modelInputLimit": 300000,  // input token limit for models inside loops, so OpenCode compacts earlier; 0 = keep each model's own limit
-    // Agents used for loop turns. "code-loop" is a hidden primary agent that implements directly
-    // instead of delegating to minion subagents; set "code" to use the interactive orchestrator.
-    // "executionAgent": "code-loop",
+    // Agents used for loop turns. "lead-loop" is a hidden primary agent that directs each section
+    // and delegates implementation to minion subagents; configured "code-loop" maps to "lead-loop".
+    // "executionAgent": "lead-loop",
     // "auditorAgent": "auditor-loop",
-    // Retain and resume the coder/audit session on a same-section retry. When a reused
-    // session's last turn reached this percent of the model's context window, it is compacted
-    // before its next turn. 0 disables reuse for that role.
-    "sessionReuse": {
-      "coderContextPercent": 50,
-      "auditorContextPercent": 50
-    },
     // Worktree loop completion logging (off by default)
     "worktreeLogging": {
       "enabled": false,

@@ -284,7 +284,7 @@ Benefits of worktree isolation:
 Sandbox is optional and controlled by `sandbox.enabled` (default `true`): when enabled, a sandbox is provisioned automatically. If the `msb` CLI is unavailable or the host cannot run microVMs, sandbox startup fails and the loop is rolled back rather than falling back to the host; set `sandbox.enabled: false` to run worktree-only.
 
 1. Sandbox created with the worktree mounted at its identical host path
-2. `shell`, `glob`, `grep` tools redirect into the sandbox; `loop-check` also runs inside it
+2. `shell`, `glob`, `grep` tools redirect into the sandbox; `loop-check` runs through the same `shell` tool, so it runs inside it too
 3. `read`/`write`/`edit` operate on host filesystem for the sessions allowed to use them
 4. Sandbox stopped and removed on loop completion
 
@@ -413,7 +413,7 @@ Leads and the whole-branch reviewer use the **auditor model** and its variant; m
 5. Last-used execution model
 6. Platform default
 
-Variants use override → matching config value → last-used loop value. The auditor variant does not inherit the execution variant. When launching from the TUI dialog, your selection is remembered and pre-filled on subsequent launches, and the dialog allows selecting separate execution and auditor models and agents. `auditorFallbackModels` is the ordered fallback chain for leads and the reviewer on provider limits; its index resets after a successful lead or review handoff and on restart. A variant on a fallback entry is used only when the entry is an object with `variant`; a string entry runs with no variant. On a provider limit with no remaining fallback, the loop ends with `provider_limit`; other model errors count toward the error budget.
+Variants use override → matching config value → last-used loop value. The auditor variant does not inherit the execution variant. When launching from the TUI dialog, your selection is remembered and pre-filled on subsequent launches, and the dialog allows selecting separate execution and auditor models and agents. `auditorFallbackModels` is the ordered fallback chain for leads and the reviewer on provider limits; its index resets after a successful lead or review handoff and on restart. A variant on a fallback entry is used only when the entry is an object with `variant`; a string entry runs with no variant. Provider refusals never end a loop: when every model in a chain refuses, the loop waits with exponential backoff (starting at 60 seconds, capped at 5 minutes) and retries from the first model. Other model errors count toward the error budget, after which immediate retries stop and the watchdog takes over recovery.
 
 ## Management
 

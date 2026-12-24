@@ -398,6 +398,8 @@ export function createLoopWatchdog(input: {
           status,
           elapsedMs: elapsed,
         })
+      } catch (err) {
+        input.logger.error(`Loop watchdog: unexpected tick error for ${loopName}`, err)
       } finally {
         watchdogRunning.set(loopName, false)
       }

@@ -259,6 +259,25 @@ describe('LoopService section management', () => {
       expect(loopService.getRequiredChecks(state)).toEqual(['pnpm test', 'pnpm run build'])
     })
 
+    test('returns deduplicated checks from all sections during a fix round when no section is open', () => {
+      insertLoop('fix-round')
+      sectionPlansRepo.bulkInsert({
+        projectId,
+        loopName: 'fix-round',
+        sections: [
+          { index: 0, title: 'First', content: '### Verification\n- `pnpm typecheck`\n- `pnpm test`' },
+          { index: 1, title: 'Second', content: '### Verification\n- `pnpm test`\n- `pnpm run build`' },
+        ],
+      })
+      sectionPlansRepo.setStatus(projectId, 'fix-round', 0, 'completed')
+      sectionPlansRepo.setStatus(projectId, 'fix-round', 1, 'completed')
+      loopsRepo.setTotalSections(projectId, 'fix-round', 2)
+      loopsRepo.setCurrentSectionIndex(projectId, 'fix-round', 1)
+
+      const state = loopService.getActiveState('fix-round')!
+      expect(loopService.getRequiredChecks(state)).toEqual(['pnpm typecheck', 'pnpm test', 'pnpm run build'])
+    })
+
     test('returns the checks from the whole plan for a non-sectioned loop', () => {
       insertLoop('no-sections')
       loopsRepo.setTotalSections(projectId, 'no-sections', 0)

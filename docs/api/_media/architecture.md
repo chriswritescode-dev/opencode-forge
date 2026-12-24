@@ -77,7 +77,7 @@ The codebase is organized into these module groups under `src/`:
 
 | Module | Purpose | Key Files |
 |--------|-----------|-----------|
-| `host/` | Host-neutral core plus the V2 adapter | `forge-core.ts`, `v2.ts`, `v2-events.ts`, `v2-hooks.ts`, `v2-tools.ts`, `v2-config.ts`, `forge-rpc.ts`, `forge-rpc-dashboard.ts` |
+| `host/` | Host-neutral core plus the V2 adapter | `forge-core.ts`, `v2.ts`, `v2-events.ts`, `v2-hooks.ts`, `v2-tools.ts`, `v2-shell.ts`, `v2-config.ts`, `forge-rpc.ts`, `forge-rpc-dashboard.ts` |
 | `client/` | `ForgeClient` port and the V2 adapter | `port.ts`, `v2-adapter.ts`, `v2-workspaces.ts`, `errors.ts` |
 | `agents/` | AI agent definitions (code, code-loop, lead-loop, architect, auditor, auditor-loop, minion) | `index.ts`, `types.ts`, `code.ts`, `architect.ts`, `auditor.ts`, `minion.ts` |
 | `hooks/` | Plugin event/lifecycle hooks (session, loop events, plan capture, plan approval, watchdog, sandbox, forge-session-attach, loop-permission, host-side-effects) | `index.ts`, `session.ts`, `loop.ts`, `plan-capture.ts`, `plan-approval.ts`, `watchdog.ts`, `sandbox-tools.ts`, `sandbox-message.ts`, `forge-session-attach.ts`, `loop-permission.ts`, `host-side-effects.ts`, `tool-hook-types.ts` |
@@ -106,7 +106,7 @@ See [loop-system.md](loop-system.md) for detailed documentation.
 - **Transition Table** (`src/loop/transitions.ts`) - Pure `nextTransition()` function for phase transitions
 - **Termination** (`src/loop/termination.ts`) - Termination reason mapping and status checks
 - **Prompts** (`src/loop/prompts.ts`) - Prompt builders for leads, the whole-branch reviewer, post-action, nudges, resume, and model switches
-- **Checks** (`src/loop/checks.ts`) - Executes `loop-check` commands, records exit code and worktree state in `loop_checks`, writes `.forge/checks/<sessionId>.md`, and validates coder handoff claims
+- **Checks** (`src/loop/checks.ts`) - Runs `loop-check` commands through the OpenCode `shell` tool, records exit code and worktree state in `loop_checks`, writes `.forge/checks/<sessionId>.md`, and validates coder handoff claims
 - **Idle Gate** (`src/loop/idle-gate.ts`) - Session busy detection and timeout tracking
 - **Handoff** (`src/loop/handoff.ts`) - Per-role handoff schemas, payload renderers, and completion keys for the persisted `loop_handoffs` records
 - **LoopEventHandler** (`src/hooks/loop.ts`) - Event handling, fresh session rotation, watchdog integration
@@ -214,7 +214,7 @@ OpenCode Forge uses `bun:sqlite` for all data persistence. The storage layer is 
 - `initializeDatabase(dataDir, options)` - Creates SQLite DB in the data directory
 - `closeDatabase(db: Database)` - Closes database connections on shutdown
 - `resolveDataDir()` - Resolves platform-appropriate data directory (`~/.local/share/opencode/forge`)
-- Migrations are registered explicitly in execution order (ids 100-167; not every id ships a SQL file) and tracked in a `migrations` table
+- Migrations are registered explicitly in execution order (ids 100-168; not every id ships a SQL file) and tracked in a `migrations` table
 
 ### Repository Pattern
 
