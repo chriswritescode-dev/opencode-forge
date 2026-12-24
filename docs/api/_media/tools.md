@@ -176,7 +176,7 @@ Arguments:
 
 Completed loops are history-only and cannot be restarted. See [Loop System](loop-system.md#restartability).
 
-> Plan authoring (`plan-write`, `plan-edit`), the loop management tools (`execute-plan`, `loop-cancel`, `loop-status`), and `question` are denied inside loop and review sessions so an in-flight loop cannot recursively spawn more work. `plan-read` stays available, and `plan-adjust` is callable by the current lead while it works on an open section. `loop-handoff`, `loop-check`, and `loop-complete` are Forge-managed as well: `loop-handoff` and `loop-complete` are accepted only from the loop's current phase session, and none can be denied through `loop.permissions` (see [Loop Handoff Tools](#loop-handoff-tools) and [Check Tools](#check-tools)).
+> Plan authoring (`plan-write`, `plan-edit`), the loop management tools (`execute-plan`, `loop-cancel`, `loop-status`), and `question` are denied inside loop and review sessions so an in-flight loop cannot recursively spawn more work. `plan-read` stays available, and `plan-adjust` is callable by the current lead while it works on an open section. `loop-handoff`, `loop-check`, and `loop-complete` are Forge-managed as well: `loop-handoff` and `loop-complete` are accepted only from the loop's current phase session, and none can be denied outright through `loop.permissions` (see [Loop Handoff Tools](#loop-handoff-tools) and [Check Tools](#check-tools)).
 
 ## Check Tools
 
@@ -210,7 +210,7 @@ Arguments:
 |---|---|
 | `changes` | Lead only. Array of `{ summary, reason }`, at least one entry: what changed and why. |
 | `deviations` | Lead only, optional. Array of `{ planItem, actual, reason }` recording where the implementation departed from the plan section and why. Defaults to an empty array, but must be non-empty when an amendment edited the current section or when any check is listed as `fail` or `not-run`. |
-| `verification` | Lead only. Array of `{ command, cwd, outcome }`, at least one entry. `cwd` is worktree-relative; `outcome` is `pass`, `fail`, or `not-run`. A `pass` is accepted only when `loop-check` recorded an exit-0 run of the same command and `cwd`, the worktree state did not change during the run, and it still matches the current worktree state. Every command named in the section's Verification must appear here (or be listed as `not-run` with the reason in `deviations`); a composite `a && b` may be listed as its verified parts. `! <command>` matches its un-negated command. |
+| `verification` | Lead only. Array of `{ command, cwd, outcome }`, at least one entry. `cwd` is worktree-relative; `outcome` is `pass`, `fail`, or `not-run`. A `pass` is accepted only when `loop-check` recorded an exit-0 run of the same command and `cwd`, the worktree state did not change during the run, and it still matches the current worktree state. Every command named in the section's Verification must appear here (or be listed as `not-run` with the reason in `deviations`); a composite `a && b` may be listed as its verified parts. A check the plan writes as `cd <dir> && <command>` must be run in that directory. A plan search may be listed as `! <command>`, but a check the plan itself negates must keep the `! `. |
 | `followUps` | Lead only, optional string array. Work that later sections or the final review must act on. Defaults to an empty array. |
 | `notes` | Optional free text for either role. Lead notes are forwarded to the reviewer; reviewer notes are recorded for the dashboard and log only. |
 

@@ -120,9 +120,15 @@ function collectVerificationBodies(content: string): VerificationLine[][] {
 
 function candidatesFromVerification(lines: VerificationLine[]): string[] {
   const candidates: string[] = []
+  let continued = ''
   for (const line of lines) {
     if (line.inFence) {
-      let text = line.text
+      let text = `${continued}${line.text}`
+      continued = ''
+      if (text.endsWith('\\')) {
+        continued = `${text.slice(0, -1).trimEnd()} `
+        continue
+      }
       if (!text || text.startsWith('#')) continue
       if (text.startsWith('$ ')) text = text.slice(2).trim()
       if (text) candidates.push(text)
@@ -136,8 +142,8 @@ function candidatesFromVerification(lines: VerificationLine[]): string[] {
   return candidates
 }
 
-const PROSE_WORDS = new Set(['return', 'const', 'let', 'import', 'export', 'await', 'throw', 'new', 'if'])
-const COMMAND_TOKEN = /^[A-Za-z0-9_./-]+$/
+const PROSE_WORDS = new Set(['return', 'const', 'let', 'import', 'export', 'await', 'throw', 'new', 'if', 'exit'])
+const COMMAND_TOKEN = /^[A-Za-z_./][A-Za-z0-9_./-]*$/
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
 
 function looksLikeCheckCommand(candidate: string): boolean {
@@ -152,6 +158,11 @@ function looksLikeCheckCommand(candidate: string): boolean {
   return true
 }
 
+function formatRequiredCheck({ command, cwd }: NormalizedCheck): string {
+  if (cwd === '.') return command
+  return `cd ${/\s/.test(cwd) ? quoteShellArg(cwd) : cwd} && ${command}`
+}
+
 export function extractRequiredCheckCommands(planText: string): string[] {
   const decomposed = decomposePlanSections(planText, { maxSections: Number.MAX_SAFE_INTEGER })
   const contents = decomposed.sections.length > 0 ? decomposed.sections.map((section) => section.content) : [planText]
@@ -162,9 +173,11 @@ export function extractRequiredCheckCommands(planText: string): string[] {
       for (const candidate of candidatesFromVerification(body)) {
         if (!looksLikeCheckCommand(candidate)) continue
         const normalized = normalizeCheck({ command: candidate, cwd: '.' })
-        if (!normalized.command || seen.has(normalized.command)) continue
-        seen.add(normalized.command)
-        commands.push(normalized.command)
+        if (!normalized.command) continue
+        const command = formatRequiredCheck(normalized)
+        if (seen.has(command)) continue
+        seen.add(command)
+        commands.push(command)
       }
     }
   }
@@ -237,17 +250,19 @@ export function validateCheckClaims(input: ValidateCheckClaimsInput): string[] {
     }
   }
 
-  const verifiedCommands = new Set(entries.map((entry) => stripSearchNegation(entry.normalized.command)))
+  const isListed = (required: NormalizedCheck): boolean => entries.some(({ normalized }) =>
+    (required.cwd === '.' || normalized.cwd === required.cwd)
+    && (normalized.command === required.command || normalized.command === `! ${required.command}`))
   for (const rawRequired of input.requiredCommands) {
-    const required = normalizeCheck({ command: rawRequired, cwd: '.' }).command
-    if (verifiedCommands.has(stripSearchNegation(required))) continue
-    const parts = required
+    const required = normalizeCheck({ command: rawRequired, cwd: '.' })
+    if (isListed(required)) continue
+    const parts = required.command
       .split('&&')
-      .map((part) => stripSearchNegation(normalizeCheck({ command: part.trim(), cwd: '.' }).command))
-      .filter((part) => part.length > 0)
-    if (parts.length > 1 && parts.every((part) => verifiedCommands.has(part))) continue
+      .map((part) => normalizeCheck({ command: part, cwd: required.cwd }))
+      .filter((part) => part.command.length > 0)
+    if (parts.length > 1 && parts.every(isListed)) continue
     problems.push(
-      `\`${required}\`: named in the plan's Verification but missing from \`verification\`; run it with loop-check, or list it as not-run and explain why in deviations`,
+      `\`${formatRequiredCheck(required)}\`: named in the plan's Verification but missing from \`verification\`; run it with loop-check, or list it as not-run and explain why in deviations`,
     )
   }
 
@@ -281,8 +296,8 @@ export type LoopCheckRunResult =
 function findDenyMatch(command: string, denyRules: readonly AutoApproveDenyRule[]) {
   if (denyRules.length === 0) return undefined
   const segments = command
-    .split(/&&|\|\||;|\||\n/)
-    .map((segment) => segment.trim())
+    .split(/[;|&\n(){}`]/)
+    .map((segment) => segment.trim().replace(/^(?:!\s+|[A-Za-z_]\w*=\S*\s+)+/, ''))
     .filter((segment) => segment.length > 0)
   const resources = [command, ...segments]
   for (const action of SHELL_DENY_ACTIONS) {

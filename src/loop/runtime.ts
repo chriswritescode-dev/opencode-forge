@@ -211,7 +211,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
   )
   let getParentSessionId = deps.getParentSessionId
 
-  const { getFallbackModelForSession, captureLoopSessionUsage } = createUsageCapture({ client, logger, getConfig, projectId, loopSessionUsageRepo })
+  const { getFallbackModelForSession, captureLoopSessionUsage } = createUsageCapture({ client, logger, getConfig, getLoopExecutionModel: (loopName) => loopService.getAnyState(loopName)?.executionModel, projectId, loopSessionUsageRepo })
 
   const { sendPromptWithFallback, getLastAssistantInfo } = createPromptDispatch({ client, logger, getConfig, loopService, projectId })
 
@@ -383,7 +383,33 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     return busy.filter((sessionId) => sessionId !== state.sessionId)
   }
 
+  async function findBusyDirectChildren(state: LoopState): Promise<string[]> {
+    try {
+      const [children, statuses] = await Promise.all([
+        client.session.children({ sessionID: state.sessionId, directory: state.worktreeDir }),
+        fetchSessionStatuses(state.worktreeDir),
+      ])
+      return children
+        .map((child) => child.id)
+        .filter((sessionId) => statuses?.[sessionId]?.type === 'busy' || statuses?.[sessionId]?.type === 'retry')
+    } catch (err) {
+      logger.log(`Loop: could not list remaining child sessions for ${state.loopName ?? 'unknown'}: ${err instanceof Error ? err.message : String(err)}`)
+      return []
+    }
+  }
+
   async function abortLoopSessionTree(state: LoopState, childSessions: string[]): Promise<void> {
+    let remaining = childSessions
+    for (let round = 0; round < MAX_RETRIES; round++) {
+      await abortChildSessions(state, remaining)
+      await client.session.abort({ sessionID: state.sessionId, directory: state.worktreeDir })
+      remaining = await findBusyDirectChildren(state)
+      if (remaining.length === 0) return
+    }
+    logger.error(`Loop: child sessions kept running after ${String(MAX_RETRIES)} aborts for ${state.loopName ?? 'unknown'}: ${remaining.join(', ')}`)
+  }
+
+  async function abortChildSessions(state: LoopState, childSessions: string[]): Promise<void> {
     for (const childSessionId of childSessions) {
       try {
         await client.session.abort({ sessionID: childSessionId, directory: state.worktreeDir })
@@ -412,7 +438,6 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       }
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
-    await client.session.abort({ sessionID: state.sessionId, directory: state.worktreeDir })
   }
 
   function clearHandoffDeferTimer(loopName: string): void {

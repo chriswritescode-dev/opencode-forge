@@ -66,6 +66,7 @@ export const FORGE_REQUIRED_PERMISSIONS: ReadonlySet<string> = new Set([
   'plan-read',
   'section-read',
   'plan-adjust',
+  LOOP_CHECK_TOOL_NAME,
   'bash',
   'read',
 ])

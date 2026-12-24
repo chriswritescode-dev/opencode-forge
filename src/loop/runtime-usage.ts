@@ -9,6 +9,7 @@ export interface UsageCaptureDeps {
   client: ForgeClient
   logger: Logger
   getConfig: () => PluginConfig
+  getLoopExecutionModel: (loopName: string) => string | undefined
   projectId: string
   loopSessionUsageRepo?: LoopSessionUsageRepo
 }
@@ -85,7 +86,7 @@ export interface UsageCapture {
 }
 
 export function createUsageCapture(deps: UsageCaptureDeps): UsageCapture {
-  const { client, logger, getConfig, projectId, loopSessionUsageRepo } = deps
+  const { client, logger, getConfig, getLoopExecutionModel, projectId, loopSessionUsageRepo } = deps
 
   function getFallbackModelForSession(state: LoopState, phase: LoopState['phase']): string | undefined {
     return resolveUsageFallbackModelLabel(getConfig(), state, phase)
@@ -108,7 +109,7 @@ export function createUsageCapture(deps: UsageCaptureDeps): UsageCapture {
         directory: input.directory,
         role: input.role,
         fallbackModel: input.fallbackModel,
-        childFallbackModel: getConfig().executionModel,
+        childFallbackModel: getLoopExecutionModel(input.loopName) ?? getConfig().executionModel,
         logger,
       })
 

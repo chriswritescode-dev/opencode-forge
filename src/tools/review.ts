@@ -165,7 +165,7 @@ export function createReviewTools(ctx: ToolContext) {
       args: {
         file: z.string().describe('The file path of the finding to delete'),
         line: z.number().describe('The line number of the finding to delete'),
-        sectionIndex: z.number().optional().describe('Optional section label. Defaults to the current section while a lead is working on one, otherwise null.'),
+        sectionIndex: z.number().optional().describe('Optional section label. Omit to delete the matching finding whatever its section: one with no section first, otherwise the highest section label.'),
         crossSection: z.boolean().optional().describe('Set to true to delete cross-section findings (sectionIndex=null). Overrides sectionIndex.'),
       },
       execute: async (args, toolCtx) => {

@@ -157,7 +157,8 @@ describe('captureLoopSessionUsage', () => {
     const capture = createUsageCapture({
       client,
       logger: createMockLogger(),
-      getConfig: () => ({ executionModel: 'minion/model' }),
+      getConfig: () => ({ executionModel: 'configured/model' }),
+      getLoopExecutionModel: () => 'minion/model',
       projectId: 'proj',
       loopSessionUsageRepo: repo,
     })
@@ -201,6 +202,7 @@ describe('captureLoopSessionUsage', () => {
       client: buildClient().client,
       logger: createMockLogger(),
       getConfig: () => ({}),
+      getLoopExecutionModel: () => undefined,
       projectId: 'proj',
       loopSessionUsageRepo: repo,
     })
@@ -216,6 +218,7 @@ describe('captureLoopSessionUsage', () => {
       client: buildClient().client,
       logger: createMockLogger(),
       getConfig: () => ({}),
+      getLoopExecutionModel: () => undefined,
       projectId: 'proj',
       loopSessionUsageRepo: repo,
     })

@@ -156,7 +156,7 @@ describe('extractRequiredCheckCommands', () => {
       'pnpm run build',
       'VAR=1 pnpm lint',
       'pnpm typecheck',
-      'pnpm build',
+      'cd packages/app && pnpm build',
     ])
   })
 
@@ -164,6 +164,33 @@ describe('extractRequiredCheckCommands', () => {
     const plan = '### Verification\n- `! rg -n "oldSymbol" src`\n- `! important`\n'
 
     expect(extractRequiredCheckCommands(plan)).toEqual(['! rg -n "oldSymbol" src'])
+  })
+
+  test('keeps the directory of a check and joins continued lines', () => {
+    const plan = [
+      '### Verification',
+      '```sh',
+      'cd packages/a && pnpm test',
+      'cd packages/b && pnpm test',
+      'cd "my app" && pnpm test',
+      'pnpm test \\',
+      '  --project node \\',
+      '  test/a.test.ts',
+      '```',
+    ].join('\n')
+
+    expect(extractRequiredCheckCommands(plan)).toEqual([
+      'cd packages/a && pnpm test',
+      'cd packages/b && pnpm test',
+      "cd 'my app' && pnpm test",
+      'pnpm test --project node test/a.test.ts',
+    ])
+  })
+
+  test('ignores inline results that start with a number, a flag, or an exit code', () => {
+    const plan = '### Verification\n- `pnpm lint` reports `0 errors`, `--fix is unused`, and `exit 0`\n'
+
+    expect(extractRequiredCheckCommands(plan)).toEqual(['pnpm lint'])
   })
 
   test('scans the whole plan when there are no section markers', () => {
@@ -268,21 +295,41 @@ describe('validateCheckClaims', () => {
     ).toEqual([])
   })
 
-  test('ignores a leading ! when matching required commands but looks up the exact negated command', () => {
-    const findLatest = vi.fn((command: string) =>
-      command === `! rg -n "oldSymbol" src` ? { exitCode: 0, stateBefore: currentState, stateAfter: currentState } : null,
-    )
-    const negated = passClaim({ command: '! rg -n "oldSymbol" src' })
-    expect(validate([negated], findLatest, { requiredCommands: ['rg -n "oldSymbol" src'] })).toEqual([])
+  test('accepts a negated run for a plan search, but never the plain search for a negated check', () => {
+    const findLatest = () => ({ exitCode: 0, stateBefore: currentState, stateAfter: currentState })
+    const plain = 'rg -n "oldSymbol" src'
+    const negated = `! ${plain}`
+
+    expect(validate([passClaim({ command: negated })], findLatest, { requiredCommands: [plain] })).toEqual([])
+    expect(validate([passClaim({ command: negated })], findLatest, { requiredCommands: [negated] })).toEqual([])
+    const wrongWay = validate([passClaim({ command: plain })], findLatest, { requiredCommands: [negated] })
+    expect(wrongWay).toHaveLength(1)
+    expect(wrongWay[0]).toContain('missing from `verification`')
+  })
+
+  test('looks up the recorded run of the exact claimed command', () => {
+    const findLatest = vi.fn(() => null)
+    expect(validate([passClaim({ command: '! rg -n "oldSymbol" src' })], findLatest))
+      .toEqual(['`! rg -n "oldSymbol" src` (.): no loop-check run recorded'])
     expect(findLatest).toHaveBeenCalledWith('! rg -n "oldSymbol" src', '.')
+  })
 
-    const findLatestPlain = (command: string) =>
-      command === 'rg -n "oldSymbol" src' ? { exitCode: 0, stateBefore: currentState, stateAfter: currentState } : null
-    const viaNegated = validate([passClaim({ command: 'rg -n "oldSymbol" src' })], findLatestPlain, { requiredCommands: ['! rg -n "oldSymbol" src'] })
-    expect(viaNegated).toEqual([])
+  test('requires a check the plan runs in a directory to be verified in that directory', () => {
+    const findLatest = () => ({ exitCode: 0, stateBefore: currentState, stateAfter: currentState })
+    const requiredCommands = ['cd packages/a && pnpm test', 'cd packages/b && pnpm lint && pnpm test']
 
-    const wrongLookup = validate([passClaim({ command: 'rg -n "oldSymbol" src' })], findLatest as (command: string, cwd: string) => LatestCheckFacts | null)
-    expect(wrongLookup).toEqual(['`rg -n "oldSymbol" src` (.): no loop-check run recorded'])
+    const problems = validate([
+      passClaim({ cwd: 'packages/a' }),
+      passClaim({ command: 'pnpm lint', cwd: 'packages/b' }),
+    ], findLatest, { requiredCommands })
+    expect(problems).toHaveLength(1)
+    expect(problems[0]).toContain('`cd packages/b && pnpm lint && pnpm test`')
+
+    expect(validate([
+      passClaim({ command: 'cd packages/a && pnpm test' }),
+      passClaim({ command: 'pnpm lint', cwd: 'packages/b' }),
+      passClaim({ cwd: 'packages/b' }),
+    ], findLatest, { requiredCommands })).toEqual([])
   })
 })
 
@@ -427,6 +474,22 @@ describe('runLoopCheck unsandboxed', () => {
     expect(existsSync(join(worktreeDir, 'should-not-exist'))).toBe(false)
     expect(repo.list(projectId, loopName)).toEqual([])
     expect(existsSync(join(worktreeDir, '.forge/checks/ses_a.md'))).toBe(false)
+  })
+
+  test.each([
+    '! rm -rf build',
+    'true & rm -rf build',
+    'FORCE=1 rm -rf build',
+    '(rm -rf build)',
+    'echo $(rm -rf build)',
+  ])('refuses the denied command in %s', async (command) => {
+    const worktreeDir = createRepo()
+    const { repo, projectId, loopName, baseDeps, input } = setupRun(worktreeDir)
+
+    const result = await runLoopCheck(baseDeps({ denyRules: [{ action: 'shell', resource: 'rm -rf *' }] }), input({ command }))
+
+    expect(result.ok).toBe(false)
+    expect(repo.list(projectId, loopName)).toEqual([])
   })
 
   test('refuses to run on the host when the sandbox is required but unavailable', async () => {

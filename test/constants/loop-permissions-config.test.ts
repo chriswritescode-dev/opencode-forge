@@ -81,7 +81,7 @@ describe('parseLoopPermissionRules', () => {
 
   it('drops blanket denies of Forge-required permissions with a distinct warning', () => {
     const result = parseLoopPermissionRules({
-      deny: ['review-read', 'plan-read', 'section-read', 'plan-adjust', 'bash', 'read'],
+      deny: ['review-read', 'plan-read', 'section-read', 'plan-adjust', 'loop-check', 'bash', 'read'],
     })
     expect(result.rules).toEqual([])
     expect(result.warnings).toEqual([
@@ -89,6 +89,7 @@ describe('parseLoopPermissionRules', () => {
       'loop.permissions.deny entry "plan-read" is ignored: a blanket deny of this tool breaks the loop — scope it with a pattern instead',
       'loop.permissions.deny entry "section-read" is ignored: a blanket deny of this tool breaks the loop — scope it with a pattern instead',
       'loop.permissions.deny entry "plan-adjust" is ignored: a blanket deny of this tool breaks the loop — scope it with a pattern instead',
+      'loop.permissions.deny entry "loop-check" is ignored: a blanket deny of this tool breaks the loop — scope it with a pattern instead',
       'loop.permissions.deny entry "bash" is ignored: a blanket deny of this tool breaks the loop — scope it with a pattern instead',
       'loop.permissions.deny entry "read" is ignored: a blanket deny of this tool breaks the loop — scope it with a pattern instead',
     ])

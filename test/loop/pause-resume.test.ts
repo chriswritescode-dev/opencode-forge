@@ -228,6 +228,38 @@ describe('loop pause and resume', () => {
       expect(aborted).toEqual(['busy-child-one', 'busy-child-two', state.sessionId])
       expect(loopService.getAnyState(state.loopName)!.status).toBe('paused')
     })
+
+    test.each(['pause', 'terminate'] as const)('%s also aborts a child the session launched while its children were being aborted', async (action) => {
+      const state = makeLoopState({ loopName: nextLoopName(`${action}-late-child`), worktree: false })
+      const busy = new Set(['busy-child'])
+      const children = ['busy-child']
+      const { client, calls } = createFakeForgeClient({
+        session: {
+          status: async () => Object.fromEntries([...busy].map((id) => [id, { type: 'busy' }])) as any,
+          children: async () => children.map((id) => ({ id, parentID: state.sessionId })) as any,
+          abort: async (params: { sessionID: string }) => {
+            busy.delete(params.sessionID)
+            if (params.sessionID !== 'busy-child') return
+            children.push('late-child')
+            busy.add('late-child')
+          },
+        },
+      })
+      const { loop } = buildRuntime({
+        client,
+        getParentSessionId: async (sessionId) => (sessionId === state.sessionId ? null : state.sessionId),
+      })
+      loop.start({ state })
+
+      if (action === 'pause') await loop.pause(state.loopName)
+      else await loop.terminate(state.loopName, { kind: 'user_aborted' })
+
+      const aborted = calls
+        .filter(c => c.method === 'session.abort')
+        .map(c => (c.params as { sessionID: string }).sessionID)
+      expect(aborted).toEqual(['busy-child', state.sessionId, 'late-child', state.sessionId])
+      expect(busy.size).toBe(0)
+    })
   })
 
   describe('resume', () => {

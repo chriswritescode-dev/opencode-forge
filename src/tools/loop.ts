@@ -453,7 +453,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
         logger,
         {
           fallbackModel: resolveUsageFallbackModelLabel(config, state, state.phase),
-          childFallbackModel: config.executionModel,
+          childFallbackModel: state.executionModel ?? config.executionModel,
           role: usageRoleForPhase(state.phase),
         },
       ) : null
@@ -550,7 +550,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
           logger,
           {
             fallbackModel: resolveUsageFallbackModelLabel(config, state, state.phase),
-            childFallbackModel: config.executionModel,
+            childFallbackModel: state.executionModel ?? config.executionModel,
             role: usageRoleForPhase(state.phase),
           },
         )

@@ -51,7 +51,7 @@ export function buildBackgroundStallPrompt(role: LoopHandoffRole, jobs: Backgrou
 }
 
 export function buildModelSwitchPrompt(phasePrompt: string): string {
-  return `The previous model reached a provider limit, so this session now runs on another model. Work done earlier in this session still counts: check what is already finished and continue from there instead of starting over. The full instructions follow again.\n\n${phasePrompt}`
+  return `The previous model reached a provider limit, so this session now runs on another model. Work done earlier in this session still counts: check what is already finished and continue from there instead of starting over. Subagents you launched may still be running and report back here; wait for them, and do not start another one on the same files. The full instructions follow again.\n\n${phasePrompt}`
 }
 
 function joinBlocks(blocks: string[]): string {
