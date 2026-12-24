@@ -303,7 +303,7 @@ export type LoopCheckRunResult =
   | { ok: true; text: string; check: LoopCheckRow; reportError?: string }
   | { ok: false; error: string }
 
-const ASSIGNMENT_VALUES = /\b([A-Za-z_]\w*)=(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\;|&])*/g
+const ASSIGNMENT_VALUES = /\b([A-Za-z_]\w*)=(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s"'\\;|&])*/g
 const COMMAND_PREFIX = /^(?:(?:!|if|then|elif|else|while|until|do|[A-Za-z_]\w*=\S*)\s+)+/
 const COMMAND_WRAPPERS = new Set(['time', 'timeout', 'nice', 'exec', 'command', 'env', 'nohup', 'sudo', 'xargs'])
 
@@ -317,7 +317,7 @@ function findDenyMatch(command: string, denyRules: readonly AutoApproveDenyRule[
   if (denyRules.length === 0) return undefined
   const segments = [command, command.replace(ASSIGNMENT_VALUES, '$1=_')]
     .flatMap((text) => text.split(/[;|&\n(){}`]/))
-    .map((segment) => segment.trim())
+    .map((segment) => segment.replace(/^["'\s]+/, '').trimEnd())
     .filter((segment) => segment.length > 0)
     .flatMap(denyCandidates)
   const resources = [command, ...segments]

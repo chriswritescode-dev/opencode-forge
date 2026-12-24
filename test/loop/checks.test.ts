@@ -506,6 +506,8 @@ describe('runLoopCheck unsandboxed', () => {
     'OPTS="--a --b" rm -rf build',
     `true; A="x;y" B='p q' C=a\\ b rm -rf build`,
     'OUT="$(rm -rf build)" true',
+    'SHA="$(git log -1 --format="%h %s")" rm -rf build',
+    'OPTS="--a \\\n--b" rm -rf build',
   ])('refuses the denied command in %s', async (command) => {
     const worktreeDir = createRepo()
     const { repo, projectId, loopName, baseDeps, input } = setupRun(worktreeDir)
