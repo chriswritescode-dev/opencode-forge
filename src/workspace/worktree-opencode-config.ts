@@ -2,6 +2,7 @@ import { join } from 'path'
 import { existsSync, writeFileSync } from 'fs'
 import { z } from 'zod'
 import type { Logger, PluginConfig } from '../types'
+import { errorMessage } from '../utils/error-message'
 
 export type WorktreeOpencodeConfig = NonNullable<NonNullable<PluginConfig['loop']>['worktreeOpencodeConfig']>
 
@@ -107,7 +108,7 @@ export function writeWorktreeOpencodeConfig(
     return { written: true, reason: 'written', path: target }
   } catch (err) {
     logger.log(
-      `worktree-opencode-config: failed to write ${WORKTREE_OPENCODE_CONFIG_FILENAME}: ${err instanceof Error ? err.message : String(err)}`,
+      `worktree-opencode-config: failed to write ${WORKTREE_OPENCODE_CONFIG_FILENAME}: ${errorMessage(err)}`,
     )
     return { written: false, reason: 'error' }
   }

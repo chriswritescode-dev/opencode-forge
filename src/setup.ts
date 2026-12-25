@@ -11,6 +11,7 @@ import {
 import type { PluginConfig } from './types'
 import type { JsonObject, JsonValue } from './utils/json-schema'
 import { z } from 'zod'
+import { errorMessage } from './utils/error-message'
 
 export {
   resolveConfigPath,
@@ -91,7 +92,7 @@ function ensureBundledAssets(): void {
     try {
       syncBundledDir(spec.bundledDir, spec.destDir, spec.manifestPath, spec.filter)
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
+      const message = errorMessage(err)
       console.warn(`[forge] Failed to install bundled ${spec.label}: ${message}`)
     }
   }
@@ -118,7 +119,7 @@ export function loadPluginConfig(): PluginConfig {
 
     return parsed
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
+    const message = errorMessage(err)
     console.warn(`[forge] Failed to load config at ${configPath}: ${message}, using defaults`)
     return getDefaultConfig()
   }

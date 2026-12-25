@@ -7,6 +7,7 @@ import {
   workspaceCreateEmptyDirectory,
   type WorkspaceCreateError,
 } from './workspace-create-error'
+import { errorMessage } from '../utils/error-message'
 
 export interface ForgeWorkspaceEntry {
   id: string
@@ -215,7 +216,7 @@ export async function bindSessionToWorkspace(
   try {
     await client.workspace.warp(warpParams)
   } catch (err) {
-    const _warpError = err instanceof Error ? err.message : String(err)
+    const _warpError = errorMessage(err)
     ;(logger ?? console).error(`[warp] warp.failed loopName=${options?.loopName ?? 'unknown'} workspaceId=${workspaceId} sessionId=${sessionId} elapsedMs=${Date.now() - _warpStart} error="${_warpError}"`)
     ;(logger ?? console).error(`bindSessionToWorkspace: warp failed for workspace=${workspaceId} session=${sessionId}`, err)
     throw err

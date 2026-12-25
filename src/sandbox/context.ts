@@ -4,6 +4,7 @@ import type { SandboxMount } from './path'
 import type { ActiveSandbox, SandboxManager } from './manager'
 import type { SandboxRuntimeSettings } from './loop-settings'
 import { resolveLoopAllowedDirectories } from '../constants/loop'
+import { errorMessage } from '../utils/error-message'
 
 export interface SandboxContext {
   runtime: SandboxRuntime
@@ -181,7 +182,7 @@ export async function resolveSandboxContextForLoop(
     try {
       await sandboxManager.ensureRunning(state.loopName, state.worktreeDir)
     } catch (err) {
-      logger?.error(`[sandbox] ensureRunning failed for loop=${state.loopName}: ${err instanceof Error ? err.message : String(err)}`)
+      logger?.error(`[sandbox] ensureRunning failed for loop=${state.loopName}: ${errorMessage(err)}`)
       if (opts?.throwOnRestoreError) throw err
       return null
     }

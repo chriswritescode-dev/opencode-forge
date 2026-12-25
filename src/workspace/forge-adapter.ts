@@ -15,6 +15,7 @@ import { commitWorktreeChanges } from './worktree-commit'
 import { sandboxContainerName } from '../sandbox/msb'
 import { resolveSandboxExecutableContext, type SandboxExecutableManager, type SandboxExecutableContext } from '../sandbox/executable-modes'
 import { CODE_GRAPH_LINK_NAME } from '../constants/loop'
+import { errorMessage } from '../utils/error-message'
 
 const jsonObjectSchema = z.record(z.string(), z.json())
 type JsonBlock = z.infer<typeof jsonObjectSchema>
@@ -130,7 +131,7 @@ export function createForgeWorkspaceAdapter(deps: ForgeAdapterDeps): ForgeWorksp
         logger.log(`forge-adapter: added ${missing.join(', ')} to git exclude in ${directory}`)
       }
     } catch (err) {
-      logger.log(`forge-adapter: could not update git exclude: ${err instanceof Error ? err.message : String(err)}`)
+      logger.log(`forge-adapter: could not update git exclude: ${errorMessage(err)}`)
     }
   }
 
@@ -165,7 +166,7 @@ export function createForgeWorkspaceAdapter(deps: ForgeAdapterDeps): ForgeWorksp
     if (!sandboxManager || !name) return
 
     await sandboxManager.stop(name).catch((err) => {
-      logger.log(`forge-adapter: sandbox stop failed for ${name}: ${err instanceof Error ? err.message : String(err)}`)
+      logger.log(`forge-adapter: sandbox stop failed for ${name}: ${errorMessage(err)}`)
     })
   }
 

@@ -1,4 +1,5 @@
 import type { WorkspaceCreateResult } from '../client/port'
+import { errorMessage } from '../utils/error-message'
 
 export type WorkspaceCreateFailureReason =
   | 'experimental-workspaces-disabled'
@@ -45,7 +46,7 @@ function isExperimentalWorkspacesDisabled(text: string): boolean {
 }
 
 export function classifyWorkspaceCreateThrow(cause: unknown): WorkspaceCreateError {
-  const text = cause instanceof Error ? cause.message : String(cause)
+  const text = errorMessage(cause)
 
   if (!text || text === 'undefined' || text === 'null' || isExperimentalWorkspacesDisabled(text)) {
     return {

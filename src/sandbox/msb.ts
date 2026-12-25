@@ -785,7 +785,7 @@ export function createMsbRuntime(logger: Logger, opts?: { run?: CommandRunner })
     try {
       await removeNamedVolumes(volumes)
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err)
+      const errMsg = errorMessage(err)
       logger.log(`Sandbox: failed to remove named volumes ${volumes.join(', ')} for ${name}: ${errMsg}`)
     }
   }
@@ -877,7 +877,7 @@ export function createMsbRuntime(logger: Logger, opts?: { run?: CommandRunner })
       }
       return { ok: true }
     } catch (err) {
-      return { ok: false, reason: err instanceof Error ? err.message : String(err) }
+      return { ok: false, reason: errorMessage(err) }
     }
   }
 

@@ -4,6 +4,7 @@ import type { Logger } from '../types'
 import type { SandboxContext } from '../sandbox/context'
 import { executeSandboxGlob, executeSandboxGrep } from '../sandbox/exec-fs'
 import { canonicalizeExistingPath, canonicalizePath, expandHomePath, findContainingMount, isInsideAnyMount } from '../sandbox/path'
+import { errorMessage } from '../utils/error-message'
 
 export const WRITE_FILE_TOOLS: ReadonlySet<string> = new Set(['edit', 'write', 'patch'])
 const FILE_TOOLS: ReadonlySet<string> = new Set(['read', ...WRITE_FILE_TOOLS])
@@ -95,7 +96,7 @@ export function createSandboxToolBeforeHook(deps: SandboxToolHookDeps): ToolBefo
         )
         pendingResults.set(input.callID, { result, storedAt: Date.now() })
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
+        const message = errorMessage(err)
         deps.logger.log(`[sandbox-hook] glob failed for callID ${input.callID}: ${message}`)
         pendingResults.set(input.callID, { result: `Glob failed: ${message}`, storedAt: Date.now() })
       }
@@ -119,7 +120,7 @@ export function createSandboxToolBeforeHook(deps: SandboxToolHookDeps): ToolBefo
         )
         pendingResults.set(input.callID, { result, storedAt: Date.now() })
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
+        const message = errorMessage(err)
         deps.logger.log(`[sandbox-hook] grep failed for callID ${input.callID}: ${message}`)
         pendingResults.set(input.callID, { result: `Grep failed: ${message}`, storedAt: Date.now() })
       }

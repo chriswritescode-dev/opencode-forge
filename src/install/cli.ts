@@ -33,6 +33,7 @@ import {
 } from './plugin-link'
 import { MSB_INSTALL_COMMAND } from '../sandbox/msb'
 import type { OrphanFile, PlannedFile } from '../utils/bundled-sync'
+import { errorMessage } from '../utils/error-message'
 
 interface CliOptions {
   mode: 'interactive' | 'force' | 'keep' | 'yes'
@@ -380,7 +381,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((cause: unknown) => {
-  const message = cause instanceof Error ? cause.message : String(cause)
+  const message = errorMessage(cause)
   stdout.write(`\nInstaller failed: ${message}\n`)
   process.exitCode = 1
 })

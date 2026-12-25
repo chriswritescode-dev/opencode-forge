@@ -12,6 +12,7 @@ import { defaultGitService, type GitService } from '../utils/git-service'
 import { canonicalizePath, expandHomePath, isSameOrDescendantPath, type SandboxMount } from './path'
 import { HOST_SESSION_KEY_PREFIX } from './session-controller'
 import { formatTemplateBuildCommands, type SandboxImageExtension } from './template'
+import { errorMessage } from '../utils/error-message'
 
 export interface SandboxManagerConfig {
   image: string
@@ -404,7 +405,7 @@ export function createSandboxManager(
       const fallback = skillDirCache.has(absolute)
         ? 'the previously resolved skill directories'
         : config.fallbackSkillsDir ? `the fallback skills directory ${config.fallbackSkillsDir}` : 'no skills mount'
-      logger.log(`Sandbox: could not list skills for ${absolute}; using ${fallback}: ${err instanceof Error ? err.message : String(err)}`)
+      logger.log(`Sandbox: could not list skills for ${absolute}; using ${fallback}: ${errorMessage(err)}`)
     } finally {
       if (timer) clearTimeout(timer)
     }
@@ -472,7 +473,7 @@ export function createSandboxManager(
     try {
       mkdirSync(resolved, { recursive: true })
     } catch (err) {
-      logger.log(`Sandbox: skipping temp mount; could not create ${resolved}: ${err instanceof Error ? err.message : String(err)}`)
+      logger.log(`Sandbox: skipping temp mount; could not create ${resolved}: ${errorMessage(err)}`)
       return undefined
     }
     if (resolved === workspaceDir || resolved.startsWith(workspaceDir + '/')) return undefined
@@ -612,7 +613,7 @@ export function createSandboxManager(
         try {
           await runtime.removeSandbox(containerName)
         } catch (removeErr) {
-          logger.log(`Sandbox: could not remove ${containerName} after a port conflict: ${removeErr instanceof Error ? removeErr.message : String(removeErr)}`)
+          logger.log(`Sandbox: could not remove ${containerName} after a port conflict: ${errorMessage(removeErr)}`)
         }
       }
     }
@@ -671,7 +672,7 @@ export function createSandboxManager(
       try {
         content = (await readFile(path, 'utf8')).trim()
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
+        const message = errorMessage(err)
         warnEnvFileSkipped(source.name, `could not read ${path}: ${message}`)
         continue
       }
@@ -745,7 +746,7 @@ export function createSandboxManager(
         try {
           value = (await readFile(path, 'utf8')).trim()
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
+          const message = errorMessage(err)
           warnSecretFileSkipped(env, `could not read ${path}: ${message}`)
           continue
         }
@@ -967,7 +968,7 @@ export function createSandboxManager(
       try {
         await runtime.removeSandbox(containerName)
       } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err)
+        const errMsg = errorMessage(err)
         logger.log(`Sandbox ${containerName} removal: ${errMsg}`)
       }
       return
@@ -979,7 +980,7 @@ export function createSandboxManager(
       logger.log(`Sandbox ${containerName} removed`)
     } catch (err) {
       removalError = err
-      const errMsg = err instanceof Error ? err.message : String(err)
+      const errMsg = errorMessage(err)
       logger.log(`Sandbox ${containerName} removal: ${errMsg}`)
     } finally {
       activeSandboxes.delete(worktreeName)
@@ -1039,7 +1040,7 @@ export function createSandboxManager(
         warnedSandboxVars.delete(name)
         logger.log(`Removed orphaned sandbox: ${name}`)
       } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err)
+        const errMsg = errorMessage(err)
         logger.error(`Failed to remove orphaned sandbox ${name}: ${errMsg}`)
       }
     }

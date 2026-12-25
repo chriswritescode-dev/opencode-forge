@@ -262,7 +262,7 @@ async function cleanupSandbox(loopName: string, dryRun: boolean, runtime: Sandbo
     console.log(`  ✓ msb rm --force ${sandboxName}`)
     return true
   } catch (err) {
-    console.error(`  ✗ msb rm --force ${sandboxName}: ${err instanceof Error ? err.message : String(err)}`)
+    console.error(`  ✗ msb rm --force ${sandboxName}: ${errorMessage(err)}`)
     return false
   }
 }
@@ -291,7 +291,7 @@ async function main(): Promise<void> {
 
 if (import.meta.main) {
   main().catch((err) => {
-    console.error(err instanceof Error ? err.message : String(err))
+    console.error(errorMessage(err))
     process.exit(1)
   })
 }

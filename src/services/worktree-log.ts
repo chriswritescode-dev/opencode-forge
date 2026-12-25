@@ -4,6 +4,7 @@ import { homedir } from 'os'
 import type { PluginConfig, Logger } from '../types'
 import type { LoopUsageSummary } from '../loop/token-usage'
 import { formatUsageSummary } from '../utils/loop-format'
+import { errorMessage } from '../utils/error-message'
 
 export interface WorktreeLogContext {
   projectDir: string
@@ -73,7 +74,7 @@ export function resolveWorktreeLogTarget(
     
     return { hostPath: resolvedPath }
   } catch (err) {
-    const errorMsg = err instanceof Error ? err.message : String(err)
+    const errorMsg = errorMessage(err)
     logger?.error(`Worktree logging: failed to resolve directory "${directory}": ${errorMsg}`)
     return null
   }
@@ -89,7 +90,7 @@ export function ensureWorktreeLogDirectory(hostPath: string, logger?: Logger): b
     appendFileSync(testFile, '')
     return true
   } catch (err) {
-    const errorMsg = err instanceof Error ? err.message : String(err)
+    const errorMsg = errorMessage(err)
     logger?.error(`Worktree logging: failed to validate directory "${hostPath}": ${errorMsg}`)
     return false
   }

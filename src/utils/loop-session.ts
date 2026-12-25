@@ -3,6 +3,7 @@ import type { Logger } from '../types'
 import { bindSessionToWorkspace } from '../workspace/forge-worktree'
 import { buildLoopPermissionRuleset } from '../constants/loop'
 import { publishToast } from './toast'
+import { errorMessage } from './error-message'
 
 export async function deleteSessionBestEffort(
   client: ForgeClient,
@@ -80,7 +81,7 @@ export async function createLoopSessionWithWorkspace(
       input.logger.log(`[warp] bind.complete loopName="${input.loopName ?? 'unknown'}" workspaceId=${input.workspaceId} sessionId=${result.sessionId} elapsedMs=${Date.now() - _bindStart}`)
     } catch (bindErr) {
       input.logger.error(`${input.logPrefix}: failed to bind session to workspace; clearing workspace id`, bindErr)
-      input.logger.log(`[warp] bind.failed loopName="${input.loopName ?? 'unknown'}" workspaceId=${input.workspaceId} sessionId=${result.sessionId} elapsedMs=${Date.now() - _bindStart} error="${bindErr instanceof Error ? bindErr.message : String(bindErr)}"`)
+      input.logger.log(`[warp] bind.failed loopName="${input.loopName ?? 'unknown'}" workspaceId=${input.workspaceId} sessionId=${result.sessionId} elapsedMs=${Date.now() - _bindStart} error="${errorMessage(bindErr)}"`)
       result.bindFailed = true
       result.bindError = bindErr
     }

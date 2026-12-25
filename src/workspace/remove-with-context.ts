@@ -1,6 +1,7 @@
 import type { ForgeClient } from '../client/port'
 import type { PendingTeardownRegistry } from './pending-teardown'
 import type { Logger } from '../types'
+import { errorMessage } from '../utils/error-message'
 
 export interface RemoveWithDeps {
   client: ForgeClient
@@ -39,7 +40,7 @@ export async function removeForgeWorkspaceWithContext(
     logger.log(`[remove-with-context] removed workspace ${workspaceId} for loop ${loopName} (action=${action})`)
     return { ok: true }
   } catch (err) {
-    const error = err instanceof Error ? err.message : String(err)
+    const error = errorMessage(err)
     logger.error(`[remove-with-context] workspace.remove threw for ${workspaceId}`, err)
     return { ok: false, error }
   } finally {

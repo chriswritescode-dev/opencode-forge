@@ -541,7 +541,7 @@ export function createLoopService(
         fallbackReason = 'The previous attempt was not audited, its checkpoint is unavailable, or the plan/workspace changed; review the full scope.'
       }
     } catch (err) {
-      fallbackReason = `Checkpoint unavailable: ${err instanceof Error ? err.message : String(err)}. Review the full scope.`
+      fallbackReason = `Checkpoint unavailable: ${errorMessage(err)}. Review the full scope.`
       logger.log(`Loop: ${fallbackReason}`)
     }
     let recorded: LoopAttemptRow | null = null

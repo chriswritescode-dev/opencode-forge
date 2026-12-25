@@ -64,6 +64,7 @@ import { truncateAtWordBoundary } from '../utils/format'
 import { buildBackgroundStallPrompt, buildHandoffNudgePrompt, buildLoopResumePrompt, buildModelSwitchPrompt } from './prompts'
 import { formatCoderHandoff, formatPostActionReport, formatPostActionSummary, formatReviewResult, formatSectionSummary, handoffCompletionKey, handoffRoleForPhase, parseHandoffWriteInput, type HandoffArgs, type LoopHandoffRecordFor, type LoopHandoffRole } from './handoff'
 import { z, type ZodError } from 'zod'
+import { errorMessage } from '../utils/error-message'
 
 export interface LoopEvent {
   type: string
@@ -352,7 +353,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       }
       loopService.setSectionCheckpointCommit(state.loopName, idx, sha)
     } catch (err) {
-      logger.log(`Loop: could not record the section checkpoint commit for ${state.loopName ?? 'unknown'}: ${err instanceof Error ? err.message : String(err)}`)
+      logger.log(`Loop: could not record the section checkpoint commit for ${state.loopName ?? 'unknown'}: ${errorMessage(err)}`)
     }
   }
 
@@ -494,7 +495,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         .map((child) => child.id)
         .filter((sessionId) => statuses[sessionId]?.type === 'busy' || statuses[sessionId]?.type === 'retry')
     } catch (err) {
-      logger.log(`Loop: could not list remaining child sessions for ${state.loopName ?? 'unknown'}: ${err instanceof Error ? err.message : String(err)}`)
+      logger.log(`Loop: could not list remaining child sessions for ${state.loopName ?? 'unknown'}: ${errorMessage(err)}`)
       return null
     }
   }
@@ -507,7 +508,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         await client.session.abort({ sessionID: state.sessionId, directory: state.worktreeDir })
       } catch (err) {
         if (round === 0) throw err
-        logger.log(`Loop: could not abort session ${state.sessionId} again for ${state.loopName ?? 'unknown'}: ${err instanceof Error ? err.message : String(err)}`)
+        logger.log(`Loop: could not abort session ${state.sessionId} again for ${state.loopName ?? 'unknown'}: ${errorMessage(err)}`)
       }
       remaining = await findBusyDirectChildren(state)
       if (remaining?.length === 0) return
@@ -521,7 +522,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       try {
         await client.session.abort({ sessionID: childSessionId, directory: state.worktreeDir })
       } catch (err) {
-        logger.log(`Loop: could not abort child session ${childSessionId} for ${state.loopName ?? 'unknown'}: ${err instanceof Error ? err.message : String(err)}`)
+        logger.log(`Loop: could not abort child session ${childSessionId} for ${state.loopName ?? 'unknown'}: ${errorMessage(err)}`)
       }
     }
     if (childSessions.length > 0) {
@@ -532,7 +533,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         try {
           statuses = await fetchSessionStatuses(state.worktreeDir)
         } catch (err) {
-          logger.log(`Loop: could not poll child session statuses for ${state.loopName ?? 'unknown'}: ${err instanceof Error ? err.message : String(err)}`)
+          logger.log(`Loop: could not poll child session statuses for ${state.loopName ?? 'unknown'}: ${errorMessage(err)}`)
           break
         }
         if (!statuses) break
@@ -562,7 +563,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       if (busySessions.length > 0) reason = `Loop sessions are still busy or retrying: ${busySessions.join(', ')}`
       else if (isPromptQueued(state.sessionId)) reason = 'A prompt is still queued in the session inbox'
     } catch (err) {
-      reason = err instanceof Error ? err.message : String(err)
+      reason = errorMessage(err)
     }
     const fresh = loopService.getActiveState(loopName)
     if (!fresh || fresh.sessionId !== state.sessionId || fresh.phase !== state.phase) return true
@@ -620,7 +621,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       try {
         busyChildren = await findBusyChildSessions(state)
       } catch (err) {
-        return { ok: false, error: `Could not check subagent sessions: ${err instanceof Error ? err.message : String(err)}` }
+        return { ok: false, error: `Could not check subagent sessions: ${errorMessage(err)}` }
       }
       if (busyChildren.length > 0) {
         return { ok: false, error: `Wait for these subagent sessions to finish, then call the tool again: ${busyChildren.join(', ')}` }
@@ -641,7 +642,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         if (deps.loopChecksRepo) {
           const checksRepo = deps.loopChecksRepo
           const currentState = await computeWorktreeState(state.worktreeDir, logger).catch((err) => {
-            logger.log(`Loop: could not compute worktree state for handoff validation in ${state.loopName}: ${err instanceof Error ? err.message : String(err)}`)
+            logger.log(`Loop: could not compute worktree state for handoff validation in ${state.loopName}: ${errorMessage(err)}`)
             return null
           })
           const verification = payload.verification.map((entry) => ({
@@ -1155,7 +1156,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     try {
       busyChildSessions = await findBusyChildSessions(state)
     } catch (err) {
-      logger.log(`Loop: could not list child sessions while terminating ${loopName}: ${err instanceof Error ? err.message : String(err)}`)
+      logger.log(`Loop: could not list child sessions while terminating ${loopName}: ${errorMessage(err)}`)
     }
 
     for (const [sid, ln] of sessionToLoop) {
@@ -2425,24 +2426,23 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
           logger.log(`Loop: ignoring stale error event for session ${eventSessionId} (current=${state.sessionId})`)
           return
         }
+        const sessionErrorText = errorProps?.error?.data?.message ?? errorName ?? 'unknown error'
         if (state.phase === 'auditing') {
-          const errorMessage = errorProps?.error?.data?.message ?? errorName ?? 'unknown error'
-          logger.error(`Loop: audit session error for ${eventSessionId}: ${errorMessage}, restarting the review`)
-          await restartReview(loopName, state, errorMessage, 'audit-session-error')
+          logger.error(`Loop: audit session error for ${eventSessionId}: ${sessionErrorText}, restarting the review`)
+          await restartReview(loopName, state, sessionErrorText, 'audit-session-error')
           return
         }
-        const errorMessage = errorProps?.error?.data?.message ?? errorName ?? 'unknown error'
         if (state.phase === 'post_action') {
           if (loopService.getPendingHandoff(loopName)?.sessionId === eventSessionId) {
             logger.log(`Loop: post-action session ${eventSessionId} errored with a pending loop-complete for ${loopName}, completing with its report`)
             await runPostActionPhase(loopName, state)
             return
           }
-          logger.error(`Loop: post-action session error for ${eventSessionId}: ${errorMessage}, completing as best-effort`)
+          logger.error(`Loop: post-action session error for ${eventSessionId}: ${sessionErrorText}, completing as best-effort`)
           await terminateLoop(loopName, state, { kind: 'completed' })
           return
         }
-        logger.error(`Loop: session error for ${eventSessionId}: ${errorMessage}`)
+        logger.error(`Loop: session error for ${eventSessionId}: ${sessionErrorText}`)
       })
       return
     }
@@ -2754,13 +2754,13 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         try {
           childSessions = await findBusyChildSessions(state)
         } catch (err) {
-          logger.log(`Loop: could not list child sessions while pausing ${name}: ${err instanceof Error ? err.message : String(err)}`)
+          logger.log(`Loop: could not list child sessions while pausing ${name}: ${errorMessage(err)}`)
         }
         try {
           await abortLoopSessionTree(state, childSessions)
           pauseAborts.set(state.sessionId, Date.now() + PAUSE_ABORT_MARKER_TTL_MS)
         } catch (err) {
-          return { kind: 'failed', message: err instanceof Error ? err.message : String(err) }
+          return { kind: 'failed', message: errorMessage(err) }
         }
 
         clearRetryTimeout(name)
@@ -2806,7 +2806,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         } catch (err) {
           return {
             kind: 'failed',
-            message: `Loop "${name}" cannot resume: could not start its sandbox: ${err instanceof Error ? err.message : String(err)}`,
+            message: `Loop "${name}" cannot resume: could not start its sandbox: ${errorMessage(err)}`,
           }
         }
       }
@@ -2843,7 +2843,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
           if (!wasRegistered) loopRegistry.remove(projectId, name)
           loopService.setStatus(name, 'paused')
         }
-        return { kind: 'failed', message: `Loop "${name}" cannot resume: ${err instanceof Error ? err.message : String(err)}` }
+        return { kind: 'failed', message: `Loop "${name}" cannot resume: ${errorMessage(err)}` }
       }
       if (!loopService.getActiveState(name)) {
         const ended = loopService.getAnyState(name)

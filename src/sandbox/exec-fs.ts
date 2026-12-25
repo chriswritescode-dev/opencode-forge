@@ -1,6 +1,7 @@
 import { dirname } from 'path'
 import type { SandboxRuntime } from './msb'
 import type { CommandResult } from './process'
+import { errorMessage } from '../utils/error-message'
 
 const TEXT_FILE_CHUNK_LENGTH = 64 * 1024
 
@@ -32,7 +33,7 @@ export async function writeSandboxTextFile(
     }
     return { ok: true }
   } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : String(err) }
+    return { ok: false, reason: errorMessage(err) }
   }
 }
 
@@ -69,7 +70,7 @@ export async function executeSandboxGlob(
     }
     return output
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
+    const message = errorMessage(err)
     return `Glob failed: ${message}`
   }
 }
@@ -129,7 +130,7 @@ export async function executeSandboxGrep(
 
     return outputParts.join('\n')
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
+    const message = errorMessage(err)
     return `Grep failed: ${message}`
   }
 }

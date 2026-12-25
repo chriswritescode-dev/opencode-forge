@@ -2,6 +2,7 @@ import { join, resolve } from 'path'
 import { existsSync, rmSync } from 'fs'
 import type { Logger } from '../types'
 import { defaultGitService, type GitService } from './git-service'
+import { errorMessage } from './error-message'
 
 interface WorktreeCleanupInput {
   worktreeDir: string
@@ -74,7 +75,7 @@ export async function cleanupLoopWorktree(
     git.worktreePrune(gitRoot)
 
   } catch (err) {
-    result.error = err instanceof Error ? err.message : String(err)
+    result.error = errorMessage(err)
     input.logger.error(`${input.logPrefix}: failed to cleanup worktree`, err)
   }
 

@@ -908,7 +908,7 @@ export async function attachLoopToSession(
     })
     return { ok: true, loopName }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
+    const msg = errorMessage(err)
     const isAlreadyExists = msg.includes('already exists') || msg.includes('UNIQUE constraint failed')
     deps.logger.error('attachLoopToSession: unexpected error', err)
     if (!isAlreadyExists) {
@@ -1774,7 +1774,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         try {
           await deps.client.session.abort({ sessionID: latestState.sessionId })
         } catch (err) {
-          return { ok: false, error: `Could not abort active loop session ${latestState.sessionId}: ${err instanceof Error ? err.message : String(err)}` }
+          return { ok: false, error: `Could not abort active loop session ${latestState.sessionId}: ${errorMessage(err)}` }
         }
         await deps.loopHandler!.clearLoopTimers(stoppedState.loopName)
         Object.assign(stoppedState, latestState)

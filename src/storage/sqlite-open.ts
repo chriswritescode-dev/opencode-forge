@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite'
 import { mkdirSync, unlinkSync } from 'fs'
 import { dirname } from 'path'
 import { z } from 'zod'
+import { errorMessage } from '../utils/error-message'
 
 const integrityCheckRowSchema = z.object({ integrity_check: z.string() })
 const statementChangesResultSchema = z.object({ changes: z.number() })
@@ -103,7 +104,7 @@ export function openSqliteWithIntegrityGuard(
         options.validate(db)
       } catch (validateErr) {
         db.close()
-        const msg = validateErr instanceof Error ? validateErr.message : String(validateErr)
+        const msg = errorMessage(validateErr)
         console.error(`${options.label} validation failed at ${dbPath}: ${msg}`)
         deleteDatabaseFiles(dbPath)
         needsBootstrap = true
@@ -111,7 +112,7 @@ export function openSqliteWithIntegrityGuard(
       }
     }
   } catch (err) {
-    const errorMsg = err instanceof Error ? err.message : String(err)
+    const errorMsg = errorMessage(err)
     console.error(`${options.label} open failed at ${dbPath}: ${errorMsg}`)
 
     if (db) {

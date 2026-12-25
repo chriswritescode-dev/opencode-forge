@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { resolveConfigRelativePath } from '../install/paths'
 import type { SandboxSecretConfig, SandboxSecretSubstitution } from '../types'
 import { processShared } from '../utils/process-shared'
+import { errorMessage } from '../utils/error-message'
 
 const sandboxSecretViolationActionSchema = z.enum(['block', 'block-and-log', 'block-and-terminate'])
 
@@ -147,7 +148,7 @@ export async function fetchSandboxSecretValues(
       throw new Error(`Sandbox secret provider "${providerId}" did not answer within ${timeoutMs}ms`, { cause: err })
     }
     throw new Error(
-      `Sandbox secret provider "${providerId}" failed: ${err instanceof Error ? err.message : String(err)}`,
+      `Sandbox secret provider "${providerId}" failed: ${errorMessage(err)}`,
       { cause: err },
     )
   } finally {

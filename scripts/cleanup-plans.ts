@@ -6,6 +6,7 @@ import { readFlagValue } from '../src/utils/cli-flags'
 import { loadPluginConfig } from '../src/setup'
 import { resolveForgeDataDir, resolveForgeDbPath } from '../src/utils/opencode-paths'
 import { z } from 'zod'
+import { errorMessage } from '../src/utils/error-message'
 
 interface Args {
   olderThanMs: number
@@ -151,7 +152,7 @@ if (import.meta.main) {
   try {
     main()
   } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err))
+    console.error(errorMessage(err))
     process.exit(1)
   }
 }

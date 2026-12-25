@@ -35,7 +35,7 @@ async function resolveSessionDirectory(ctx: Plugin.Context, sessionID: string): 
     return session.location.directory
   } catch (err) {
     throw new Error(
-      `Forge could not resolve the location of session ${sessionID} (${err instanceof Error ? err.message : String(err)}); retry once it has started.`,
+      `Forge could not resolve the location of session ${sessionID} (${errorMessage(err)}); retry once it has started.`,
       { cause: err },
     )
   }

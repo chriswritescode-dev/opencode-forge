@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite'
 import { existsSync } from 'fs'
 import { z } from 'zod'
 import { MSB_DEFAULT_TIMEOUT } from '../sandbox/msb'
+import { errorMessage } from './error-message'
 
 const sandboxLoopRowSchema = z.object({
   sandbox: z.number(),
@@ -64,7 +65,7 @@ export async function waitForSandboxReady(opts: WaitForSandboxOptions): Promise<
       await new Promise(resolve => setTimeout(resolve, pollMs))
     }
   } catch (err) {
-    return { ready: false, reason: 'error', error: err instanceof Error ? err.message : String(err) }
+    return { ready: false, reason: 'error', error: errorMessage(err) }
   } finally {
     try { db?.close() } catch {}
   }

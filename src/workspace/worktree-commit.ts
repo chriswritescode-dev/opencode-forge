@@ -6,6 +6,7 @@ import { WORKTREE_OPENCODE_CONFIG_FILENAME } from './worktree-opencode-config'
 import { CODE_GRAPH_LINK_NAME } from '../constants/loop'
 import { isForgeCodeGraphLink } from '../loop/code-graph'
 import { querySandboxExecutablePaths, type SandboxExecutableContext } from '../sandbox/executable-modes'
+import { errorMessage } from '../utils/error-message'
 
 export type WorktreeCommitOutcome = 'committed' | 'no-changes' | 'failed'
 
@@ -17,7 +18,7 @@ function removeForgeWrittenOpencodeConfig(git: GitService, logger: Logger, direc
     rmSync(configPath, { force: true })
     logger.log(`worktree-commit: removed forge-written ${WORKTREE_OPENCODE_CONFIG_FILENAME} before commit in ${directory}`)
   } catch (err) {
-    logger.log(`worktree-commit: could not remove ${WORKTREE_OPENCODE_CONFIG_FILENAME}: ${err instanceof Error ? err.message : String(err)}`)
+    logger.log(`worktree-commit: could not remove ${WORKTREE_OPENCODE_CONFIG_FILENAME}: ${errorMessage(err)}`)
   }
 }
 
