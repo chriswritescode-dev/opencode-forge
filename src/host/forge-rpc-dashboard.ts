@@ -12,6 +12,7 @@ import type {
 } from '../utils/amendment-diff'
 import { z } from 'zod'
 import type { JsonSchemaDefinition } from '../utils/json-schema'
+import type { LoopModelChoices } from '../types'
 import { readForgeRpcResult, type ForgeRpcError } from './forge-rpc-result'
 
 function enumList<Union>() {
@@ -240,7 +241,7 @@ const DASHBOARD_DIFF_LINE_KINDS = enumList<AmendmentDiffLine['kind']>()([
   'gap',
 ])
 
-export interface ForgeLoopDetailRow {
+export interface ForgeLoopDetailRow extends LoopModelChoices {
   projectId: string
   loopName: string
   status: LoopRow['status']
@@ -254,15 +255,6 @@ export interface ForgeLoopDetailRow {
   auditCount: number
   errorCount: number
   phase: LoopRow['phase']
-  executionModel?: string
-  executionVariant?: string
-  auditorModel?: string
-  auditorVariant?: string
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
-  postActionModel?: string
-  postActionVariant?: string
   auditorFallbackIndex: number
   modelFailed: boolean
   sandbox: boolean

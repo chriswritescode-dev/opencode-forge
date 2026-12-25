@@ -1,6 +1,11 @@
 import { z } from 'zod'
 import type { JsonObject } from '../utils/json-schema'
 
+export type ModelRef = {
+  providerID: string
+  modelID: string
+}
+
 export type SessionPermissionRule = {
   permission: string
   pattern: string
@@ -49,7 +54,7 @@ export type SessionPromptAsyncParams = {
   workspace?: string
   parts?: SessionMessagePart[]
   agent?: string
-  model?: { providerID: string; modelID: string }
+  model?: ModelRef
   variant?: string
 }
 
@@ -66,11 +71,6 @@ export type SessionCompactParams = {
 export type SessionDeleteParams = {
   sessionID: string
   directory?: string
-}
-
-export type ModelContextLimitParams = {
-  providerID: string
-  modelID: string
 }
 
 export type SkillListParams = {
@@ -285,7 +285,7 @@ export interface ForgeClient {
     warp(params: WorkspaceWarpParams): Promise<void>
   }
   model: {
-    contextLimit(params: ModelContextLimitParams): Promise<number | undefined>
+    contextLimit(params: ModelRef): Promise<number | undefined>
   }
   skill: {
     list(params: SkillListParams): Promise<SkillListEntry[]>

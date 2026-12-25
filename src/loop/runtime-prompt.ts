@@ -1,21 +1,12 @@
-import type { ForgeClient, SessionPromptAsyncParams } from '../client/port'
+import type { ForgeClient, ModelRef, SessionPromptAsyncParams } from '../client/port'
 import type { Logger, PluginConfig } from '../types'
 import type { LoopService } from './service'
 import { sendLoopPrompt } from './send-loop-prompt'
 import { resolveLoopModel } from '../utils/loop-helpers'
 import { markPromptSent } from './idle-gate'
-import { promptAuditSession } from '../utils/audit-session'
+import { promptAuditSession, type AuditPromptInput } from '../utils/audit-session'
 import { DEFAULT_LOOP_AUDITOR_AGENT } from '../constants/loop'
-
-interface AuditPromptInput {
-  sessionId: string
-  worktreeDir: string
-  workspaceId?: string
-  prompt: string
-  auditorModel?: { providerID: string; modelID: string }
-  auditorVariant?: string
-  agent?: string
-}
+import type { ProviderErrorSignal } from './provider-limit'
 
 export interface PromptDispatchDeps {
   client: ForgeClient
@@ -31,22 +22,33 @@ export interface SendPromptInput {
   promptText: string
   agent: string
   role?: 'code' | 'auditor'
-  model?: { providerID: string; modelID: string } | null
-  fallbackModel?: { providerID: string; modelID: string } | null
+  model?: ModelRef | null
+  fallbackModel?: ModelRef | null
   variant?: string
   fallbackVariant?: string
 }
 
-export interface PromptDispatch {
-  sendPromptWithFallback(input: SendPromptInput): Promise<{ error?: unknown; usedModel?: { providerID: string; modelID: string } | undefined }>
+interface SendPromptWithFallbackResult {
+  error?: unknown
+  usedModel?: ModelRef | undefined
+}
 
-  getLastAssistantInfo(sessionId: string, worktreeDir: string): Promise<{ error: string | null; errorSignal: { name?: string; message?: string; statusCode?: number } | null; lastMessageRole: string }>
+interface LastAssistantInfoResult {
+  error: string | null
+  errorSignal: ProviderErrorSignal | null
+  lastMessageRole: string
+}
+
+export interface PromptDispatch {
+  sendPromptWithFallback(input: SendPromptInput): Promise<SendPromptWithFallbackResult>
+
+  getLastAssistantInfo(sessionId: string, worktreeDir: string): Promise<LastAssistantInfoResult>
 }
 
 export function createPromptDispatch(deps: PromptDispatchDeps): PromptDispatch {
   const { client, logger, getConfig, loopService, projectId } = deps
 
-  async function sendPromptWithFallback(input: SendPromptInput): Promise<{ error?: unknown; usedModel?: { providerID: string; modelID: string } | undefined }> {
+  async function sendPromptWithFallback(input: SendPromptInput): Promise<SendPromptWithFallbackResult> {
     const { loopName, sessionId, promptText, agent } = input
     const isAuditor = input.role === 'auditor' || (input.role === undefined && agent === DEFAULT_LOOP_AUDITOR_AGENT)
 
@@ -110,7 +112,7 @@ export function createPromptDispatch(deps: PromptDispatchDeps): PromptDispatch {
     return { error: result.error, usedModel }
   }
 
-  async function getLastAssistantInfo(sessionId: string, worktreeDir: string): Promise<{ error: string | null; errorSignal: { name?: string; message?: string; statusCode?: number } | null; lastMessageRole: string }> {
+  async function getLastAssistantInfo(sessionId: string, worktreeDir: string): Promise<LastAssistantInfoResult> {
     try {
       const messages = await client.session.messages({
         sessionID: sessionId,

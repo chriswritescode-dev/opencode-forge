@@ -1,4 +1,6 @@
-export function parseModelString(modelStr?: string): { providerID: string; modelID: string } | undefined {
+import type { ModelRef } from '../client/port'
+
+export function parseModelString(modelStr?: string): ModelRef | undefined {
   if (!modelStr) return undefined
   const slashIndex = modelStr.indexOf('/')
   if (slashIndex <= 0 || slashIndex === modelStr.length - 1) return undefined
@@ -11,11 +13,11 @@ export function parseModelString(modelStr?: string): { providerID: string; model
 export async function retryWithModelFallback<T>(
   callWithModel: () => Promise<{ data?: T; error?: unknown }>,
   callWithoutModel: () => Promise<{ data?: T; error?: unknown }>,
-  model: { providerID: string; modelID: string } | undefined,
+  model: ModelRef | undefined,
   logger: { error: (msg: string, cause?: unknown) => void; log: (msg: string) => void },
   maxRetries: number = 2,
   isFatalError?: (cause: unknown) => boolean,
-): Promise<{ result: { data?: T; error?: unknown }; usedModel: { providerID: string; modelID: string } | undefined }> {
+): Promise<{ result: { data?: T; error?: unknown }; usedModel: ModelRef | undefined }> {
   if (!model) {
     return { result: await callWithoutModel(), usedModel: undefined }
   }

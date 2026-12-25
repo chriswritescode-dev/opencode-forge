@@ -68,7 +68,7 @@ import { withoutSandboxSession } from '../storage/session-sandbox-state'
 import { withWriteNotifications } from '../utils/write-notifications'
 import { errorMessage } from '../utils/error-message'
 import { recordActiveToolCall, clearActiveToolCall } from '../loop/idle-gate'
-import type { ProviderErrorSignal } from '../loop/provider-limit'
+import type { ProviderRetryDecision, ProviderRetryInput } from '../loop/runtime'
 
 export interface ForgeHostInput {
   directory: string
@@ -97,14 +97,7 @@ export interface ForgeCore {
   executeTuiPlan(input: ForgeExecutePlanInput): Promise<ForgeExecutePlanOutput>
   loopDefaults(): ForgeLoopDefaults
   loopMinionModel(sessionID: string): Promise<string | null>
-  handleProviderRetry(input: {
-    sessionId: string
-    agent: string
-    model: { providerID: string; modelID: string }
-    error: ProviderErrorSignal
-    willRetry: boolean
-    attempt: number
-  }): Promise<{ model?: { providerID: string; modelID: string }; variant?: string; delayMs: number } | null>
+  handleProviderRetry(input: ProviderRetryInput): Promise<ProviderRetryDecision | null>
   sandboxTemplate: {
     start(): ForgeSandboxTemplateBuildOutput
     status(): ForgeSandboxTemplateBuildStatus
@@ -1335,14 +1328,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
     return choice.variant ? `${base}#${choice.variant}` : base
   }
 
-  const handleProviderRetry = async (input: {
-    sessionId: string
-    agent: string
-    model: { providerID: string; modelID: string }
-    error: ProviderErrorSignal
-    willRetry: boolean
-    attempt: number
-  }): Promise<{ model?: { providerID: string; modelID: string }; variant?: string; delayMs: number } | null> => {
+  const handleProviderRetry = async (input: ProviderRetryInput): Promise<ProviderRetryDecision | null> => {
     if (loopHandler.loop.listActive().length === 0) return null
     return loopHandler.loop.handleProviderRetry(input)
   }

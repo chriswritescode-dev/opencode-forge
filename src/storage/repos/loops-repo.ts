@@ -174,6 +174,15 @@ export interface LoopSidebarRow {
   totalSections: number
 }
 
+interface ReplaceSessionOptions {
+  sessionId: string
+  phase: LoopRow['phase']
+  iteration?: number
+  resetError?: boolean
+  auditCount?: number
+  lastAuditResult?: string | null
+}
+
 export interface LoopsRepo {
   insert(row: LoopRow, large: LoopLargeFields): boolean
   restore(row: LoopRow, large: LoopLargeFields): void
@@ -205,14 +214,7 @@ export interface LoopsRepo {
   replaceSession(
     projectId: string,
     loopName: string,
-    opts: {
-      sessionId: string
-      phase: LoopRow['phase']
-      iteration?: number
-      resetError?: boolean
-      auditCount?: number
-      lastAuditResult?: string | null
-    }
+    opts: ReplaceSessionOptions
   ): void
   restart(
     projectId: string,
@@ -948,7 +950,7 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
     replaceSession(
       projectId: string,
       loopName: string,
-      opts: { sessionId: string; phase: LoopRow['phase']; iteration?: number; resetError?: boolean; auditCount?: number; lastAuditResult?: string | null }
+      opts: ReplaceSessionOptions
     ): void {
       const runTxn = db.transaction(() => {
         replaceSessionStmt.run(

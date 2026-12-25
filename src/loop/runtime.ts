@@ -1,6 +1,6 @@
 import { existsSync } from 'fs'
-import type { ForgeClient, ForgeEvent, SessionPromptAsyncParams, SessionStatus } from '../client/port'
-import type { LoopChangeNotifier, LoopService } from './service'
+import type { ForgeClient, ForgeEvent, ModelRef, SessionPromptAsyncParams, SessionStatus } from '../client/port'
+import type { LoopChangeNotifier, LoopMatchResolution, LoopService } from './service'
 import { createLoopService, MAX_RETRIES } from './service'
 import { generateUniqueName } from './name-uniqueness'
 import type { LoopState } from './state'
@@ -25,7 +25,7 @@ import { resolveSandboxExecutableContext } from '../sandbox/executable-modes'
 import { buildPermissionRulesetForPhase, isCodeGraphEnabled, LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME, LOOP_PHASE_TOOL_NAMES, type LoopPermissionRulesetOptions, type LoopPhaseToolName } from '../constants/loop'
 import { resolveLoopPermissionOptionsForWorkspace } from '../utils/loop-permission-options'
 import { createLoopSessionWithWorkspace, deleteSessionBestEffort } from '../utils/loop-session'
-import { createAuditSession, promptAuditSession } from '../utils/audit-session'
+import { createAuditSession, promptAuditSession, type RunAuditSessionInput, type RunAuditSessionResult } from '../utils/audit-session'
 import { formatLoopSessionTitle, formatPostActionSessionTitle } from '../utils/session-titles'
 import { clearActiveToolCallsForSession, clearPromptPending, getActiveToolCalls, getPendingBackgroundWork, hasPendingBackgroundWork, isAwaitingBusy, isAwaitingBusyExpired, isPromptQueued, recordSuppressedIdle } from './idle-gate'
 import {
@@ -126,6 +126,26 @@ export interface HandoffRecordingInput {
   signal?: AbortSignal
 }
 
+export interface ProviderRetryInput {
+  sessionId: string
+  agent: string
+  model: ModelRef
+  error: ProviderErrorSignal
+  willRetry: boolean
+  attempt: number
+}
+
+export interface ProviderRetryDecision {
+  model?: ModelRef
+  variant?: string
+  delayMs: number
+}
+
+interface ProviderLimitEvent {
+  eventSessionId?: string
+  eventType?: 'status' | 'error'
+}
+
 export interface Loop {
   tick(event: LoopEvent): Promise<void>
   start(input: StartLoopInput): void
@@ -135,7 +155,7 @@ export interface Loop {
   inspect(name: string): LoopState | null
   listActive(): LoopState[]
   listRecent(): LoopState[]
-  findMatchByName(name: string): { match: LoopState | null; candidates: LoopState[] }
+  findMatchByName(name: string): LoopMatchResolution
   hasOutstandingFindings(loopName?: string, severity?: 'bug' | 'warning'): boolean
   terminateAll(): Promise<void>
   terminate(name: string, reason: TerminationReason): Promise<boolean>
@@ -158,15 +178,8 @@ export interface Loop {
   setParentSessionLookup(lookup: (sessionId: string) => Promise<string | null>): void
   service: LoopService
   recordHandoff(input: HandoffRecordingInput): Promise<HandoffRecordingResult>
-  handleAuditorProviderLimit(loopName: string, limitReason: string, opts?: { eventSessionId?: string; eventType?: 'status' | 'error' }): Promise<boolean>
-  handleProviderRetry(input: {
-    sessionId: string
-    agent: string
-    model: { providerID: string; modelID: string }
-    error: ProviderErrorSignal
-    willRetry: boolean
-    attempt: number
-  }): Promise<{ model?: { providerID: string; modelID: string }; variant?: string; delayMs: number } | null>
+  handleAuditorProviderLimit(loopName: string, limitReason: string, opts?: ProviderLimitEvent): Promise<boolean>
+  handleProviderRetry(input: ProviderRetryInput): Promise<ProviderRetryDecision | null>
 }
 
 export { isWorkspaceNotFoundError } from './runtime-workspace'
@@ -286,7 +299,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     providerWaitLoops.delete(loopName)
   }
 
-  function modelKey(model: { providerID: string; modelID: string } | undefined): string | undefined {
+  function modelKey(model: ModelRef | undefined): string | undefined {
     return model ? `${model.providerID}/${model.modelID}` : undefined
   }
 
@@ -839,7 +852,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     currentState: LoopState,
     assistantError: string | null,
     phase: string,
-    errorSignal?: { name?: string; message?: string; statusCode?: number } | null,
+    errorSignal?: ProviderErrorSignal | null,
   ): Promise<{ assistantErrorDetected: boolean; currentState: LoopState } | null> {
     const limitReason = classifyProviderLimit(errorSignal ?? {})
     if (!assistantError && !limitReason) {
@@ -1375,7 +1388,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
   async function handleAuditorProviderLimitWithResult(
     loopName: string,
     limitReason: string,
-    opts?: { eventSessionId?: string; eventType?: 'status' | 'error' },
+    opts?: ProviderLimitEvent,
   ): Promise<ProviderLimitResult> {
     const state = loopService.getActiveState(loopName)
     if (!state?.active || !usesAuditorModel(state.phase)) return { handled: false, error: new Error(limitReason) }
@@ -1405,7 +1418,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
   async function handleAuditorProviderLimit(
     loopName: string,
     limitReason: string,
-    opts?: { eventSessionId?: string; eventType?: 'status' | 'error' },
+    opts?: ProviderLimitEvent,
   ): Promise<boolean> {
     const result = await handleAuditorProviderLimitWithResult(loopName, limitReason, opts)
     return result.handled
@@ -1850,7 +1863,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     state: LoopState,
     sessionId: string,
     buildPrompt: (state: LoopState) => string,
-    auditorChoice: { model?: { providerID: string; modelID: string }; variant?: string },
+    auditorChoice: { model?: ModelRef; variant?: string },
     activityTag: string,
   ): Promise<void> {
     let currentState = state
@@ -2032,15 +2045,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     )
   }
 
-  async function createAuditWithRetry(input: {
-    loopName: string
-    iteration: number
-    worktreeDir: string
-    workspaceId?: string
-    auditorModel?: { providerID: string; modelID: string }
-    prompt: string
-    permissionOptions?: LoopPermissionRulesetOptions
-  }, attempts = MAX_RETRIES): Promise<{ auditSessionId: string; boundWorkspaceId?: string; bindFailed: boolean; bindError?: unknown } | null> {
+  async function createAuditWithRetry(input: Omit<RunAuditSessionInput, 'client' | 'logger'>, attempts = MAX_RETRIES): Promise<RunAuditSessionResult | null> {
     for (let i = 0; i < attempts; i++) {
       const created = await createAuditSession({ client, ...input, logger })
       if (created) return created
@@ -2716,7 +2721,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     return loopService.listRecent()
   }
 
-  function findMatchByName(name: string): { match: LoopState | null; candidates: LoopState[] } {
+  function findMatchByName(name: string): LoopMatchResolution {
     return loopService.findMatchByName(name)
   }
 
@@ -2847,14 +2852,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     return await terminateLoopByName(name, reason)
   }
 
-  async function handleProviderRetry(input: {
-    sessionId: string
-    agent: string
-    model: { providerID: string; modelID: string }
-    error: ProviderErrorSignal
-    willRetry: boolean
-    attempt: number
-  }): Promise<{ model?: { providerID: string; modelID: string }; variant?: string; delayMs: number } | null> {
+  async function handleProviderRetry(input: ProviderRetryInput): Promise<ProviderRetryDecision | null> {
     if (!shouldMoveToNextProviderModel(input.error, { willRetry: input.willRetry, attempt: input.attempt })) return null
     const limitReason = classifyProviderLimit(input.error)
     const statusCode = input.error.statusCode

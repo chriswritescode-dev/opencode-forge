@@ -1,28 +1,14 @@
-import type { PluginConfig } from '../types'
+import type { LoopModelChoices, PluginConfig } from '../types'
 import { recentForgeLoopExtras, type WorkspaceForRecents } from './tui-models'
 
-export interface ExecutionPreferences {
+export interface ExecutionPreferences extends Omit<LoopModelChoices, 'postActionModel' | 'postActionVariant'> {
   mode: 'New session' | 'Execute here' | 'Loop'
-  executionModel?: string
-  auditorModel?: string
-  executionVariant?: string
-  auditorVariant?: string
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
 }
 
 export type ExecutionSelectionOverride = Partial<Omit<ExecutionPreferences, 'mode'>>
 
-export interface ExecutionDialogDefaults {
+export interface ExecutionDialogDefaults extends Required<ExecutionSelectionOverride> {
   mode: string
-  executionModel: string
-  auditorModel: string
-  executionVariant: string
-  auditorVariant: string
-  executionAgent: string
-  auditorAgent: string
-  postActionAgent: string
 }
 
 function normalizeMode(mode: ExecutionPreferences['mode']): ExecutionPreferences['mode'] {

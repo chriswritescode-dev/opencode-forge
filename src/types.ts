@@ -176,6 +176,23 @@ export interface AuditorFallbackModel {
   variant?: string
 }
 
+export interface LoopModelChoices {
+  executionModel?: string
+  auditorModel?: string
+  executionVariant?: string
+  auditorVariant?: string
+  executionAgent?: string
+  auditorAgent?: string
+  postActionAgent?: string
+  postActionModel?: string
+  postActionVariant?: string
+}
+
+export interface LoopFallbackModels {
+  auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
+}
+
 export interface PluginConfig {
   dataDir?: string
   logging?: LoggingConfig

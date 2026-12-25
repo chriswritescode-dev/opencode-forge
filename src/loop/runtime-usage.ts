@@ -74,15 +74,17 @@ export async function collectSessionTreeUsage(
   return entries
 }
 
+interface CaptureLoopSessionUsageInput {
+  loopName: string
+  sessionId: string
+  directory: string
+  role: UsageRole
+  fallbackModel?: string
+}
+
 export interface UsageCapture {
   getFallbackModelForSession(state: LoopState, phase: LoopState['phase']): string | undefined
-  captureLoopSessionUsage(input: {
-    loopName: string
-    sessionId: string
-    directory: string
-    role: UsageRole
-    fallbackModel?: string
-  }): Promise<void>
+  captureLoopSessionUsage(input: CaptureLoopSessionUsageInput): Promise<void>
 }
 
 export function createUsageCapture(deps: UsageCaptureDeps): UsageCapture {
@@ -92,13 +94,7 @@ export function createUsageCapture(deps: UsageCaptureDeps): UsageCapture {
     return resolveUsageFallbackModelLabel(getConfig(), state, phase)
   }
 
-  async function captureLoopSessionUsage(input: {
-    loopName: string
-    sessionId: string
-    directory: string
-    role: UsageRole
-    fallbackModel?: string
-  }): Promise<void> {
+  async function captureLoopSessionUsage(input: CaptureLoopSessionUsageInput): Promise<void> {
     if (!loopSessionUsageRepo) {
       return
     }

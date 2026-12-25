@@ -41,6 +41,7 @@ const workspaceExtraSchema = z.looseObject({
   forgeLoop: forgeLoopExtraSchema.optional(),
 })
 import type { LoopStatus } from '../constants/loop'
+import type { LoopModelChoices } from '../types'
 
 export interface ModelInfo {
   id: string
@@ -87,7 +88,7 @@ export interface ModelSortOptions {
   configuredProviderIds?: string[]
 }
 
-export type LoopInfo = {
+export type LoopInfo = LoopModelChoices & {
   name: string
   status: LoopStatus
   phase: string
@@ -100,15 +101,6 @@ export type LoopInfo = {
   startedAt?: string
   firstPromptSent: boolean
   requestKey?: string
-  executionModel?: string
-  executionVariant?: string
-  auditorModel?: string
-  auditorVariant?: string
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
-  postActionModel?: string
-  postActionVariant?: string
   branch?: string
 }
 

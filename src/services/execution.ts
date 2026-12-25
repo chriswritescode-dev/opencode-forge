@@ -1,5 +1,5 @@
-import type { PluginConfig, Logger, LoopSandboxSettings, SandboxSecretConfig, AuditorFallbackModel } from '../types'
-import type { ForgeClient } from '../client/port'
+import type { PluginConfig, Logger, LoopSandboxSettings, SandboxSecretConfig, LoopModelChoices, LoopFallbackModels } from '../types'
+import type { ForgeClient, ModelRef } from '../client/port'
 import { publishToast } from '../utils/toast'
 import { errorMessage } from '../utils/error-message'
 
@@ -69,18 +69,17 @@ export type PlanSource =
   | { kind: 'stored'; sessionId: string }
   | { kind: 'loop-state'; loopName: string }
 
-export interface ForgeLoopExtra {
+interface LoopStartInfo {
+  sessionId: string
+  loopName: string
+  displayName: string
+  worktreeDir?: string
+  workspaceId?: string
+}
+
+export interface ForgeLoopExtra extends LoopModelChoices {
   hostSessionId?: string
   title?: string
-  executionModel?: string
-  auditorModel?: string
-  executionVariant?: string
-  auditorVariant?: string
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
-  postActionModel?: string
-  postActionVariant?: string
   planSource: 'stored' | 'inline'
   planText?: string
   initialPromptOwner?: 'server' | 'tui'
@@ -89,7 +88,7 @@ export interface ForgeLoopExtra {
   sandboxContainer?: string
 }
 
-export interface AttachLoopInput {
+export interface AttachLoopInput extends LoopModelChoices, LoopFallbackModels {
   sessionId: string
   workspaceId?: string
   worktreeDir: string
@@ -98,17 +97,6 @@ export interface AttachLoopInput {
   displayName: string
   executionName: string
   hostSessionId?: string
-  executionModel?: string
-  auditorModel?: string
-  executionVariant?: string
-  auditorVariant?: string
-  auditorFallbackModels?: Array<string | AuditorFallbackModel>
-  executionFallbackModels?: Array<string | AuditorFallbackModel>
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
-  postActionModel?: string
-  postActionVariant?: string
   maxIterations: number
   sandboxEnabled: boolean
   sandboxContainer?: string
@@ -119,13 +107,7 @@ export interface AttachLoopInput {
   sendInitialPrompt?: boolean
   abortSourceSessionOnSuccess?: boolean
   requestKey?: string
-  onStarted?: (info: {
-    sessionId: string
-    loopName: string
-    displayName: string
-    worktreeDir?: string
-    workspaceId?: string
-  }) => void
+  onStarted?: (info: LoopStartInfo) => void
 }
 
 export type LoopSelector =
@@ -156,23 +138,12 @@ export interface ExecutePlanHereCommand {
   executionAgent?: string
 }
 
-export interface StartLoopCommand {
+export interface StartLoopCommand extends LoopModelChoices, LoopFallbackModels {
   type: 'loop.start'
   source: PlanSource
   title?: string
   loopName?: string
   maxIterations?: number
-  executionModel?: string
-  auditorModel?: string
-  executionVariant?: string
-  auditorVariant?: string
-  auditorFallbackModels?: Array<string | AuditorFallbackModel>
-  executionFallbackModels?: Array<string | AuditorFallbackModel>
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
-  postActionModel?: string
-  postActionVariant?: string
   hostSessionId?: string
   sandbox?: LoopSandboxSettings
   baseRef?: string
@@ -181,31 +152,14 @@ export interface StartLoopCommand {
   lifecycle?: {
     startWatchdog?: boolean
     abortSourceSessionOnSuccess?: boolean
-    onStarted?: (info: {
-      sessionId: string
-      loopName: string
-      displayName: string
-      worktreeDir?: string
-      workspaceId?: string
-    }) => void
+    onStarted?: (info: LoopStartInfo) => void
   }
 }
 
-export interface RestartLoopCommand {
+export interface RestartLoopCommand extends LoopModelChoices, LoopFallbackModels {
   type: 'loop.restart'
   selector: LoopSelector
   force?: boolean
-  auditorModel?: string
-  auditorVariant?: string
-  auditorFallbackModels?: Array<string | AuditorFallbackModel>
-  executionFallbackModels?: Array<string | AuditorFallbackModel>
-  executionModel?: string
-  executionVariant?: string
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
-  postActionModel?: string
-  postActionVariant?: string
   expectedStartedAt?: string
   sandboxSecrets?: { secrets: SandboxSecretConfig[]; secretProvider?: string }
 }
@@ -2010,7 +1964,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
           ? resolveLoopAuditorAgent(deps.config, newState)
           : resolveLoopExecutionAgent(deps.config, newState)
 
-      const performRestartPrompt = async (model?: { providerID: string; modelID: string }): Promise<{ error?: unknown }> => {
+      const performRestartPrompt = async (model?: ModelRef): Promise<{ error?: unknown }> => {
         markPromptSent(ctx.projectId, stoppedState.loopName, effectiveSessionId, deps.logger)
         const variant = restartPhase === 'post_action'
           ? (postActionCfg?.model && model === loopModel ? postActionCfg.variant : restartAuditorChoice.variant)

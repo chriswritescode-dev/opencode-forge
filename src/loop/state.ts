@@ -1,7 +1,7 @@
 import type { LoopRow, LoopLargeFields } from '../storage/repos/loops-repo'
-import type { LoopSandboxSettings, AuditorFallbackModel } from '../types'
+import type { LoopFallbackModels, LoopModelChoices, LoopSandboxSettings } from '../types'
 
-interface LoopStateBase {
+interface LoopStateBase extends LoopModelChoices, LoopFallbackModels {
   active: boolean
   sessionId: string
   loopName: string
@@ -24,25 +24,14 @@ interface LoopStateBase {
   sandbox?: boolean
   sandboxContainer?: string
   completionSummary?: string
-  executionModel?: string
-  auditorModel?: string
   workspaceId?: string
   hostSessionId?: string
   executionFallbackIndex?: number
-  executionFallbackModels?: Array<string | AuditorFallbackModel>
   auditorFallbackIndex?: number
-  auditorFallbackModels?: Array<string | AuditorFallbackModel>
   currentSectionIndex: number
   totalSections: number
-  executionVariant?: string
-  auditorVariant?: string
   sandboxSettings?: LoopSandboxSettings
   baseCommit?: string
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
-  postActionModel?: string
-  postActionVariant?: string
   requestKey?: string
   firstPromptSentAt?: string
   startOwner?: string

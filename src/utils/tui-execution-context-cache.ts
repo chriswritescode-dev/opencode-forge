@@ -1,4 +1,4 @@
-import type { ExecutionPreferences, ExecutionSelectionOverride } from './tui-execution-preferences'
+import type { ExecutionDialogDefaults, ExecutionPreferences, ExecutionSelectionOverride } from './tui-execution-preferences'
 import type { PluginConfig } from '../types'
 import type { AgentOption, ModelInfo } from './tui-models'
 import { deriveRecentModels, flattenProviders, sortModelsByPriority } from './tui-models'
@@ -16,16 +16,7 @@ export interface ExecutionContextSnapshot {
   openCodeDefault: string
   loopDefaults: ForgeLoopDefaults | null
   agents: AgentOption[]
-  defaults: {
-    executionModel: string
-    auditorModel: string
-    mode: string
-    executionVariant: string
-    auditorVariant: string
-    executionAgent: string
-    auditorAgent: string
-    postActionAgent: string
-  }
+  defaults: ExecutionDialogDefaults
 }
 
 export function buildExecutionContextSnapshot(

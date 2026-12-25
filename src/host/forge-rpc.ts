@@ -12,7 +12,7 @@ import {
   type SessionSandboxControllerState,
   type SessionSandboxDesiredState,
 } from '../storage/session-sandbox-state'
-import type { AuditorFallbackModel, LoopSandboxSettings, SandboxOverrides, SandboxResources, SandboxSecretConfig } from '../types'
+import type { LoopFallbackModels, LoopModelChoices, LoopSandboxSettings, SandboxOverrides, SandboxResources, SandboxSecretConfig } from '../types'
 import type { JsonValue } from '../utils/json-schema'
 import { TOAST_VARIANTS, type ToastVariant } from '../utils/toast'
 import type { LoopInfo } from '../utils/tui-models'
@@ -75,7 +75,7 @@ export const FORGE_RPC_CAPABILITIES = ['loopPause', 'loopCancel', 'modelFallback
 
 export type ForgeExecutionMode = (typeof FORGE_EXECUTION_MODES)[number]
 
-export interface ForgeExecutePlanInput {
+export interface ForgeExecutePlanInput extends LoopModelChoices, LoopFallbackModels {
   sessionId: string
   mode: ForgeExecutionMode
   title: string
@@ -83,17 +83,6 @@ export interface ForgeExecutePlanInput {
   loopName?: string
   branch?: string
   baseRef?: string
-  executionModel?: string
-  auditorModel?: string
-  executionVariant?: string
-  auditorVariant?: string
-  auditorFallbackModels?: Array<string | AuditorFallbackModel>
-  executionFallbackModels?: Array<string | AuditorFallbackModel>
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
-  postActionModel?: string
-  postActionVariant?: string
   maxIterations?: number
   sandbox?: LoopSandboxSettings
   requestKey?: string
@@ -164,19 +153,10 @@ export type ForgeWorktreesOutput = { root: string; dirs: string[] } | ForgeRpcEr
 
 export type ForgeSessionPlanOutput = { plan: string | null } | ForgeRpcError
 
-export interface ForgeLoopRestartInput {
+export interface ForgeLoopRestartInput extends LoopModelChoices, LoopFallbackModels {
   loopName: string
   auditorModel: string
   auditorVariant: string
-  auditorFallbackModels?: Array<string | AuditorFallbackModel>
-  executionFallbackModels?: Array<string | AuditorFallbackModel>
-  executionModel?: string
-  executionVariant?: string
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
-  postActionModel?: string
-  postActionVariant?: string
   force?: boolean
   expectedStartedAt?: string
   sandbox?: { secrets: SandboxSecretConfig[]; secretProvider?: string }

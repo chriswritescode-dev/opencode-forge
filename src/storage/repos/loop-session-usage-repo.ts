@@ -53,6 +53,16 @@ export interface LoopSessionUsageRow {
   capturedAt: number
 }
 
+interface UsageBucket {
+  cost: number
+  inputTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  messageCount: number
+}
+
 export interface LoopUsageAggregate {
   loopName: string
   totalCost: number
@@ -62,24 +72,8 @@ export interface LoopUsageAggregate {
   totalCacheReadTokens: number
   totalCacheWriteTokens: number
   totalMessageCount: number
-  byModel: Record<string, {
-    cost: number
-    inputTokens: number
-    outputTokens: number
-    reasoningTokens: number
-    cacheReadTokens: number
-    cacheWriteTokens: number
-    messageCount: number
-  }>
-  byRole: Partial<Record<LoopSessionUsageRow['role'], {
-    cost: number
-    inputTokens: number
-    outputTokens: number
-    reasoningTokens: number
-    cacheReadTokens: number
-    cacheWriteTokens: number
-    messageCount: number
-  }>>
+  byModel: Record<string, UsageBucket>
+  byRole: Partial<Record<LoopSessionUsageRow['role'], UsageBucket>>
 }
 
 export interface LoopSessionUsageRepo {
@@ -90,8 +84,6 @@ export interface LoopSessionUsageRepo {
   hasSession(projectId: string, loopName: string, sessionId: string): boolean
   deleteLoop(projectId: string, loopName: string): void
 }
-
-type UsageBucket = LoopUsageAggregate['byModel'][string]
 
 function emptyUsageBucket(): UsageBucket {
   return {

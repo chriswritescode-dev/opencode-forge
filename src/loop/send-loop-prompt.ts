@@ -1,3 +1,4 @@
+import type { ModelRef } from '../client/port'
 import type { Logger } from '../types'
 import { retryWithModelFallback } from '../utils/model-fallback'
 import { clearPromptPending } from './idle-gate'
@@ -10,16 +11,16 @@ export interface SendLoopPromptOptions {
   sessionId: string
   agent: PromptAgent
   logger: Logger
-  primaryModel?: { providerID: string; modelID: string } | null
-  fallbackModel?: { providerID: string; modelID: string } | null
-  performPrompt: (model: { providerID: string; modelID: string } | undefined) => Promise<{ error?: unknown }>
+  primaryModel?: ModelRef | null
+  fallbackModel?: ModelRef | null
+  performPrompt: (model: ModelRef | undefined) => Promise<{ error?: unknown }>
   useInFlightGuard?: boolean
   clearPendingOnError?: boolean
 }
 
 export interface SendLoopPromptResult {
   result: { error?: unknown }
-  usedModel?: { providerID: string; modelID: string } | undefined
+  usedModel?: ModelRef | undefined
 }
 
 export async function sendLoopPrompt(opts: SendLoopPromptOptions): Promise<SendLoopPromptResult> {
@@ -30,7 +31,7 @@ export async function sendLoopPrompt(opts: SendLoopPromptOptions): Promise<SendL
   const fallback = opts.fallbackModel ?? undefined
 
   const attempt = async (
-    model: { providerID: string; modelID: string } | undefined,
+    model: ModelRef | undefined,
   ): Promise<{ error?: unknown }> => {
     if (!useGuard) return performPrompt(model)
     try {

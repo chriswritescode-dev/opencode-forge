@@ -1,22 +1,22 @@
-import type { ForgeClient } from '../client/port'
+import type { ForgeClient, ModelRef } from '../client/port'
 import type { Logger } from '../types'
 import { createLoopSessionWithWorkspace } from './loop-session'
 import { buildAuditSessionPermissionRuleset, type LoopPermissionRulesetOptions, DEFAULT_LOOP_AUDITOR_AGENT } from '../constants/loop'
 import { formatAuditSessionTitle } from './session-titles'
 
-interface RunAuditSessionInput {
+export interface RunAuditSessionInput {
   client: ForgeClient
   loopName: string
   iteration: number
   worktreeDir: string
   workspaceId?: string
-  auditorModel?: { providerID: string; modelID: string }
+  auditorModel?: ModelRef
   prompt: string
   permissionOptions?: LoopPermissionRulesetOptions
   logger: Logger | Console
 }
 
-interface RunAuditSessionResult {
+export interface RunAuditSessionResult {
   auditSessionId: string
   boundWorkspaceId?: string
   bindFailed: boolean
@@ -47,17 +47,19 @@ export async function createAuditSession(
   }
 }
 
+export interface AuditPromptInput {
+  sessionId: string
+  worktreeDir: string
+  workspaceId?: string
+  prompt: string
+  auditorModel?: ModelRef
+  auditorVariant?: string
+  agent?: string
+}
+
 export async function promptAuditSession(
   client: ForgeClient,
-  input: {
-    sessionId: string
-    worktreeDir: string
-    workspaceId?: string
-    prompt: string
-    auditorModel?: { providerID: string; modelID: string }
-    auditorVariant?: string
-    agent?: string
-  },
+  input: AuditPromptInput,
 ): Promise<{ ok: true } | { ok: false; error: unknown }> {
   const parts = [{ type: 'text' as const, text: input.prompt }]
   try {

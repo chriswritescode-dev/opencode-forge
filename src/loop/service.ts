@@ -16,6 +16,7 @@ import {
   buildPostActionPrompt as _buildPostActionPrompt,
   type PostActionPromptOptions,
   type PromptContext,
+  type SectionDigestEntry,
 } from './prompts'
 import { terminationStatusFor, terminationReasonToString, type TerminationReason } from './termination'
 import { bumpRecurrence, findingRecurrenceKey } from './finding-recurrence'
@@ -39,6 +40,56 @@ const BUSY_STALL_TIMEOUT_MS = 900_000
 export interface LoopMatchResolution {
   match: LoopState | null
   candidates: LoopState[]
+}
+
+interface ReplaceSessionOptions {
+  newSessionId: string
+  phase: LoopState['phase']
+  iteration?: number
+  resetError?: boolean
+  auditCount?: number
+  lastAuditResult?: string | null
+}
+
+interface LoopTransitionEntry {
+  eventType: string
+  transitionKind: string
+  fromPhase: string
+  toPhase: string | null
+  status?: string | null
+  reason?: string | null
+  iteration: number
+  sectionIndex?: number | null
+}
+
+interface TerminalTransitionEntry {
+  reason: TerminationReason
+  fromPhase: string
+  iteration: number
+  sectionIndex: number | null
+  eventType?: string
+}
+
+interface TerminateLoopOptions {
+  status: Exclude<LoopStatus, 'running' | 'paused'>
+  reason: string
+  completedAt: number
+  summary?: string
+}
+
+interface SectionCompletionSummary {
+  done: string | null
+  deviations: string | null
+  followUps: string | null
+}
+
+interface AdjustSectionsInput {
+  sections?: { title: string; content: string; id?: string; after?: string[] }[]
+  patchSections?: { id: string; title?: string; content: string }[]
+  confirmRemoveIds?: string[]
+  currentSection?: { title: string; content: string }
+  rationale: string
+  sessionId: string
 }
 
 function isBlank(value: string): boolean {
@@ -105,8 +156,8 @@ export interface LoopService {
   recordFirstPromptSent(name: string): void
   clearWorkspaceId(name: string): void
   setWorkspaceId(name: string, workspaceId: string): void
-  terminate(name: string, opts: { status: Exclude<LoopStatus, 'running' | 'paused'>; reason: string; completedAt: number; summary?: string }): void
-  replaceSession(name: string, opts: { newSessionId: string; phase: LoopState['phase']; iteration?: number; resetError?: boolean; auditCount?: number; lastAuditResult?: string | null }): void
+  terminate(name: string, opts: TerminateLoopOptions): void
+  replaceSession(name: string, opts: ReplaceSessionOptions): void
   getSectionPlan(state: LoopState, index: number): SectionPlanRow | null
   getSectionPlans(state: LoopState): SectionPlanRow[]
   getPlanAmendments(state: LoopState): PlanAmendmentRow[]
@@ -115,44 +166,22 @@ export interface LoopService {
   recordAttemptCodeGraph(state: LoopState, attempt: LoopAttemptRow, text: string): void
   getLatestAttempt(state: LoopState): LoopAttemptRow | null
   getNextReadySectionPlan(state: LoopState): SectionPlanRow | null
-  getCompletedSectionDigest(state: LoopState): { index: number; title: string; summaryDone: string | null; summaryDeviations: string | null; summaryFollowUps: string | null }[]
+  getCompletedSectionDigest(state: LoopState): SectionDigestEntry[]
 
   buildPostActionPrompt(state: LoopState, opts: PostActionPromptOptions): string
-  completeSection(loopName: string, index: number, summary: { done: string | null; deviations: string | null; followUps: string | null }): void
+  completeSection(loopName: string, index: number, summary: SectionCompletionSummary): void
   setCurrentSectionIndex(loopName: string, index: number): void
   startSection(loopName: string, index: number): void
   bulkInsertSections(loopName: string, sections: PlanSection[]): void
   setTotalSections(loopName: string, total: number): void
-  recordTransition(name: string, entry: {
-    eventType: string
-    transitionKind: string
-    fromPhase: string
-    toPhase: string | null
-    status?: string | null
-    reason?: string | null
-    iteration: number
-    sectionIndex?: number | null
-  }): void
-  recordTerminalTransition(name: string, entry: {
-    reason: TerminationReason
-    fromPhase: string
-    iteration: number
-    sectionIndex: number | null
-    eventType?: string
-  }): void
+  recordTransition(name: string, entry: LoopTransitionEntry): void
+  recordTerminalTransition(name: string, entry: TerminalTransitionEntry): void
   recordPendingHandoff(input: LoopHandoffWriteInput): { record: LoopHandoffRecord; replaced: boolean }
   getPendingHandoff(loopName: string): LoopHandoffRecord | null
   applyPendingHandoff<R extends LoopHandoffRole>(loopName: string, sessionId: string, role: R): LoopHandoffRecordFor<R> | null
   discardPendingHandoff(loopName: string): void
   listHandoffs(loopName: string, limit?: number): LoopHandoffRecord[]
-  adjustRemainingSections(name: string, args: {
-    sections?: { title: string; content: string; id?: string; after?: string[] }[]
-    patchSections?: { id: string; title?: string; content: string }[]
-    confirmRemoveIds?: string[]
-    currentSection?: { title: string; content: string }
-    rationale: string
-    sessionId: string
-  }): Promise<{ ok: true; totalSections: number } | { ok: false; error: string }>
+  adjustRemainingSections(name: string, args: AdjustSectionsInput): Promise<{ ok: true; totalSections: number } | { ok: false; error: string }>
 }
 
 export function createLoopService(
@@ -292,7 +321,7 @@ export function createLoopService(
     return null
   }
 
-  function replaceSession(name: string, opts: { newSessionId: string; phase: LoopState['phase']; iteration?: number; resetError?: boolean; auditCount?: number; lastAuditResult?: string | null }): void {
+  function replaceSession(name: string, opts: ReplaceSessionOptions): void {
     const state = getAnyState(name)
     const replace = () => loopsRepo.replaceSession(projectId, name, {
       sessionId: opts.newSessionId,
@@ -679,7 +708,7 @@ export function createLoopService(
     notifyLoopChange('post-action-report', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
   }
 
-  function terminate(name: string, opts: { status: Exclude<LoopStatus, 'running' | 'paused'>; reason: string; completedAt: number; summary?: string }): void {
+  function terminate(name: string, opts: TerminateLoopOptions): void {
     const state = getAnyState(name)
     loopsRepo.terminate(projectId, name, opts)
     coderDecisionsByLoop.delete(name)
@@ -746,7 +775,7 @@ export function createLoopService(
     return selectNextSection(getSectionPlans(state))
   }
 
-  function getCompletedSectionDigest(state: LoopState): { index: number; title: string; summaryDone: string | null; summaryDeviations: string | null; summaryFollowUps: string | null }[] {
+  function getCompletedSectionDigest(state: LoopState): SectionDigestEntry[] {
     if (!sectionPlansRepo) return []
     const completed = sectionPlansRepo.listCompleted(projectId, state.loopName)
     return completed.map(s => ({
@@ -762,7 +791,7 @@ export function createLoopService(
     return _buildPostActionPrompt(_promptCtx, state, opts)
   }
 
-  function completeSection(loopName: string, index: number, summary: { done: string | null; deviations: string | null; followUps: string | null }): void {
+  function completeSection(loopName: string, index: number, summary: SectionCompletionSummary): void {
     if (!sectionPlansRepo) return
     sectionPlansRepo.setStatus(projectId, loopName, index, 'completed')
     sectionPlansRepo.setSummary(projectId, loopName, index, {
@@ -826,16 +855,7 @@ export function createLoopService(
     return loopsRepo.listHandoffs(projectId, loopName, limit)
   }
 
-  function recordTransition(name: string, entry: {
-    eventType: string
-    transitionKind: string
-    fromPhase: string
-    toPhase: string | null
-    status?: string | null
-    reason?: string | null
-    iteration: number
-    sectionIndex?: number | null
-  }): void {
+  function recordTransition(name: string, entry: LoopTransitionEntry): void {
     if (!loopTransitionsRepo) return
     try {
       loopTransitionsRepo.insert({
@@ -855,13 +875,7 @@ export function createLoopService(
     }
   }
 
-  function recordTerminalTransition(name: string, entry: {
-    reason: TerminationReason
-    fromPhase: string
-    iteration: number
-    sectionIndex: number | null
-    eventType?: string
-  }): void {
+  function recordTerminalTransition(name: string, entry: TerminalTransitionEntry): void {
     recordTransition(name, {
       eventType: entry.eventType ?? entry.reason.kind,
       transitionKind: 'terminate',
@@ -874,14 +888,7 @@ export function createLoopService(
     })
   }
 
-    async function adjustRemainingSections(name: string, args: {
-    sections?: { title: string; content: string; id?: string; after?: string[] }[]
-    patchSections?: { id: string; title?: string; content: string }[]
-    confirmRemoveIds?: string[]
-    currentSection?: { title: string; content: string }
-    rationale: string
-    sessionId: string
-  }): Promise<{ ok: true; totalSections: number } | { ok: false; error: string }> {
+    async function adjustRemainingSections(name: string, args: AdjustSectionsInput): Promise<{ ok: true; totalSections: number } | { ok: false; error: string }> {
     if (!sectionPlansRepo) {
       return { ok: false, error: 'section plans repository is not configured' }
     }

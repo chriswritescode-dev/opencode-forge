@@ -103,14 +103,16 @@ function formatDateKey(date: Date): string {
   return `${year}-${month}-${day}`
 }
 
+interface WorktreeCompletionOptions {
+  projectDir: string
+  loopName: string
+  completionTimestamp: Date
+  iteration: number
+  worktreeBranch?: string
+}
+
 export function formatWorktreeCompletionEntry(
-  options: {
-    projectDir: string
-    loopName: string
-    completionTimestamp: Date
-    iteration: number
-    worktreeBranch?: string
-  },
+  options: WorktreeCompletionOptions,
   planText: string | null,
   usage?: LoopUsageSummary | null,
 ): string {
@@ -139,13 +141,7 @@ ${planSection}
 
 export function appendWorktreeLogEntry(
   directory: string,
-  options: {
-    projectDir: string
-    loopName: string
-    completionTimestamp: Date
-    iteration: number
-    worktreeBranch?: string
-  },
+  options: WorktreeCompletionOptions,
   planText?: string | null,
   logger?: Logger,
   usage?: LoopUsageSummary | null,
@@ -167,15 +163,7 @@ export function appendWorktreeLogEntry(
 
 export function buildWorktreeCompletionPayload(
   config: PluginConfig,
-  options: {
-    projectDir: string
-    loopName: string
-    completionTimestamp: Date
-    iteration: number
-    worktreeBranch?: string
-    dataDir?: string
-    usage?: LoopUsageSummary | null
-  },
+  options: WorktreeCompletionOptions & { dataDir?: string; usage?: LoopUsageSummary | null },
   logger?: Logger,
 ): BuildWorktreeCompletionPayloadResult | null {
   const worktreeLogging = config.loop?.worktreeLogging

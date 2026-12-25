@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { ModelRef } from '../client/port'
 import type { PluginConfig, Logger } from '../types'
 import type { LoopService, LoopState } from '../loop'
 import { parseModelString } from './model-fallback'
@@ -10,7 +11,6 @@ const fallbackModelRefSchema = z.looseObject({
   variant: z.string().optional(),
 })
 
-type ModelRef = { providerID: string; modelID: string }
 type LoopModelRole = 'code' | 'auditor'
 
 interface LoopModelSelection {
@@ -214,7 +214,7 @@ export function resolveLoopModel(
   config: PluginConfig,
   loopService: LoopService,
   loopName: string,
-): { providerID: string; modelID: string } | undefined {
+): ModelRef | undefined {
   const state = loopService.getActiveState(loopName)
   return resolveLoopModelSelection(config, state, 'code').model
 }

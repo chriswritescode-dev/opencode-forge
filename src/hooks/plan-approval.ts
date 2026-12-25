@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import type { ToolContext } from '../tools/types'
 import type { ToolAfterHook, ToolAfterInput, ToolAfterOutput, ToolArgs, ToolBeforeHook, ToolBeforeInput, ToolBeforeOutput, ToolMetadata } from './tool-hook-types'
-import type { ForgeEvent } from '../client/port'
+import type { ForgeEvent, ModelRef } from '../client/port'
 import { parseModelString, retryWithModelFallback } from '../utils/model-fallback'
 import { extractPlanExecutionMetadata, hashPlanText, PLAN_EXECUTION_LABELS, type PlanExecutionLabel } from '../utils/plan-execution'
 import { createForgeExecutionService, type ForgeExecutionRequestContext } from '../services/execution'
@@ -63,12 +63,12 @@ interface ExecutePromptParams {
   directory: string
   agent: string
   parts: Array<{ type: 'text'; text: string }>
-  model?: { providerID: string; modelID: string }
+  model?: ModelRef
 }
 
 interface PendingExecution {
   directory: string
-  executionModel?: { providerID: string; modelID: string }
+  executionModel?: ModelRef
   planText?: string
 }
 
