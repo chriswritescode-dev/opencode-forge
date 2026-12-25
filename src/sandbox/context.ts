@@ -165,7 +165,6 @@ export interface SandboxLoopContextState {
 
 export interface SandboxContextManager {
   runtime: SandboxRuntime
-  restore(worktreeName: string, projectDir: string, startedAt: string): Promise<void>
   getActive(worktreeName: string): ActiveSandbox | null
   ensureRunning(worktreeName: string, projectDir: string, startedAt?: string): Promise<string>
 }

@@ -140,10 +140,6 @@ export interface SandboxManager {
   start(worktreeName: string, projectDir: string, startedAt?: string, overrides?: SandboxOverrides): Promise<{ containerName: string }>
   stop(worktreeName: string): Promise<void>
   getActive(worktreeName: string): ActiveSandbox | null
-  isActive(worktreeName: string): boolean
-  isLive(worktreeName: string): Promise<boolean>
-  cleanupOrphans(preserveWorktrees?: string[]): Promise<number>
-  restore(worktreeName: string, projectDir: string, startedAt: string): Promise<void>
   ensureRunning(worktreeName: string, projectDir: string, startedAt?: string): Promise<string>
   applyOverrides(worktreeName: string, projectDir: string): Promise<ApplyOverridesOutcome>
 }
@@ -996,76 +992,6 @@ export function createSandboxManager(
     return activeSandboxes.get(worktreeName) || null
   }
 
-  function isActive(worktreeName: string): boolean {
-    return activeSandboxes.has(worktreeName)
-  }
-
-  async function isLive(worktreeName: string): Promise<boolean> {
-    const active = activeSandboxes.get(worktreeName)
-    if (!active) {
-      return false
-    }
-
-    const containerName = active.containerName
-    const state = await runtime.getSandboxState(containerName)
-
-    if (state === 'missing') {
-      logger.log(`Sandbox: sandbox ${containerName} no longer exists, removing stale map entry for ${worktreeName}`)
-      activeSandboxes.delete(worktreeName)
-      preparedCacheDisks.delete(containerName)
-      return false
-    }
-
-    return true
-  }
-
-  async function cleanupOrphans(preserveWorktrees?: string[]): Promise<number> {
-    const sandboxes = await runtime.listSandboxesByPrefix('forge-')
-    let removed = 0
-
-    const preserveSet = preserveWorktrees
-      ? new Set(preserveWorktrees.map((wt) => runtime.sandboxContainerName(wt)))
-      : new Set<string>()
-
-    for (const name of sandboxes) {
-      if (preserveSet.has(name)) {
-        continue
-      }
-      try {
-        await runtime.removeSandbox(name)
-        removed++
-        convergedSecrets.delete(name)
-        handledSecretEnvs.delete(name)
-        preparedCacheDisks.delete(name)
-        warnedSandboxVars.delete(name)
-        logger.log(`Removed orphaned sandbox: ${name}`)
-      } catch (err) {
-        const errMsg = errorMessage(err)
-        logger.error(`Failed to remove orphaned sandbox ${name}: ${errMsg}`)
-      }
-    }
-
-    if (!preserveWorktrees) {
-      activeSandboxes.clear()
-      convergedSecrets.clear()
-      handledSecretEnvs.clear()
-      preparedCacheDisks.clear()
-      warnedSandboxVars.clear()
-    } else {
-      for (const key of activeSandboxes.keys()) {
-        if (!preserveWorktrees.includes(key)) {
-          activeSandboxes.delete(key)
-        }
-      }
-    }
-
-    return removed
-  }
-
-  async function restore(worktreeName: string, projectDir: string, startedAt: string): Promise<void> {
-    await ensureRunning(worktreeName, projectDir, startedAt)
-  }
-
   async function resolveUsableSandbox(worktreeName: string, projectDir: string, startedAt?: string): Promise<string> {
     if (!skillListAttempted.has(resolve(projectDir))) await refreshSkillDirs(projectDir)
     const active = activeSandboxes.get(worktreeName)
@@ -1161,10 +1087,6 @@ export function createSandboxManager(
     start,
     stop,
     getActive,
-    isActive,
-    isLive,
-    cleanupOrphans,
-    restore,
     ensureRunning,
     applyOverrides,
   }

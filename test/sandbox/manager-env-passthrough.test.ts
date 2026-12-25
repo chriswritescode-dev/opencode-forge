@@ -345,14 +345,14 @@ describe('SandboxManager create-time env and secrets', () => {
     expect(logger.log).toHaveBeenCalledWith(
       'Sandbox: failed to refresh secrets for forge-test: msb refused the change',
     )
-    expect(manager.isActive('test')).toBe(false)
+    expect(manager.getActive('test')).toBeNull()
 
     refresh.mockResolvedValue({ ok: true })
     await expect(manager.start('test', '/home/user/worktrees/feature')).resolves.toEqual({
       containerName: 'forge-test',
     })
     expect(refresh).toHaveBeenCalledTimes(2)
-    expect(manager.isActive('test')).toBe(true)
+    expect(manager.getActive('test')).not.toBeNull()
   })
 
   test('a failed secret refresh on the ensureRunning adopt path rejects and can be retried', async () => {
@@ -374,7 +374,7 @@ describe('SandboxManager create-time env and secrets', () => {
     const manager = createSandboxManager(runtime, config, logger)
     await expect(manager.ensureRunning('test', '/home/user/worktrees/feature')).rejects.toThrow(/Failed to refresh secrets/)
     expect(refresh).toHaveBeenCalledTimes(1)
-    expect(manager.isActive('test')).toBe(false)
+    expect(manager.getActive('test')).toBeNull()
 
     refresh.mockResolvedValue({ ok: true })
     await expect(manager.ensureRunning('test', '/home/user/worktrees/feature')).resolves.toBe('forge-test')
@@ -457,30 +457,6 @@ describe('SandboxManager create-time env and secrets', () => {
     expect(runtime.getRefreshSecretCalls()).toHaveLength(1)
 
     await manager.stop('test')
-
-    runtime.setSandboxState('forge-test', 'stopped')
-    await manager.start('test', '/home/user/worktrees/feature')
-    expect(runtime.getRefreshSecretCalls()).toHaveLength(2)
-  })
-
-  test('cleanupOrphans clears the convergence so a recreated sandbox converges again', async () => {
-    setEnv('FORGE_TEST_SECRET', 'v')
-
-    const runtime = createMockSandboxRuntime()
-    runtime.setSandboxState('forge-test', 'running')
-    runtime.setSandboxes(['forge-test'])
-    const logger = createMockLogger()
-    const config: SandboxManagerConfig = {
-      image: 'oc-forge-sandbox:latest',
-      network: { secrets: [{ env: 'FORGE_TEST_SECRET', hosts: ['api.example.com'] }] },
-    }
-
-    const manager = createSandboxManager(runtime, config, logger)
-    await manager.start('test', '/home/user/worktrees/feature')
-    expect(runtime.getRefreshSecretCalls()).toHaveLength(1)
-
-    await manager.cleanupOrphans()
-    expect(manager.isActive('test')).toBe(false)
 
     runtime.setSandboxState('forge-test', 'stopped')
     await manager.start('test', '/home/user/worktrees/feature')

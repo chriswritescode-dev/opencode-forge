@@ -23,10 +23,6 @@ export const loopRegistry = {
     return activeLoops.get(projectId)?.has(loopName) ?? false
   },
 
-  getAll(projectId: string): string[] {
-    return Array.from(activeLoops.get(projectId) ?? [])
-  },
-
   clear(): void {
     activeLoops.clear()
   },

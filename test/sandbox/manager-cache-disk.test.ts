@@ -94,7 +94,7 @@ describe('SandboxManager cache disk', () => {
     await manager.stop('test-wt')
 
     expect(runtime.getRemoveSandboxCalls()).toContain('forge-test-wt')
-    expect(manager.isActive('test-wt')).toBe(false)
+    expect(manager.getActive('test-wt')).toBeNull()
   })
 
   it('does not fail stop when reclaiming the volumes of an already-gone sandbox errors', async () => {

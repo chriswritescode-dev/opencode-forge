@@ -7,7 +7,6 @@ import { processShared } from '../utils/process-shared'
 import { MAX_SESSION_ANCESTOR_DEPTH } from '../utils/session-ancestry'
 
 export const TEAM_NOTE_KINDS = ['note', 'fact', 'interface', 'finding', 'correction', 'blocker'] as const
-export type TeamNoteKind = (typeof TEAM_NOTE_KINDS)[number]
 export const TEAM_ENTRY_KINDS = [...TEAM_NOTE_KINDS, 'completed'] as const
 export type TeamEntryKind = (typeof TEAM_ENTRY_KINDS)[number]
 

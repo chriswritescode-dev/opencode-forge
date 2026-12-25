@@ -25,7 +25,6 @@ function buildSpyLoopsRepo(): LoopsRepo {
     setModelFailed: vi.fn(),
     setLastAuditResult: vi.fn(),
     clearLastAuditResult: vi.fn(),
-    setSandboxContainer: vi.fn(),
     setPhaseAndResetError: vi.fn(),
     setStatus: vi.fn(),
     replaceSession: vi.fn(),

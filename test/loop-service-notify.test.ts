@@ -374,33 +374,6 @@ describe('LoopChangeNotifier', () => {
     })
   })
 
-  describe('setSandboxContainer', () => {
-    it('should be called with sandbox reason when setSandboxContainer is called', () => {
-      const { mockLoopsRepo, mockPlansRepo, mockReviewFindingsRepo, mockLogger } = createMockRepos()
-      const notifyCalls: Array<{ reason: string; loopName: string }> = []
-      const notify: LoopChangeNotifier = (reason, loopName, _hint) => {
-        notifyCalls.push({ reason, loopName })
-      }
-
-      const loop = createLoop({
-        loopsRepo: mockLoopsRepo,
-        plansRepo: mockPlansRepo,
-        reviewFindingsRepo: mockReviewFindingsRepo,
-        projectId: 'test-project',
-        logger: mockLogger,
-        client: {} as any,
-        getConfig: () => ({} as any),
-        notify,
-      })
-
-      loop.service.setSandboxContainer('test-loop', 'container-123')
-
-      expect(notifyCalls.length).toBe(1)
-      expect(notifyCalls[0].reason).toBe('sandbox')
-      expect(notifyCalls[0].loopName).toBe('test-loop')
-    })
-  })
-
   describe('clearWorkspaceId', () => {
     it('should be called with workspace reason when clearWorkspaceId is called', () => {
       const { mockLoopsRepo, mockPlansRepo, mockReviewFindingsRepo, mockLogger } = createMockRepos()

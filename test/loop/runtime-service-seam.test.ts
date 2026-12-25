@@ -55,7 +55,6 @@ function makeFakeLoopService(): LoopService {
     setLastAuditResult: vi.fn(),
     clearLastAuditResult: vi.fn(),
     setPostActionReport: vi.fn(),
-    setSandboxContainer: vi.fn(),
     setStatus: vi.fn(),
     clearWorkspaceId: vi.fn(),
     setWorkspaceId: vi.fn(),

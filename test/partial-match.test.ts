@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'vitest'
-import { findPartialMatch, filterByPartial } from '../src/utils/partial-match'
+import { findPartialMatch } from '../src/utils/partial-match'
 
 interface TestItem {
   worktreeName: string
@@ -109,60 +109,3 @@ describe('findPartialMatch', () => {
   })
 })
 
-describe('filterByPartial', () => {
-  test('with filter returns filtered items', () => {
-    const items: TestItem[] = [
-      { worktreeName: 'loop-feat-auth', value: 'a' },
-      { worktreeName: 'loop-fix-bug', value: 'b' },
-      { worktreeName: 'loop-update-deps', value: 'c' },
-    ]
-
-    const result = filterByPartial('auth', items, (i) => [i.worktreeName])
-
-    expect(result).toEqual([items[0]])
-  })
-
-  test('without filter returns all items', () => {
-    const items: TestItem[] = [
-      { worktreeName: 'loop-feat-auth', value: 'a' },
-      { worktreeName: 'loop-fix-bug', value: 'b' },
-    ]
-
-    const result = filterByPartial(undefined, items, (i) => [i.worktreeName])
-
-    expect(result).toEqual(items)
-  })
-
-  test('empty filter returns all items', () => {
-    const items: TestItem[] = [
-      { worktreeName: 'loop-feat-auth', value: 'a' },
-      { worktreeName: 'loop-fix-bug', value: 'b' },
-    ]
-
-    const result = filterByPartial('', items, (i) => [i.worktreeName])
-
-    expect(result).toEqual(items)
-  })
-
-  test('case-insensitive filtering', () => {
-    const items: TestItem[] = [
-      { worktreeName: 'loop-feat-auth', value: 'a' },
-      { worktreeName: 'loop-fix-bug', value: 'b' },
-    ]
-
-    const result = filterByPartial('AUTH', items, (i) => [i.worktreeName])
-
-    expect(result).toEqual([items[0]])
-  })
-
-  test('filters by worktreeBranch field', () => {
-    const items: TestItem[] = [
-      { worktreeName: 'loop-feat-auth', worktreeBranch: 'feat/auth', value: 'a' },
-      { worktreeName: 'loop-fix-bug', worktreeBranch: 'fix/bug', value: 'b' },
-    ]
-
-    const result = filterByPartial('feat', items, (i) => [i.worktreeName, i.worktreeBranch])
-
-    expect(result).toEqual([items[0]])
-  })
-})

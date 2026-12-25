@@ -50,8 +50,7 @@ describe('processShared', () => {
     expect(guard.getPromptInFlight('proj-b', 'shared')).toBeUndefined()
     expect(idle.isAwaitingBusy('proj-b', 'shared', 'sess-a')).toBe(false)
     expect(loopRegistry.has('proj-b', 'shared')).toBe(false)
-    expect(loopRegistry.getAll('proj-a')).toEqual(['shared'])
-    expect(loopRegistry.getAll('proj-b')).toEqual([])
+    expect(loopRegistry.has('proj-a', 'shared')).toBe(true)
 
     guard.clearPromptInFlight('proj-a', 'shared')
     idle.clearPromptPending('proj-a', 'shared', logger)

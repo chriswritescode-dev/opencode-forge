@@ -53,26 +53,3 @@ export function findPartialMatch<T>(
 
   return { match: null, candidates: [] }
 }
-
-export function filterByPartial<T>(
-  input: string | undefined,
-  items: T[],
-  getFields: (item: T) => (string | undefined)[],
-): T[] {
-  if (!input || input.length === 0) {
-    return items
-  }
-
-  const inputLower = input.toLowerCase()
-
-  return items.filter((item) => {
-    const fields = getFields(item)
-    for (const field of fields) {
-      if (field === undefined) continue
-      if (field.toLowerCase().includes(inputLower)) {
-        return true
-      }
-    }
-    return false
-  })
-}

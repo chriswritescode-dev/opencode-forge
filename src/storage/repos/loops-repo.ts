@@ -200,7 +200,6 @@ export interface LoopsRepo {
   setLastAuditResult(projectId: string, loopName: string, text: string): void
   clearLastAuditResult(projectId: string, loopName: string): void
   setPostActionReport(projectId: string, loopName: string, text: string): void
-  setSandboxContainer(projectId: string, loopName: string, containerName: string | null): void
   setPhaseAndResetError(projectId: string, loopName: string, phase: LoopRow['phase']): void
   setStatus(projectId: string, loopName: string, status: LoopRow['status']): void
   replaceSession(
@@ -602,11 +601,6 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
     WHERE project_id = ? AND loop_name = ?
   `)
 
-  const setSandboxContainerStmt = db.prepare(`
-    UPDATE loops SET sandbox_container = ?
-    WHERE project_id = ? AND loop_name = ?
-  `)
-
   const setStatusStmt = db.prepare(`
     UPDATE loops SET status = ?
     WHERE project_id = ? AND loop_name = ?
@@ -945,10 +939,6 @@ export function createLoopsRepo(db: Database, logger?: Logger): LoopsRepo {
     setPostActionReport(projectId: string, loopName: string, text: string): void {
       if (text === '') return
       setPostActionReportStmt.run(text, projectId, loopName)
-    },
-
-    setSandboxContainer(projectId: string, loopName: string, containerName: string | null): void {
-      setSandboxContainerStmt.run(containerName, projectId, loopName)
     },
 
     setPhaseAndResetError(projectId: string, loopName: string, phase: LoopRow['phase']): void {

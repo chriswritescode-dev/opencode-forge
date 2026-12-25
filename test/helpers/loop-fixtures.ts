@@ -76,7 +76,6 @@ export function createMockLoopsRepo(overrides?: Partial<LoopsRepo>): LoopsRepo {
     setLastAuditResult: vi.fn(),
     clearLastAuditResult: vi.fn(),
     setPostActionReport: vi.fn(),
-    setSandboxContainer: vi.fn(),
     setPhaseAndResetError: vi.fn(),
     setStatus: vi.fn(),
     replaceSession: vi.fn(),

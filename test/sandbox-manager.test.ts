@@ -8,48 +8,7 @@ import { createMockSandboxRuntime } from './helpers/sandbox-mocks'
 import { createMockLogger } from './helpers/logger'
 
 describe('SandboxManager', () => {
-  describe('cleanupOrphans', () => {
-    test('with no whitelist kills all containers', async () => {
-      const mockRuntime = createMockSandboxRuntime()
-      const logger = createMockLogger()
-      const manager = createSandboxManager(
-        mockRuntime,
-        { image: 'oc-forge-sandbox:latest' },
-        logger
-      )
-
-      const removed = await manager.cleanupOrphans()
-
-      expect(removed).toBe(2)
-      const calls = mockRuntime.getRemoveSandboxCalls()
-      expect(calls).toContain('forge-foo')
-      expect(calls).toContain('forge-bar')
-      expect(manager.isActive('foo')).toBe(false)
-      expect(manager.isActive('bar')).toBe(false)
-    })
-
-    test('with whitelist preserves matching containers', async () => {
-      const mockRuntime = createMockSandboxRuntime()
-      const logger = createMockLogger()
-      const manager = createSandboxManager(
-        mockRuntime,
-        { image: 'oc-forge-sandbox:latest' },
-        logger
-      )
-
-      await manager.start('foo', '/path/foo')
-
-      const removed = await manager.cleanupOrphans(['foo'])
-
-      expect(removed).toBe(1)
-      const calls = mockRuntime.getRemoveSandboxCalls()
-      expect(calls).toContain('forge-bar')
-      expect(calls).not.toContain('forge-foo')
-      expect(manager.isActive('foo')).toBe(true)
-    })
-  })
-
-  describe('restore', () => {
+  describe('ensureRunning', () => {
     test('repopulates map when container is running', async () => {
       const mockRuntime = createMockSandboxRuntime()
       const logger = createMockLogger()
@@ -62,7 +21,7 @@ describe('SandboxManager', () => {
       mockRuntime.setRunning('forge-foo', true)
       const startedAt = new Date().toISOString()
 
-      await manager.restore('foo', '/path/foo', startedAt)
+      await manager.ensureRunning('foo', '/path/foo', startedAt)
 
       const createCalls = mockRuntime.getCreateSandboxCalls()
       expect(createCalls.length).toBe(0)
@@ -84,7 +43,7 @@ describe('SandboxManager', () => {
       mockRuntime.setRunning('forge-foo', true)
       const originalStartedAt = '2025-01-01T00:00:00.000Z'
 
-      await manager.restore('foo', '/path/foo', originalStartedAt)
+      await manager.ensureRunning('foo', '/path/foo', originalStartedAt)
 
       const active = manager.getActive('foo')
       expect(active).not.toBeNull()
@@ -102,7 +61,7 @@ describe('SandboxManager', () => {
 
       mockRuntime.setRunning('forge-foo', false)
 
-      await manager.restore('foo', '/path/foo', new Date().toISOString())
+      await manager.ensureRunning('foo', '/path/foo', new Date().toISOString())
 
       const createCalls = mockRuntime.getCreateSandboxCalls()
       expect(createCalls.length).toBe(1)
@@ -125,7 +84,7 @@ describe('SandboxManager', () => {
       mockRuntime.setRunning('forge-foo', false)
       const originalStartedAt = '2025-01-01T00:00:00.000Z'
 
-      await manager.restore('foo', '/path/foo', originalStartedAt)
+      await manager.ensureRunning('foo', '/path/foo', originalStartedAt)
 
       const active = manager.getActive('foo')
       expect(active).not.toBeNull()
@@ -194,7 +153,6 @@ describe('SandboxManager', () => {
       await manager.start('test', '/path')
 
       expect(mockRuntime.getCreateSandboxCalls().length).toBe(1)
-      expect(manager.isActive('test')).toBe(true)
       const active = manager.getActive('test')
       expect(active).not.toBeNull()
       expect(active?.containerName).toBe('forge-test')
@@ -340,7 +298,7 @@ describe('SandboxManager', () => {
       await manager.stop('test')
 
       expect(mockRuntime.getRemoveSandboxCalls()).toContain('forge-test')
-      expect(manager.isActive('test')).toBe(false)
+      expect(manager.getActive('test')).toBeNull()
     })
 
     test('clears active map even when removeSandbox throws', async () => {
@@ -358,7 +316,7 @@ describe('SandboxManager', () => {
       // record it, while cleanup still clears the stale in-memory map entry.
       await expect(manager.stop('test')).rejects.toThrow(/Failed to remove sandbox/)
 
-      expect(manager.isActive('test')).toBe(false)
+      expect(manager.getActive('test')).toBeNull()
     })
 
     test('uses containerName fallback when not in active map', async () => {
@@ -392,7 +350,7 @@ describe('SandboxManager', () => {
       // `unknown` says nothing about the sandbox: no removal is issued and the active-map entry
       // is preserved so callers can observe the indeterminate state.
       expect(mockRuntime.getRemoveSandboxCalls()).not.toContain('forge-test')
-      expect(manager.isActive('test')).toBe(true)
+      expect(manager.getActive('test')).not.toBeNull()
     })
 
     test('removes a transient sandbox instead of refusing', async () => {
@@ -410,7 +368,7 @@ describe('SandboxManager', () => {
 
       // A transient state is a confirmed existence, so removal proceeds; only `unknown` refuses.
       expect(mockRuntime.getRemoveSandboxCalls()).toContain('forge-test')
-      expect(manager.isActive('test')).toBe(false)
+      expect(manager.getActive('test')).toBeNull()
     })
 
     test('clears stale local state and reclaims the named volumes when the sandbox is confirmed missing', async () => {
@@ -427,12 +385,12 @@ describe('SandboxManager', () => {
       await manager.stop('test')
 
       expect(mockRuntime.getRemoveSandboxCalls()).toContain('forge-test')
-      expect(manager.isActive('test')).toBe(false)
+      expect(manager.getActive('test')).toBeNull()
     })
   })
 
-  describe('getActive and isActive', () => {
-    test('returns null and false for unknown worktree', () => {
+  describe('getActive', () => {
+    test('returns null for unknown worktree', () => {
       const mockRuntime = createMockSandboxRuntime()
       const logger = createMockLogger()
       const manager = createSandboxManager(
@@ -442,7 +400,6 @@ describe('SandboxManager', () => {
       )
 
       expect(manager.getActive('unknown')).toBeNull()
-      expect(manager.isActive('unknown')).toBe(false)
     })
 
     test('returns active sandbox after start', async () => {
@@ -458,10 +415,9 @@ describe('SandboxManager', () => {
 
       const active = manager.getActive('test')
       expect(active).not.toBeNull()
-      expect(manager.isActive('test')).toBe(true)
     })
 
-    test('returns null and false after stop', async () => {
+    test('returns null after stop', async () => {
       const mockRuntime = createMockSandboxRuntime()
       const logger = createMockLogger()
       const manager = createSandboxManager(
@@ -474,132 +430,6 @@ describe('SandboxManager', () => {
       await manager.stop('test')
 
       expect(manager.getActive('test')).toBeNull()
-      expect(manager.isActive('test')).toBe(false)
-    })
-  })
-
-  describe('cleanupOrphans additional', () => {
-    test('handles empty container list', async () => {
-      const mockRuntime = createMockSandboxRuntime()
-      mockRuntime.setSandboxes([])
-      const logger = createMockLogger()
-      const manager = createSandboxManager(
-        mockRuntime,
-        { image: 'oc-forge-sandbox:latest' },
-        logger
-      )
-
-      const removed = await manager.cleanupOrphans()
-
-      expect(removed).toBe(0)
-    })
-
-    test('continues cleanup when removal fails', async () => {
-      const mockRuntime = createMockSandboxRuntime()
-      mockRuntime.setSandboxes(['forge-first', 'forge-second'])
-      mockRuntime.setRemoveThrow(true)
-      const logger = createMockLogger()
-      const manager = createSandboxManager(
-        mockRuntime,
-        { image: 'oc-forge-sandbox:latest' },
-        logger
-      )
-
-      await manager.cleanupOrphans()
-
-      const calls = mockRuntime.getRemoveSandboxCalls()
-      expect(calls).toContain('forge-first')
-      expect(calls).toContain('forge-second')
-    })
-  })
-
-  describe('isLive', () => {
-    test('returns false when worktree is not in active map', async () => {
-      const mockRuntime = createMockSandboxRuntime()
-      const logger = createMockLogger()
-      const manager = createSandboxManager(
-        mockRuntime,
-        { image: 'oc-forge-sandbox:latest' },
-        logger
-      )
-
-      const result = await manager.isLive('unknown')
-
-      expect(result).toBe(false)
-    })
-
-    test('returns true when worktree is in map and runtime reports sandbox running', async () => {
-      const mockRuntime = createMockSandboxRuntime()
-      const logger = createMockLogger()
-      const manager = createSandboxManager(
-        mockRuntime,
-        { image: 'oc-forge-sandbox:latest' },
-        logger
-      )
-
-      await manager.start('test', '/path')
-
-      const result = await manager.isLive('test')
-
-      expect(result).toBe(true)
-      expect(manager.isActive('test')).toBe(true)
-    })
-
-    test('returns false and removes stale map entry when runtime reports sandbox not running', async () => {
-      const mockRuntime = createMockSandboxRuntime()
-      const logger = createMockLogger()
-      const manager = createSandboxManager(
-        mockRuntime,
-        { image: 'oc-forge-sandbox:latest' },
-        logger
-      )
-
-      // Start a container to add it to the active map
-      await manager.start('test', '/path')
-      expect(manager.isActive('test')).toBe(true)
-
-      // Simulate the runtime reporting the sandbox is not running
-      mockRuntime.setRunning('forge-test', false)
-
-      const result = await manager.isLive('test')
-
-      expect(result).toBe(false)
-      // Stale map entry should have been removed
-      expect(manager.isActive('test')).toBe(false)
-    })
-
-    test('keeps an idle-suspended (stopped) sandbox live instead of evicting it', async () => {
-      const mockRuntime = createMockSandboxRuntime()
-      const logger = createMockLogger()
-      const manager = createSandboxManager(
-        mockRuntime,
-        { image: 'oc-forge-sandbox:latest' },
-        logger
-      )
-
-      await manager.start('test', '/path')
-      mockRuntime.setSandboxState('forge-test', 'stopped')
-
-      // msb suspends idle microVMs; exec resumes them, so stopped is not dead
-      expect(await manager.isLive('test')).toBe(true)
-      expect(manager.isActive('test')).toBe(true)
-    })
-
-    test('keeps the map entry when the state query fails (unknown)', async () => {
-      const mockRuntime = createMockSandboxRuntime()
-      const logger = createMockLogger()
-      const manager = createSandboxManager(
-        mockRuntime,
-        { image: 'oc-forge-sandbox:latest' },
-        logger
-      )
-
-      await manager.start('test', '/path')
-      mockRuntime.setSandboxState('forge-test', 'unknown')
-
-      // `unknown` is not evidence the sandbox is gone
-      expect(await manager.isLive('test')).toBe(true)
-      expect(manager.isActive('test')).toBe(true)
     })
   })
 
@@ -621,7 +451,7 @@ describe('SandboxManager', () => {
       // Creating over an existing sandbox is what msb answers with 409 Conflict
       expect(mockRuntime.getCreateSandboxCalls()).toHaveLength(0)
       expect(mockRuntime.getRemoveSandboxCalls()).toHaveLength(0)
-      expect(manager.isActive('test')).toBe(true)
+      expect(manager.getActive('test')).not.toBeNull()
     })
 
     test('adopts a transient sandbox instead of failing or duplicating it', async () => {
@@ -642,7 +472,7 @@ describe('SandboxManager', () => {
       expect(result.containerName).toBe('forge-test')
       expect(mockRuntime.getCreateSandboxCalls()).toHaveLength(0)
       expect(mockRuntime.getRemoveSandboxCalls()).toHaveLength(0)
-      expect(manager.isActive('test')).toBe(true)
+      expect(manager.getActive('test')).not.toBeNull()
       expect(logger.log).not.toHaveBeenCalledWith(expect.stringMatching(/state query failed/))
     })
 
@@ -663,7 +493,7 @@ describe('SandboxManager', () => {
       expect(mockRuntime.getCreateSandboxCalls()).toHaveLength(0)
       expect(mockRuntime.getRemoveSandboxCalls()).toHaveLength(0)
       expect(mockRuntime.getRefreshSecretCalls()).toHaveLength(0)
-      expect(manager.isActive('test')).toBe(false)
+      expect(manager.getActive('test')).toBeNull()
     })
 
     test('creates only when the sandbox is confirmed missing', async () => {

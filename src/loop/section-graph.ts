@@ -67,22 +67,6 @@ export function validateSectionGraph(
   return errors
 }
 
-export function ancestorSectionIds(rows: SectionGraphRow[], sectionId: string): Set<string> {
-  const byId = new Map(rows.map((row) => [row.sectionId, row]))
-  const ancestors = new Set<string>()
-  const stack = [...(byId.get(sectionId)?.dependsOn ?? [])]
-
-  while (stack.length > 0) {
-    const id = stack.pop()!
-    if (ancestors.has(id)) continue
-    ancestors.add(id)
-    const row = byId.get(id)
-    if (row) stack.push(...row.dependsOn)
-  }
-
-  return ancestors
-}
-
 export function readySections<T extends SectionGraphRow>(rows: T[]): T[] {
   const completedIds = new Set(
     rows.filter((row) => row.status === 'completed').map((row) => row.sectionId),
@@ -98,10 +82,4 @@ export function readySections<T extends SectionGraphRow>(rows: T[]): T[] {
 
 export function selectNextSection<T extends SectionGraphRow>(rows: T[]): T | null {
   return readySections(rows)[0] ?? null
-}
-
-export function isLastOpenSectionIndex(rows: SectionGraphRow[], currentIndex: number): boolean {
-  return rows.every(
-    (row) => row.sectionIndex === currentIndex || row.status === 'completed',
-  )
 }

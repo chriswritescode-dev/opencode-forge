@@ -3,7 +3,6 @@ import {
   extractPlanTitle,
   extractPlanExecutionMetadata,
   extractLoopName,
-  extractLoopNames,
   findCanonicalLoopNameDeclarations,
   sanitizeLoopName,
   PLAN_EXECUTION_LABELS,
@@ -98,6 +97,54 @@ describe('Plan Execution Utilities', () => {
         executionName: 'real-feature-title',
       })
     })
+
+    test('Returns both display and execution names', () => {
+      const plan = '# Plan\n\nLoop Name: Auth Refactor\n\nContent'
+      const result = extractPlanExecutionMetadata(plan)
+      expect(result.displayName).toBe('Auth Refactor')
+      expect(result.executionName).toBe('auth-refactor')
+    })
+
+    test('Display name preserves original casing and spaces', () => {
+      const plan = 'Loop Name: API Migration v2.0'
+      const result = extractPlanExecutionMetadata(plan)
+      expect(result.displayName).toBe('API Migration v2.0')
+    })
+
+    test('Execution name is sanitized (lowercase, hyphens)', () => {
+      const plan = 'Loop Name: API Migration v2.0'
+      const result = extractPlanExecutionMetadata(plan)
+      expect(result.executionName).toBe('api-migration-v2-0')
+    })
+
+    test('Handles markdown bold format', () => {
+      const plan = '**Loop Name**: User Authentication'
+      const result = extractPlanExecutionMetadata(plan)
+      expect(result.displayName).toBe('User Authentication')
+      expect(result.executionName).toBe('user-authentication')
+    })
+
+    test('Handles bullet list with bold format', () => {
+      const plan = '- **Loop Name**: Database Optimization'
+      const result = extractPlanExecutionMetadata(plan)
+      expect(result.displayName).toBe('Database Optimization')
+      expect(result.executionName).toBe('database-optimization')
+    })
+
+    test('Falls back to title when no explicit loop name', () => {
+      const plan = '# Fallback Title Here\n\nContent'
+      const result = extractPlanExecutionMetadata(plan)
+      expect(result.displayName).toBe('Fallback Title Here')
+      expect(result.executionName).toBe('fallback-title-here')
+    })
+
+    test('Truncates display name to 60 characters', () => {
+      const longName = 'a'.repeat(65)
+      const plan = `Loop Name: ${longName}`
+      const result = extractPlanExecutionMetadata(plan)
+      expect(result.displayName.length).toBe(60)
+      expect(result.executionName.length).toBe(60)
+    })
   })
 
   describe('extractLoopName', () => {
@@ -167,56 +214,6 @@ describe('Plan Execution Utilities', () => {
       const plan = '# Real Plan\n\n```md\nLoop Name: example-plan\n```\n\nContent'
       expect(findCanonicalLoopNameDeclarations(plan)).toEqual([])
       expect(extractLoopName(plan)).toBe('Real Plan')
-    })
-  })
-
-  describe('extractLoopNames', () => {
-    test('Returns both display and execution names', () => {
-      const plan = '# Plan\n\nLoop Name: Auth Refactor\n\nContent'
-      const result = extractLoopNames(plan)
-      expect(result.displayName).toBe('Auth Refactor')
-      expect(result.executionName).toBe('auth-refactor')
-    })
-
-    test('Display name preserves original casing and spaces', () => {
-      const plan = 'Loop Name: API Migration v2.0'
-      const result = extractLoopNames(plan)
-      expect(result.displayName).toBe('API Migration v2.0')
-    })
-
-    test('Execution name is sanitized (lowercase, hyphens)', () => {
-      const plan = 'Loop Name: API Migration v2.0'
-      const result = extractLoopNames(plan)
-      expect(result.executionName).toBe('api-migration-v2-0')
-    })
-
-    test('Handles markdown bold format', () => {
-      const plan = '**Loop Name**: User Authentication'
-      const result = extractLoopNames(plan)
-      expect(result.displayName).toBe('User Authentication')
-      expect(result.executionName).toBe('user-authentication')
-    })
-
-    test('Handles bullet list with bold format', () => {
-      const plan = '- **Loop Name**: Database Optimization'
-      const result = extractLoopNames(plan)
-      expect(result.displayName).toBe('Database Optimization')
-      expect(result.executionName).toBe('database-optimization')
-    })
-
-    test('Falls back to title when no explicit loop name', () => {
-      const plan = '# Fallback Title Here\n\nContent'
-      const result = extractLoopNames(plan)
-      expect(result.displayName).toBe('Fallback Title Here')
-      expect(result.executionName).toBe('fallback-title-here')
-    })
-
-    test('Truncates display name to 60 characters', () => {
-      const longName = 'a'.repeat(65)
-      const plan = `Loop Name: ${longName}`
-      const result = extractLoopNames(plan)
-      expect(result.displayName.length).toBe(60)
-      expect(result.executionName.length).toBe(60)
     })
   })
 

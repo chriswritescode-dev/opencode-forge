@@ -30,7 +30,7 @@ The image installs `codegraph` by default. Set `codeGraph.install` to `false` be
 
 `container/Dockerfile` ships with the plugin package. If the image is missing when OpenCode starts, Forge shows a warning toast with a **Build sandbox template** command in the palette. Trigger it at any time by searching for `Build sandbox template`, which opens a confirmation dialog and runs the build/save/load sequence automatically on the machine running the OpenCode server, so it also works from a TUI connected to a remote server; Docker and `msb` must be installed on that server. The dialog polls the server for progress and shows a live progress bar, the current Docker step, elapsed time, and streamed build output; on failure it keeps the last lines of Docker output so the cause is visible. A first build takes several minutes, and closing the dialog does not cancel it — reopening the dialog shows the build already in progress, and the server reports completion with a toast. Restart OpenCode after changing sandbox configuration.
 
-The default image includes Node.js (NodeSource current channel), pnpm, Bun, Python 3 + uv, the Rust toolchain (rustup, cargo, rustc, clippy, rustfmt), ripgrep, git with Git LFS, jq, rsync, sqlite3, the GitHub CLI (`gh`), the Gitea CLI (`tea`), the Hugging Face CLI (`hf`), `codegraph` (pinned v1.6.4 under `/opt/codegraph`, with telemetry, daemon, and file watcher disabled image-wide; leave it out with `codeGraph.install: false`, see [Code Graph](configuration.md#code-graph)), Chromium, the recording tools `ffmpeg`, `ttyd`, and `vhs` (see [Recording](#recording)), and Docker Engine (see [Nested Docker](#nested-docker)).
+The default image includes Node.js (NodeSource current channel), pnpm, Bun, Python 3 + uv, the Rust toolchain (rustup, cargo, rustc, clippy, rustfmt), ripgrep, git with Git LFS, jq, openssh-client (`ssh-keygen`), rsync, sqlite3, the GitHub CLI (`gh`), the Gitea CLI (`tea`), the Hugging Face CLI (`hf`), `codegraph` (pinned v1.6.4 under `/opt/codegraph`, with telemetry, daemon, and file watcher disabled image-wide; leave it out with `codeGraph.install: false`, see [Code Graph](configuration.md#code-graph)), Chromium, the recording tools `ffmpeg`, `ttyd`, and `vhs` (see [Recording](#recording)), and Docker Engine (see [Nested Docker](#nested-docker)).
 
 ### Image extensions
 
@@ -422,7 +422,7 @@ msb runs its own `agentd` as PID 1 and ignores the image's `ENTRYPOINT`/`CMD`, s
 
 `/var/lib/docker` is backed by a real block device, because Docker's `overlayfs` driver cannot run on a virtiofs workspace mount. Forge passes `--mount-named <sandbox>-docker-data:/var/lib/docker:kind=disk,size=<size>`, configurable via `sandbox.resources.dockerDisk` (default `16g`). The disk is sparse, so the default costs no real disk up front.
 
-Named volumes **survive `msb rm`**, so Forge explicitly removes the sandbox's docker data and cache data volumes when it removes the sandbox (and during orphan cleanup) — otherwise a multi-gigabyte volume would leak per loop.
+Named volumes **survive `msb rm`**, so Forge explicitly removes the sandbox's docker data and cache data volumes when it removes the sandbox (including leftover folder sandboxes from a previous run) — otherwise a multi-gigabyte volume would leak per loop.
 
 Verified working inside the sandbox: `docker info` reports server 29.7.2 with `storage=overlayfs`, `docker run --rm hello-world` succeeds, `docker compose version` works, and `docker build` works. The daemon survives across separate `msb exec` calls.
 

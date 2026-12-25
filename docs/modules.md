@@ -195,7 +195,7 @@ The heart of Forge. Implements autonomous iterative development with phases: `co
 | `state.ts` | Discriminated union `LoopState` (3 phases: `coding`, `auditing`, `post_action`), row↔state converters, `REVIEW_SCOPE = 'plan'` |
 | `transitions.ts` | Pure `nextTransition()` table — no side effects; includes `'post-action-complete'` event and `handlePostActionEvent` |
 | `termination.ts` | `TerminationReason` union, `terminationStatusFor()` |
-| `handoff.ts` | Per-role handoff schemas (`coderHandoffSchema`, `auditorHandoffSchema`, `postActionCompleteSchema`), record types, renderers (`formatCoderHandoff`, `formatSectionSummary`, `formatReviewResult`, `formatPostActionReport`, `formatPostActionSummary`), `parseHandoffWriteInput()`, `handoffSchemaForRole()`, `handoffRoleForPhase()`, `handoffCompletionKey()` |
+| `handoff.ts` | Per-role handoff schemas (`coderHandoffSchema`, `auditorHandoffSchema`, `postActionCompleteSchema`), record types, renderers (`formatCoderHandoff`, `formatSectionSummary`, `formatReviewResult`, `formatPostActionReport`, `formatPostActionSummary`), `parseHandoffWriteInput()`, `handoffRoleForPhase()`, `handoffCompletionKey()` |
 | `prompts.ts` | Prompt builders: `buildLeadPrompt()` (section, whole-plan, or fix round), `buildReviewPrompt()`, `buildPostActionPrompt()`, `buildHandoffNudgePrompt()`, `buildLoopResumePrompt()`, `buildBackgroundStallPrompt()`, `buildModelSwitchPrompt()`, `buildAttemptHistoryBlock()` |
 | `checks.ts` | `normalizeCheck()`, `toWorktreeCwd()`, `extractRequiredCheckCommands()`, `validateCheckClaims()`, and `runLoopCheck()` — runs `loop-check` commands through the OpenCode `shell` tool, records exit code and worktree state in `loop_checks`, appends the full output to `.forge/checks/<sessionId>.md`, and validates coder handoff claims |
 | `finding-recurrence.ts` | Recurrence keys and `RECURRENCE_ESCALATION_THRESHOLD`, shared by prompt escalation and review-round recurrence tracking |
@@ -272,7 +272,6 @@ coderHandoffSchema, auditorHandoffSchema, postActionCompleteSchema: z.ZodType
 CoderHandoffPayload, AuditorHandoffPayload, PostActionCompletePayload: types
 LoopHandoffRole, LoopHandoffPhase, LoopHandoffStatus, LoopHandoffRecord: types
 parseHandoffWriteInput(role, base, raw): ParsedHandoffWriteInput
-handoffSchemaForRole(role: LoopHandoffRole): z.ZodType
 handoffRoleForPhase(phase: string): LoopHandoffRole | null
 formatCoderHandoff(payload): string
 formatSectionSummary(payload): { done, deviations, followUps }
@@ -355,8 +354,7 @@ Drives the `msb` CLI to provision isolated sandboxes for loop execution.
 | `process.ts` | Child-process runner (`runCommand`) shared by the sandbox helpers |
 | `template.ts` | Image build/save/load helper (`docker build`/`docker save`/`msb load`) |
 | `config-warnings.ts` | Warnings for legacy Docker-era sandbox config keys |
-| `manager.ts` | `SandboxManager` lifecycle management (start/stop/ensureRunning/isLive, orphan cleanup) |
-| `reconcile.ts` | Sandbox reconciliation with loop states |
+| `manager.ts` | `SandboxManager` lifecycle management (start/stop/ensureRunning/applyOverrides) |
 | `context.ts` | `SandboxContext`, `isSandboxEnabled()` |
 | `path.ts` | Sandbox path utilities |
 | `exec-fs.ts` | Filesystem operations through `msb exec` |
@@ -395,10 +393,6 @@ interface SandboxManager {
   start(worktreeName: string, projectDir: string, startedAt?: string, overrides?: SandboxOverrides): Promise<{ containerName: string }>
   stop(worktreeName: string): Promise<void>
   getActive(worktreeName: string): ActiveSandbox | null
-  isActive(worktreeName: string): boolean
-  isLive(worktreeName: string): Promise<boolean>
-  cleanupOrphans(preserveWorktrees?: string[]): Promise<number>
-  restore(worktreeName: string, projectDir: string, startedAt: string): Promise<void>
   ensureRunning(worktreeName: string, projectDir: string, startedAt?: string): Promise<string>
   applyOverrides(worktreeName: string, projectDir: string): Promise<ApplyOverridesOutcome>
 }
@@ -550,7 +544,7 @@ Cross-cutting helpers (~40 files) organized by concern:
 | TUI | `tui-execution-preferences.ts`, `tui-execution-context-cache.ts`, `tui-models.ts` | TUI preferences and models |
 | Workspace | `worktree-cleanup.ts`, `git-service.ts` | Worktree cleanup and git operations |
 | Sandbox | `sandbox-ready.ts` | Sandbox readiness probe |
-| Misc | `partial-match.ts`, `model-fallback.ts`, `busy-guard.ts`, `format.ts`, `duration.ts`, `is-record.ts`, `toast.ts`, `review-format.ts`, `cli-flags.ts`, `bundled-sync.ts` | Various helpers |
+| Misc | `partial-match.ts`, `model-fallback.ts`, `busy-guard.ts`, `format.ts`, `duration.ts`, `toast.ts`, `review-format.ts`, `cli-flags.ts`, `bundled-sync.ts` | Various helpers |
 
 ---
 

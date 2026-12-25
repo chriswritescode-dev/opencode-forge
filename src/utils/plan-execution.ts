@@ -70,13 +70,10 @@ function isStructuralHeadingPrefix(normalized: string): boolean {
   return Array.from(STRUCTURAL_PLAN_HEADINGS).some(prefix => normalized.startsWith(prefix))
 }
 
-export interface LoopNameResult {
+export interface PlanExecutionMetadata {
+  title: string
   displayName: string
   executionName: string
-}
-
-export interface PlanExecutionMetadata extends LoopNameResult {
-  title: string
 }
 
 function withoutFencedContent(planContent: string): string {
@@ -131,11 +128,6 @@ function truncateName(name: string, ellipsis = false): string {
 
 export function extractLoopName(planContent: string): string {
   return findExplicitLoopName(planContent) ?? extractFallbackPlanTitle(planContent)
-}
-
-export function extractLoopNames(planContent: string): LoopNameResult {
-  const { displayName, executionName } = extractPlanExecutionMetadata(planContent)
-  return { displayName, executionName }
 }
 
 export function extractPlanExecutionMetadata(planContent: string): PlanExecutionMetadata {

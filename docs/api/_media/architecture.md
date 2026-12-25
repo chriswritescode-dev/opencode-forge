@@ -56,7 +56,6 @@ Key exports:
 Each `opencode attach --dir <worktree>` invokes `setupForgeV2` once for that project, even when clients share the same `opencode serve` process.
 
 - Storage remains project-keyed (SQLite rows include `projectId`), so no schema changes are required for multi-project isolation.
-- Sandbox orphan cleanup is aware of all active worktrees before container cleanup.
 
 ### TUI Plugin (`src/tui.tsx`)
 
@@ -83,7 +82,7 @@ The codebase is organized into these module groups under `src/`:
 | `hooks/` | Plugin event/lifecycle hooks (session, loop events, plan capture, plan approval, watchdog, sandbox, forge-session-attach, loop-permission, host-side-effects) | `index.ts`, `session.ts`, `loop.ts`, `plan-capture.ts`, `plan-approval.ts`, `watchdog.ts`, `sandbox-tools.ts`, `sandbox-message.ts`, `forge-session-attach.ts`, `loop-permission.ts`, `host-side-effects.ts`, `tool-hook-types.ts` |
 | `loop/` | Core loop state machine and runtime | `runtime.ts`, `service.ts`, `state.ts`, `transitions.ts`, `prompts.ts`, `handoff.ts`, `checks.ts`, `restartability.ts`, `in-flight-guard.ts`, `start-owner.ts`, `token-usage.ts`, `name-uniqueness.ts` |
 | `services/` | Higher-level orchestration services | `execution.ts`, `session-loop-resolver.ts`, `deterministic-decomposer.ts`, `section-bootstrap.ts`, `plan-capture.ts`, `tui-rpc-service.ts`, `dashboard-service.ts`, `unified-sandbox-resolver.ts`, `worktree-log.ts` |
-| `sandbox/` | msb sandbox management | `msb.ts`, `manager.ts`, `context.ts`, `reconcile.ts`, `session-controller.ts`, `shell-shim.ts`, `exec-fs.ts`, `env-probe.ts`, `process.ts`, `template.ts`, `loop-settings.ts` |
+| `sandbox/` | msb sandbox management | `msb.ts`, `manager.ts`, `context.ts`, `session-controller.ts`, `shell-shim.ts`, `exec-fs.ts`, `env-probe.ts`, `process.ts`, `template.ts`, `loop-settings.ts` |
 | `storage/` | SQLite persistence layer (repos + migrations) | `database.ts`, `repos/*.ts`, `migrations/*.sql` |
 | `tools/` | Plugin tools callable by AI agents | `loop.ts`, `loop-handoff.ts`, `loop-check.ts`, `review.ts`, `plan-kv.ts`, `plan-authoring.ts`, `plan-adjust.ts`, `section-read.ts`, `tool.ts` |
 | `workspace/` | Git worktree / workspace management | `forge-adapter.ts`, `forge-worktree.ts`, `forge-naming.ts`, `forge-workspace-metadata.ts`, `loop-branch.ts`, `pending-teardown.ts`, `worktree-commit.ts`, `worktree-opencode-config.ts`, `classify-stale.ts`, `remove-with-context.ts`, `sweep-stale.ts` |

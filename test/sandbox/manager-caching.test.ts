@@ -68,7 +68,7 @@ describe('SandboxManager caching', () => {
     expect(mockRuntime.checkAvailable).toHaveBeenCalledTimes(2)
   })
 
-  it('should not call checkAvailable or checkTemplate when restore delegates to start and cache is warm', async () => {
+  it('should not call checkAvailable or checkTemplate when ensureRunning starts a missing sandbox and cache is warm', async () => {
     mockRuntime.getSandboxState = vi.fn(async () => 'missing' as const)
 
     const config: SandboxManagerConfig = { image: 'oc-forge-sandbox:latest' }
@@ -79,7 +79,7 @@ describe('SandboxManager caching', () => {
     expect(mockRuntime.checkTemplate).toHaveBeenCalledTimes(1)
 
     mockRuntime.getSandboxState = vi.fn(async () => 'missing' as const)
-    await manager.restore('other-wt', '/tmp/project', new Date().toISOString())
+    await manager.ensureRunning('other-wt', '/tmp/project', new Date().toISOString())
 
     expect(mockRuntime.checkAvailable).toHaveBeenCalledTimes(1)
     expect(mockRuntime.checkTemplate).toHaveBeenCalledTimes(1)

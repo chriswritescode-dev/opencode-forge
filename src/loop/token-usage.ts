@@ -37,7 +37,7 @@ export interface UsageAttribution {
   fallbackModel?: string
 }
 
-export interface AssistantMessageInfo {
+interface AssistantMessageInfo {
   role: string
   cost?: number
   tokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } }
@@ -120,17 +120,7 @@ export function mergeRoleUsage(...groups: (RoleUsage[] | undefined)[]): RoleUsag
 const DEFAULT_MODEL_LABEL = 'default/session model'
 
 export function modelLabelFromMessage(
-  info: {
-    role: string
-    cost?: number
-    tokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } }
-    model?: string
-    modelID?: string
-    modelId?: string
-    provider?: string
-    providerID?: string
-    model_name?: string
-  } | undefined,
+  info: AssistantMessageInfo | undefined,
   fallbackModel?: string,
 ): string {
   if (!info) {
@@ -170,19 +160,7 @@ export function modelLabelFromMessage(
 }
 
 export function summarizeAssistantUsage(
-  messages: {
-    info: {
-      role: string
-      cost?: number
-      tokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } }
-      model?: string
-      modelID?: string
-      modelId?: string
-      provider?: string
-      providerID?: string
-      model_name?: string
-    }
-  }[],
+  messages: { info: AssistantMessageInfo }[],
   attribution?: UsageAttribution,
 ): LoopUsageSummary {
   const modelMap = new Map<string, UsageTotals>()

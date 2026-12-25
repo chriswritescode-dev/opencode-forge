@@ -49,7 +49,7 @@ export type LoopChangeReason =
   | 'insert' | 'delete' | 'terminate' | 'settled'
   | 'rotate' | 'phase' | 'iteration'
   | 'status' | 'session'
-  | 'sandbox' | 'workspace' | 'audit-result' | 'post-action-report'
+  | 'workspace' | 'audit-result' | 'post-action-report'
   | 'model-failed' | 'error' | 'sections-adjusted' | 'auditor-fallback' | 'execution-fallback'
 
 export type LoopChangeNotifier = (reason: LoopChangeReason, loopName: string, hint?: { projectDir?: string; worktreeDir?: string }) => void
@@ -101,7 +101,6 @@ export interface LoopService {
   setLastAuditResult(name: string, text: string): void
   clearLastAuditResult(name: string): void
   setPostActionReport(name: string, text: string): void
-  setSandboxContainer(name: string, containerName: string | null): void
   setStatus(name: string, status: LoopStatus): void
   recordFirstPromptSent(name: string): void
   clearWorkspaceId(name: string): void
@@ -688,12 +687,6 @@ export function createLoopService(
     notifyLoopChange('terminate', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
   }
 
-  function setSandboxContainer(name: string, containerName: string | null): void {
-    const state = getAnyState(name)
-    loopsRepo.setSandboxContainer(projectId, name, containerName)
-    notifyLoopChange('sandbox', name, state ? { projectDir: state.projectDir, worktreeDir: state.worktreeDir } : undefined)
-  }
-
   function clearWorkspaceId(name: string): void {
     const state = getAnyState(name)
     loopsRepo.clearWorkspaceId(projectId, name)
@@ -1203,7 +1196,6 @@ export function createLoopService(
     setLastAuditResult,
     clearLastAuditResult,
     setPostActionReport,
-    setSandboxContainer,
     terminate,
     clearWorkspaceId,
     setWorkspaceId,

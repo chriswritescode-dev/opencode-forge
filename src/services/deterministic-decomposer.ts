@@ -218,7 +218,3 @@ export function decomposePlanSections(planText: string, opts?: { maxSections?: n
     graphErrors,
   }
 }
-
-export function decomposeDeterministically(planText: string, opts?: { maxSections?: number }): PlanSection[] {
-  return decomposePlanSections(planText, opts).sections
-}

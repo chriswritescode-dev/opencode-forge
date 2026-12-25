@@ -136,24 +136,24 @@ describe('SandboxManager.ensureRunning', () => {
     expect(mockRuntime.createSandbox).toHaveBeenCalledTimes(1)
   })
 
-  it('restore delegates to ensureRunning and recreates a missing sandbox', async () => {
+  it('recreates a missing sandbox', async () => {
     const config: SandboxManagerConfig = { image: 'oc-forge-sandbox:latest' }
     const manager = createSandboxManager(mockRuntime, config, mockLogger)
 
     // No active entry (simulates process restart or stale map cleanup)
-    expect(manager.isActive('test-wt')).toBe(false)
+    expect(manager.getActive('test-wt')).toBeNull()
 
     // Sandbox is genuinely gone from the runtime
     mockRuntime.getSandboxState = vi.fn(async () => 'missing' as const)
 
-    await manager.restore('test-wt', '/tmp/project', new Date().toISOString())
+    await manager.ensureRunning('test-wt', '/tmp/project', new Date().toISOString())
 
     // A confirmed-missing sandbox has nothing to remove
     expect(mockRuntime.removeSandbox).not.toHaveBeenCalled()
     // Must have created a new sandbox
     expect(mockRuntime.createSandbox).toHaveBeenCalledTimes(1)
     // Map should now have the active entry
-    expect(manager.isActive('test-wt')).toBe(true)
+    expect(manager.getActive('test-wt')).not.toBeNull()
   })
 
   it('reuses a running sandbox when no active map entry exists (process restart scenario)', async () => {
@@ -161,7 +161,7 @@ describe('SandboxManager.ensureRunning', () => {
     const manager = createSandboxManager(mockRuntime, config, mockLogger)
 
     // No active entry (simulates process restart or stale map cleanup)
-    expect(manager.isActive('test-wt')).toBe(false)
+    expect(manager.getActive('test-wt')).toBeNull()
 
     // Runtime still has a running sandbox
     mockRuntime.getSandboxState = vi.fn(async () => 'running' as const)
@@ -216,7 +216,7 @@ describe('SandboxManager.ensureRunning', () => {
 
     mockRuntime.getSandboxState = vi.fn(async () => 'missing' as const)
     await manager.ensureRunning('test-wt', '/tmp/project')
-    expect(manager.isActive('test-wt')).toBe(true)
+    expect(manager.getActive('test-wt')).not.toBeNull()
 
     // Runtime removal fails: the container may still be live, so stop() must surface the failure
     // (callers that own the lifecycle can record it) while still cleaning up the in-memory entry.
@@ -228,6 +228,6 @@ describe('SandboxManager.ensureRunning', () => {
 
     await expect(manager.stop('test-wt')).rejects.toThrow(/container removal failed/)
     // Cleanup is preserved: the stale map entry is gone even though removal failed.
-    expect(manager.isActive('test-wt')).toBe(false)
+    expect(manager.getActive('test-wt')).toBeNull()
   })
 })

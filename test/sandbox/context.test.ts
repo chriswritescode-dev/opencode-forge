@@ -301,7 +301,6 @@ describe('resolveSandboxContextForLoop', () => {
     const mounts: SandboxMount[] = [{ hostDir: '/worktree', containerDir: '/worktree' }]
     const manager = {
       runtime: {} as never,
-      restore: vi.fn(),
       ensureRunning: vi.fn().mockResolvedValue('forge-loop'),
       getActive: vi.fn().mockReturnValue({ containerName: 'forge-loop', projectDir: '/worktree', mounts }),
     }
@@ -321,7 +320,6 @@ describe('resolveSandboxContextForLoop', () => {
     const mounts: SandboxMount[] = [{ hostDir: '/worktree', containerDir: '/worktree' }]
     const manager = {
       runtime: {} as never,
-      restore: vi.fn(),
       ensureRunning: vi.fn(),
       getActive: vi.fn().mockReturnValue({ containerName: 'forge-loop', projectDir: '/worktree', mounts }),
     }
@@ -340,7 +338,6 @@ describe('resolveSandboxContextForLoop', () => {
     const logger = createMockLogger()
     const manager = {
       runtime: {} as never,
-      restore: vi.fn(),
       ensureRunning: vi.fn().mockRejectedValue(new Error('docker unavailable')),
       getActive: vi.fn().mockReturnValue(null),
     }

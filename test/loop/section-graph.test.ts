@@ -1,9 +1,7 @@
 import { describe, test, expect } from 'vitest'
 import {
   SECTION_ID_PATTERN,
-  ancestorSectionIds,
   generatedSectionId,
-  isLastOpenSectionIndex,
   readySections,
   selectNextSection,
   validateSectionGraph,
@@ -104,22 +102,6 @@ describe('validateSectionGraph', () => {
     ])
   })
 })
-
-describe('ancestorSectionIds', () => {
-  test('returns the transitive closure without the section itself', () => {
-    const rows = [
-      row(0, 'a', [], 'completed'),
-      row(1, 'b', ['a'], 'completed'),
-      row(2, 'c', ['a'], 'completed'),
-      row(3, 'd', ['b', 'c'], 'pending'),
-    ]
-    expect([...ancestorSectionIds(rows, 'd')].sort()).toEqual(['a', 'b', 'c'])
-    expect([...ancestorSectionIds(rows, 'b')]).toEqual(['a'])
-    expect([...ancestorSectionIds(rows, 'a')]).toEqual([])
-    expect([...ancestorSectionIds(rows, 'unknown')]).toEqual([])
-  })
-})
-
 describe('readySections and selectNextSection', () => {
   const rows = [
     row(3, 'd', ['b', 'c'], 'pending'),
@@ -144,16 +126,3 @@ describe('readySections and selectNextSection', () => {
   })
 })
 
-describe('isLastOpenSectionIndex', () => {
-  test('is true only when every other row is completed', () => {
-    const rows = [
-      row(0, 'a', [], 'completed'),
-      row(1, 'b', ['a'], 'in_progress'),
-      row(2, 'c', ['a'], 'completed'),
-    ]
-    expect(isLastOpenSectionIndex(rows, 1)).toBe(true)
-    expect(isLastOpenSectionIndex(rows, 0)).toBe(false)
-    expect(isLastOpenSectionIndex(rows, 2)).toBe(false)
-    expect(isLastOpenSectionIndex([], 0)).toBe(true)
-  })
-})

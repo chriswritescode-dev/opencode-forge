@@ -94,10 +94,6 @@ describe('handleStartLoop builtin worktree workspace', () => {
       start: vi.fn().mockResolvedValue({ containerName: 'opencode-forge-sandbox-test' }),
       stop: vi.fn().mockResolvedValue(undefined),
       getActive: vi.fn().mockReturnValue(null),
-      isActive: vi.fn().mockReturnValue(false),
-      isLive: vi.fn().mockResolvedValue(false),
-      cleanupOrphans: vi.fn().mockResolvedValue(0),
-      restore: vi.fn().mockResolvedValue(undefined),
       provisionDependencies: vi.fn().mockResolvedValue(undefined),
     }
 
@@ -233,10 +229,6 @@ describe('handleStartLoop builtin worktree workspace', () => {
       start: vi.fn().mockResolvedValue({ containerName: 'opencode-forge-sandbox-test' }),
       stop: vi.fn().mockResolvedValue(undefined),
       getActive: vi.fn().mockReturnValue(null),
-      isActive: vi.fn().mockReturnValue(false),
-      isLive: vi.fn().mockResolvedValue(false),
-      cleanupOrphans: vi.fn().mockResolvedValue(0),
-      restore: vi.fn().mockResolvedValue(undefined),
       provisionDependencies: vi.fn().mockResolvedValue(undefined),
     }
 
@@ -293,10 +285,6 @@ describe('handleStartLoop builtin worktree workspace', () => {
       start: vi.fn().mockResolvedValue({ containerName: 'opencode-forge-sandbox-test' }),
       stop: vi.fn().mockResolvedValue(undefined),
       getActive: vi.fn().mockReturnValue(null),
-      isActive: vi.fn().mockReturnValue(false),
-      isLive: vi.fn().mockResolvedValue(false),
-      cleanupOrphans: vi.fn().mockResolvedValue(0),
-      restore: vi.fn().mockResolvedValue(undefined),
       provisionDependencies: vi.fn().mockResolvedValue(undefined),
     }
 
@@ -357,10 +345,6 @@ describe('handleStartLoop builtin worktree workspace', () => {
       start: vi.fn().mockRejectedValue(new Error('Sandbox template check failed: msb images: catalog ancestor /home/u/.microsandbox permits path substitution')),
       stop: vi.fn().mockResolvedValue(undefined),
       getActive: vi.fn().mockReturnValue(null),
-      isActive: vi.fn().mockReturnValue(false),
-      isLive: vi.fn().mockResolvedValue(false),
-      cleanupOrphans: vi.fn().mockResolvedValue(0),
-      restore: vi.fn().mockResolvedValue(undefined),
       provisionDependencies: vi.fn().mockResolvedValue(undefined),
     }
 
@@ -464,10 +448,6 @@ describe('handleStartLoop concurrent-start dedupe', () => {
       start: vi.fn().mockResolvedValue({ containerName: 'opencode-forge-sandbox-test' }),
       stop: vi.fn().mockResolvedValue(undefined),
       getActive: vi.fn().mockReturnValue(null),
-      isActive: vi.fn().mockReturnValue(false),
-      isLive: vi.fn().mockResolvedValue(false),
-      cleanupOrphans: vi.fn().mockResolvedValue(0),
-      restore: vi.fn().mockResolvedValue(undefined),
       provisionDependencies: vi.fn().mockResolvedValue(undefined),
     }
 
@@ -630,10 +610,6 @@ describe('handleStartLoop request key dedupe', () => {
       start: vi.fn().mockResolvedValue({ containerName: 'opencode-forge-sandbox-test' }),
       stop: vi.fn().mockResolvedValue(undefined),
       getActive: vi.fn().mockReturnValue(null),
-      isActive: vi.fn().mockReturnValue(false),
-      isLive: vi.fn().mockResolvedValue(false),
-      cleanupOrphans: vi.fn().mockResolvedValue(0),
-      restore: vi.fn().mockResolvedValue(undefined),
       provisionDependencies: vi.fn().mockResolvedValue(undefined),
     }
 

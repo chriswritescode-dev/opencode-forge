@@ -422,7 +422,7 @@ msb runs its own `agentd` as PID 1 and ignores the image's `ENTRYPOINT`/`CMD`, s
 
 `/var/lib/docker` is backed by a real block device, because Docker's `overlayfs` driver cannot run on a virtiofs workspace mount. Forge passes `--mount-named <sandbox>-docker-data:/var/lib/docker:kind=disk,size=<size>`, configurable via `sandbox.resources.dockerDisk` (default `16g`). The disk is sparse, so the default costs no real disk up front.
 
-Named volumes **survive `msb rm`**, so Forge explicitly removes the sandbox's docker data and cache data volumes when it removes the sandbox (and during orphan cleanup) — otherwise a multi-gigabyte volume would leak per loop.
+Named volumes **survive `msb rm`**, so Forge explicitly removes the sandbox's docker data and cache data volumes when it removes the sandbox (including leftover folder sandboxes from a previous run) — otherwise a multi-gigabyte volume would leak per loop.
 
 Verified working inside the sandbox: `docker info` reports server 29.7.2 with `storage=overlayfs`, `docker run --rm hello-world` succeeds, `docker compose version` works, and `docker build` works. The daemon survives across separate `msb exec` calls.
 

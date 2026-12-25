@@ -169,7 +169,7 @@ describe('SandboxManager project mount', () => {
       expect(active?.mounts[0]).toEqual({ hostDir: '/home/user/worktrees/feature', containerDir: '/home/user/worktrees/feature' })
     })
 
-    test('restore() with already-running sandbox preserves project mount in mounts list', async () => {
+    test('ensureRunning() with already-running sandbox preserves project mount in mounts list', async () => {
       const runtime = createMockSandboxRuntime()
       const logger = createMockLogger()
       const config: SandboxManagerConfig = {
@@ -182,7 +182,7 @@ describe('SandboxManager project mount', () => {
 
       // Simulate sandbox already running (e.g. after plugin restart)
       runtime.setRunning('forge-foo', true)
-      await manager.restore('foo', '/home/user/worktrees/feature', '2025-01-01T00:00:00.000Z')
+      await manager.ensureRunning('foo', '/home/user/worktrees/feature', '2025-01-01T00:00:00.000Z')
 
       // Should not have created a new sandbox
       expect(runtime.getCreateSandboxCalls().length).toBe(0)
@@ -193,7 +193,7 @@ describe('SandboxManager project mount', () => {
       expect(active?.mounts[1]).toEqual({ hostDir: '/tmp', containerDir: '/tmp', readOnly: true })
     })
 
-    test('restore() with already-running sandbox does not add project mount when disabled', async () => {
+    test('ensureRunning() with already-running sandbox does not add project mount when disabled', async () => {
       const runtime = createMockSandboxRuntime()
       const logger = createMockLogger()
       const config: SandboxManagerConfig = {
@@ -205,7 +205,7 @@ describe('SandboxManager project mount', () => {
       const manager = createSandboxManager(runtime, config, logger)
 
       runtime.setRunning('forge-foo', true)
-      await manager.restore('foo', '/home/user/worktrees/feature', '2025-01-01T00:00:00.000Z')
+      await manager.ensureRunning('foo', '/home/user/worktrees/feature', '2025-01-01T00:00:00.000Z')
 
       const active = manager.getActive('foo')
       expect(active?.mounts).toHaveLength(1)

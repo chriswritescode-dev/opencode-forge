@@ -124,10 +124,6 @@ export type ParsedHandoffWriteInput =
   | { ok: true; input: LoopHandoffWriteInputFor<'post_action'> }
   | { ok: false; error: z.ZodError }
 
-export function handoffSchemaForRole<R extends LoopHandoffRole>(role: R): (typeof handoffSchemas)[R] {
-  return handoffSchemas[role]
-}
-
 export function parseHandoffWriteInput(
   role: LoopHandoffRole,
   base: LoopHandoffInputBase,
