@@ -27,6 +27,12 @@ test('sandbox image keeps the pnpm store and every tool cache on the mounted cac
   expect(dockerfile).toContain('forge-cache-prune')
 })
 
+test('the image installs openssh-client for ssh-keygen', () => {
+  const dockerfile = readFileSync(new URL('../../container/Dockerfile', import.meta.url), 'utf-8')
+
+  expect(dockerfile).toContain('openssh-client')
+})
+
 test('the image ships a Rust toolchain outside the shadowed cache disk', () => {
   const dockerfile = readFileSync(new URL('../../container/Dockerfile', import.meta.url), 'utf-8')
 

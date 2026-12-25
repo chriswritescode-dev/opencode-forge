@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     git-lfs \
     jq \
+    openssh-client \
     python3 \
     python3-venv \
     ripgrep \
