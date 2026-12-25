@@ -21,6 +21,7 @@ import type { Session } from '../../src/client/port'
 import { ForgeClientError } from '../../src/client/port'
 import type { AutoApproveDenyRule, PluginConfig } from '../../src/types'
 import { resolveSessionAutoApproveFlag } from '../../src/utils/session-auto-approve-flag'
+import { DEFAULT_SANDBOX_IMAGE } from '../../src/sandbox/template'
 import { createFakeForgeClient, type RecordedCall } from '../helpers/fake-client'
 
 const TEST_ROOT = join('/tmp', `forge-core-test-${Date.now()}`)
@@ -168,10 +169,24 @@ describe('createForgeCore', () => {
   })
 
   test('resolveShellSandbox skips session lookups while no loop or host sandbox is active', async () => {
-    const built = await buildCore({ sandbox: { hostSessions: false } })
+    const binDir = join(testDir, 'bin')
+    mkdirSync(binDir, { recursive: true })
+    writeFileSync(
+      join(binDir, 'msb'),
+      `#!/bin/sh\nif [ "$1" = "images" ]; then printf '[{"reference":"${DEFAULT_SANDBOX_IMAGE}"}]\\n'; fi\nexit 0\n`,
+      { mode: 0o755 },
+    )
+    const originalPath = process.env.PATH
+    process.env.PATH = originalPath === undefined ? binDir : `${binDir}:${originalPath}`
+    try {
+      const built = await buildCore({ sandbox: { hostSessions: false } })
 
-    await expect(built.core.resolveShellSandbox('ses_host_1')).resolves.toBeNull()
-    expect(built.calls.some((call) => call.method === 'session.get')).toBe(false)
+      await expect(built.core.resolveShellSandbox('ses_host_1')).resolves.toBeNull()
+      expect(built.calls.some((call) => call.method === 'session.get')).toBe(false)
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH
+      else process.env.PATH = originalPath
+    }
   })
 
   test('a deleted session drops its host sandbox preference entry and notifies the TUI', async () => {
