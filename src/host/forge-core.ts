@@ -57,7 +57,7 @@ import { createPlanCaptureEventHook } from '../hooks/plan-capture'
 import { createForgeSessionAttachHook, createForgeSessionMessageAttachHook } from '../hooks/forge-session-attach'
 import { createLoopPermissionPatcher } from '../hooks/loop-permission'
 import { createSandboxMessageHook, type SessionInstructionEntries } from '../hooks/sandbox-message'
-import { buildStartLoopCommand, createForgeExecutionService, type ForgeExecutionRequestContext, type PlanSource } from '../services/execution'
+import { createForgeExecutionService, type ForgeExecutionRequestContext, type PlanSource } from '../services/execution'
 import type { ForgeExecutePlanInput, ForgeExecutePlanOutput, ForgeExecutePlanSuccess, ForgeAutoApproveState, ForgeLoopDefaults, ForgeSandboxTemplateBuildOutput, ForgeSandboxTemplateBuildStatus, ForgeTuiEvent } from './forge-rpc'
 import { createTuiRpcService, type TuiRpcService } from '../services/tui-rpc-service'
 import { createDashboardService, type DashboardService } from '../services/dashboard-service'
@@ -1261,7 +1261,8 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       return response.ok ? { sessionId: response.data.sessionId } : { error: response.error.message }
     }
 
-    const response = await executionService.dispatch(execCtx, buildStartLoopCommand({
+    const response = await executionService.dispatch(execCtx, {
+      type: 'loop.start',
       source,
       title: input.title,
       loopName: input.loopName?.trim() ? slugify(input.loopName) : undefined,
@@ -1283,7 +1284,7 @@ export async function createForgeCore(config: PluginConfig, host: ForgeHostInput
       sandbox: readLoopSandboxSettings(input.sandbox),
       requestKey: input.requestKey?.trim() || undefined,
       lifecycle: { startWatchdog: true },
-    }))
+    })
     if (!response.ok) return { error: response.error.message }
     const launched: ForgeExecutePlanSuccess = {
       sessionId: response.data.sessionId,

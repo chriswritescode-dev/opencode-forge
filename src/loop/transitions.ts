@@ -32,14 +32,10 @@ export function nextTransition(state: LoopState, event: TransitionEvent): Transi
   }
 }
 
-function handleCodingEvent(event: TransitionEvent): Transition {
+function handleSharedEvent(event: TransitionEvent): Transition {
   switch (event.type) {
     case 'missing-worktree-dir':
       return { kind: 'terminate', reason: { kind: 'missing_worktree_dir' } }
-    case 'session-creation-failed':
-      return { kind: 'terminate', reason: { kind: 'session_creation_failed' } }
-    case 'handoff-missing':
-      return { kind: 'terminate', reason: { kind: 'handoff_missing' } }
     case 'iteration-cap':
       return { kind: 'terminate', reason: { kind: 'max_iterations' } }
     case 'user-abort':
@@ -52,6 +48,17 @@ function handleCodingEvent(event: TransitionEvent): Transition {
       return { kind: 'terminate', reason: { kind: 'error_max_retries', message: event.context ?? '' } }
     default:
       return { kind: 'noop' }
+  }
+}
+
+function handleCodingEvent(event: TransitionEvent): Transition {
+  switch (event.type) {
+    case 'session-creation-failed':
+      return { kind: 'terminate', reason: { kind: 'session_creation_failed' } }
+    case 'handoff-missing':
+      return { kind: 'terminate', reason: { kind: 'handoff_missing' } }
+    default:
+      return handleSharedEvent(event)
   }
 }
 
@@ -61,22 +68,10 @@ function handleAuditingEvent(event: TransitionEvent): Transition {
       return { kind: 'terminate', reason: { kind: 'completed' } }
     case 'audit-dirty':
       return { kind: 'rotate' }
-    case 'iteration-cap':
-      return { kind: 'terminate', reason: { kind: 'max_iterations' } }
-    case 'user-abort':
-      return { kind: 'terminate', reason: { kind: 'user_aborted' } }
-    case 'shutdown':
-      return { kind: 'terminate', reason: { kind: 'shutdown' } }
-    case 'stall-timeout':
-      return { kind: 'terminate', reason: { kind: 'stall_timeout' } }
-    case 'missing-worktree-dir':
-      return { kind: 'terminate', reason: { kind: 'missing_worktree_dir' } }
     case 'handoff-missing':
       return { kind: 'terminate', reason: { kind: 'handoff_missing' } }
-    case 'error-max-retries':
-      return { kind: 'terminate', reason: { kind: 'error_max_retries', message: event.context ?? '' } }
     default:
-      return { kind: 'noop' }
+      return handleSharedEvent(event)
   }
 }
 
@@ -86,19 +81,7 @@ function handlePostActionEvent(event: TransitionEvent): Transition {
       return { kind: 'terminate', reason: { kind: 'completed' } }
     case 'handoff-missing':
       return { kind: 'terminate', reason: { kind: 'completed' } }
-    case 'iteration-cap':
-      return { kind: 'terminate', reason: { kind: 'max_iterations' } }
-    case 'user-abort':
-      return { kind: 'terminate', reason: { kind: 'user_aborted' } }
-    case 'shutdown':
-      return { kind: 'terminate', reason: { kind: 'shutdown' } }
-    case 'stall-timeout':
-      return { kind: 'terminate', reason: { kind: 'stall_timeout' } }
-    case 'missing-worktree-dir':
-      return { kind: 'terminate', reason: { kind: 'missing_worktree_dir' } }
-    case 'error-max-retries':
-      return { kind: 'terminate', reason: { kind: 'error_max_retries', message: event.context ?? '' } }
     default:
-      return { kind: 'noop' }
+      return handleSharedEvent(event)
   }
 }

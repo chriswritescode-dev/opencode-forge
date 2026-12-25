@@ -7,7 +7,7 @@ import type { PlansRepo } from '../storage/repos/plans-repo'
 import type { LoopsRepo, LoopRow } from '../storage/repos/loops-repo'
 import type { createLoopEventHandler } from '../hooks'
 import type { SandboxManager } from '../sandbox/manager'
-import { extractPlanExecutionMetadata, createPlanExecutionSession } from '../utils/plan-execution'
+import { extractPlanExecutionMetadata, createPlanExecutionSession, hashPlanText } from '../utils/plan-execution'
 import { parseModelString } from '../utils/model-fallback'
 import { auditorModelChoiceAt, buildAuditorModelChain, normalizeAgentName, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../utils/loop-helpers'
 import { classifyProviderLimit, extractErrorSignal } from '../loop/provider-limit'
@@ -188,57 +188,6 @@ export interface StartLoopCommand {
       worktreeDir?: string
       workspaceId?: string
     }) => void
-  }
-}
-
-export interface BuildStartLoopCommandInput {
-  source: PlanSource
-  title?: string
-  loopName?: string
-  maxIterations?: number
-  executionModel?: string
-  auditorModel?: string
-  executionVariant?: string
-  auditorVariant?: string
-  auditorFallbackModels?: Array<string | AuditorFallbackModel>
-  executionFallbackModels?: Array<string | AuditorFallbackModel>
-  executionAgent?: string
-  auditorAgent?: string
-  postActionAgent?: string
-  postActionModel?: string
-  postActionVariant?: string
-  hostSessionId?: string
-  sandbox?: LoopSandboxSettings
-  baseRef?: string
-  branch?: string
-  requestKey?: string
-  lifecycle?: StartLoopCommand['lifecycle']
-}
-
-export function buildStartLoopCommand(input: BuildStartLoopCommandInput): StartLoopCommand {
-  return {
-    type: 'loop.start',
-    source: input.source,
-    title: input.title,
-    loopName: input.loopName,
-    maxIterations: input.maxIterations,
-    executionModel: input.executionModel,
-    auditorModel: input.auditorModel,
-    executionVariant: input.executionVariant,
-    auditorVariant: input.auditorVariant,
-    auditorFallbackModels: input.auditorFallbackModels,
-    executionFallbackModels: input.executionFallbackModels,
-    executionAgent: input.executionAgent,
-    auditorAgent: input.auditorAgent,
-    postActionAgent: input.postActionAgent,
-    postActionModel: input.postActionModel,
-    postActionVariant: input.postActionVariant,
-    hostSessionId: input.hostSessionId,
-    sandbox: input.sandbox,
-    baseRef: input.baseRef,
-    branch: input.branch,
-    requestKey: input.requestKey,
-    lifecycle: input.lifecycle,
   }
 }
 
@@ -933,11 +882,6 @@ export async function attachLoopToSession(
 export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): ForgeExecutionService {
   const inFlightLoopStarts = new Map<string, Promise<ForgeExecutionResponse<LoopStartedResult>>>()
   const git = deps.gitService ?? defaultGitService
-  function hashPlanForDedupe(text: string): string {
-    let h = 5381
-    for (let i = 0; i < text.length; i += 1) h = ((h << 5) + h) ^ text.charCodeAt(i)
-    return (h >>> 0).toString(36)
-  }
 
   async function handlePlanNewSession(
     ctx: ForgeExecutionRequestContext,
@@ -1150,7 +1094,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
 
     const dedupeKey = requestKey
       ? `${ctx.projectId}::key::${requestKey}`
-      : `${ctx.projectId}::${command.hostSessionId ?? ctx.sourceSessionId ?? ''}::${hashPlanForDedupe(planText)}`
+      : `${ctx.projectId}::${command.hostSessionId ?? ctx.sourceSessionId ?? ''}::${hashPlanText(planText)}`
     const existing = inFlightLoopStarts.get(dedupeKey)
     if (existing) {
       deps.logger.log(`handleStartLoop: dedupe — concurrent start suppressed for key=${dedupeKey}`)

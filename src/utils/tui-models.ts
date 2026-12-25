@@ -231,19 +231,15 @@ export interface WorkspaceForRecents {
   extra?: unknown | null
 }
 
-export function deriveRecentModelsFromWorkspaces(
+function toFiniteNumber(value: number | string | undefined): number {
+  const n = Number(value)
+  return Number.isFinite(n) ? n : 0
+}
+
+export function recentForgeLoopExtras(
   projectId: string,
   workspaces: ReadonlyArray<WorkspaceForRecents>,
-  options: { max?: number } = {},
-): string[] {
-  const max = options.max ?? RECENT_MODELS_MAX
-  if (max <= 0) return []
-
-  const toFiniteNumber = (value: number | string | undefined): number => {
-    const n = Number(value)
-    return Number.isFinite(n) ? n : 0
-  }
-
+): Array<z.infer<typeof forgeLoopExtraSchema>> {
   const eligible = workspaces.flatMap((workspace) => {
     if (workspace.type !== 'forge') return []
     if (workspace.projectID !== undefined && workspace.projectID !== projectId) return []
@@ -252,7 +248,18 @@ export function deriveRecentModelsFromWorkspaces(
     return [{ workspace, forgeLoop: extra.data.forgeLoop }]
   })
 
-  const sorted = [...eligible].sort((a, b) => toFiniteNumber(b.workspace.timeUsed) - toFiniteNumber(a.workspace.timeUsed))
+  return [...eligible]
+    .sort((a, b) => toFiniteNumber(b.workspace.timeUsed) - toFiniteNumber(a.workspace.timeUsed))
+    .map(({ forgeLoop }) => forgeLoop)
+}
+
+export function deriveRecentModelsFromWorkspaces(
+  projectId: string,
+  workspaces: ReadonlyArray<WorkspaceForRecents>,
+  options: { max?: number } = {},
+): string[] {
+  const max = options.max ?? RECENT_MODELS_MAX
+  if (max <= 0) return []
 
   const recents: string[] = []
   const seen = new Set<string>()
@@ -265,7 +272,7 @@ export function deriveRecentModelsFromWorkspaces(
     return recents.length >= max
   }
 
-  for (const { forgeLoop } of sorted) {
+  for (const forgeLoop of recentForgeLoopExtras(projectId, workspaces)) {
     if (pushModel(forgeLoop.executionModel)) return recents
     if (pushModel(forgeLoop.auditorModel)) return recents
   }
@@ -303,11 +310,6 @@ export function deriveRecentModels(
     seen.add(fullname)
     recents.push(fullname)
     return recents.length >= max
-  }
-
-  const toFiniteNumber = (value: number | string | undefined): number => {
-    const n = Number(value)
-    return Number.isFinite(n) ? n : 0
   }
 
   const sessionsForProject = inputs.sessions

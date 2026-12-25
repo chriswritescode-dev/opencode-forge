@@ -1,6 +1,5 @@
-import { z } from 'zod'
 import type { PluginConfig } from '../types'
-import type { WorkspaceForRecents } from './tui-models'
+import { recentForgeLoopExtras, type WorkspaceForRecents } from './tui-models'
 
 export interface ExecutionPreferences {
   mode: 'New session' | 'Execute here' | 'Loop'
@@ -26,20 +25,6 @@ export interface ExecutionDialogDefaults {
   postActionAgent: string
 }
 
-const executionForgeLoopSchema = z.looseObject({
-  executionModel: z.string().optional().catch(undefined),
-  auditorModel: z.string().optional().catch(undefined),
-  executionVariant: z.string().optional().catch(undefined),
-  auditorVariant: z.string().optional().catch(undefined),
-  executionAgent: z.string().optional().catch(undefined),
-  auditorAgent: z.string().optional().catch(undefined),
-  postActionAgent: z.string().optional().catch(undefined),
-})
-
-const workspaceExtraSchema = z.looseObject({
-  forgeLoop: executionForgeLoopSchema.optional(),
-})
-
 function normalizeMode(mode: ExecutionPreferences['mode']): ExecutionPreferences['mode'] {
   const lower = mode.toLowerCase()
   if (lower === 'loop' || lower.startsWith('loop ') || lower.startsWith('loop-')) {
@@ -56,25 +41,8 @@ export function deriveExecutionPreferencesFromWorkspaces(
   projectId: string,
   workspaces: ReadonlyArray<WorkspaceForRecents>,
 ): ExecutionPreferences | null {
-  const toFiniteNumber = (value: number | string | undefined): number => {
-    const n = Number(value)
-    return Number.isFinite(n) ? n : 0
-  }
-
-  const eligible = workspaces.flatMap((workspace) => {
-    if (workspace.type !== 'forge') return []
-    if (workspace.projectID !== undefined && workspace.projectID !== projectId) return []
-    const extra = workspaceExtraSchema.safeParse(workspace.extra)
-    if (!extra.success || extra.data.forgeLoop === undefined) return []
-    return [{ workspace, forgeLoop: extra.data.forgeLoop }]
-  })
-
-  if (eligible.length === 0) return null
-
-  const mostRecent = eligible.reduce((best, current) =>
-    toFiniteNumber(current.workspace.timeUsed) > toFiniteNumber(best.workspace.timeUsed) ? current : best,
-  )
-  const forgeLoop = mostRecent.forgeLoop
+  const forgeLoop = recentForgeLoopExtras(projectId, workspaces)[0]
+  if (!forgeLoop) return null
 
   return {
     mode: 'Loop',

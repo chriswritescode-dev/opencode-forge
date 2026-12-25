@@ -3,7 +3,7 @@ import type { ToolContext } from '../tools/types'
 import type { ToolAfterHook, ToolAfterInput, ToolAfterOutput, ToolArgs, ToolBeforeHook, ToolBeforeInput, ToolBeforeOutput, ToolMetadata } from './tool-hook-types'
 import type { ForgeEvent } from '../client/port'
 import { parseModelString, retryWithModelFallback } from '../utils/model-fallback'
-import { extractPlanExecutionMetadata, PLAN_EXECUTION_LABELS, type PlanExecutionLabel } from '../utils/plan-execution'
+import { extractPlanExecutionMetadata, hashPlanText, PLAN_EXECUTION_LABELS, type PlanExecutionLabel } from '../utils/plan-execution'
 import { createForgeExecutionService, type ForgeExecutionRequestContext } from '../services/execution'
 import { publishToast } from '../utils/toast'
 
@@ -90,14 +90,6 @@ async function resolveBlockedLoopToolState(
   return loop.service.resolveActiveLoopForSession(sessionID)
 }
 
-function hashApprovalPlan(planText: string): string {
-  let hash = 5381
-  for (let i = 0; i < planText.length; i += 1) {
-    hash = ((hash << 5) + hash) ^ planText.charCodeAt(i)
-  }
-  return (hash >>> 0).toString(36)
-}
-
 function claimApprovalCall(ctx: ToolContext, input: { sessionID: string; callID?: string }, label: string, planKey: string): boolean {
   let processed = processedApprovalCalls.get(ctx)
   if (!processed) {
@@ -120,7 +112,7 @@ function resolveCurrentSessionPlan(ctx: ToolContext, sessionID: string): { conte
   if (!plan) return null
   return {
     content: plan.content,
-    key: hashApprovalPlan(plan.content),
+    key: hashPlanText(plan.content),
   }
 }
 

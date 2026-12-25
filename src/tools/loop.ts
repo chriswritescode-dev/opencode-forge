@@ -6,7 +6,7 @@ import { formatSessionOutput, formatAuditResult, formatCompletionSummary, format
 import { fetchSessionOutput, type LoopSessionOutput, MAX_RETRIES, type LoopState } from '../loop'
 import { formatDuration, computeElapsedSeconds, resolveUsageFallbackModelLabel, buildAuditorModelChain, auditorModelChoiceAt, usageRoleForPhase, resolveLoopExecutionAgent, resolveLoopAuditorAgent } from '../utils/loop-helpers'
 import { DEFAULT_LOOP_AUDITOR_AGENT, DEFAULT_LOOP_EXECUTION_AGENT } from '../constants/loop'
-import { buildStartLoopCommand, createForgeExecutionService, type ForgeExecutionRequestContext, type PlanSource } from '../services/execution'
+import { createForgeExecutionService, type ForgeExecutionRequestContext, type PlanSource, type StartLoopCommand } from '../services/execution'
 import { resolveSessionPlanOfRecord } from '../services/plan-capture'
 import { formatLoopSessionTitle, formatPlanSessionTitle } from '../utils/session-titles'
 import { getRestartability } from '../loop/restartability'
@@ -20,6 +20,48 @@ function auditorModelStatusLabel(ctx: ToolContext, state: LoopState): string {
   const choice = auditorModelChoiceAt(chain, index)
   const base = choice.model ? `${choice.model.providerID}/${choice.model.modelID}` : 'default'
   return index > 0 ? `${base} (fallback ${index}/${chain.length - 1})` : base
+}
+
+function iterationInfo(state: LoopState): string {
+  return state.maxIterations && state.maxIterations > 0 ? `${state.iteration} / ${state.maxIterations}` : `${state.iteration} (unlimited)`
+}
+
+function firstPromptListLine(state: LoopState): string {
+  return `   First prompt: ${state.firstPromptSentAt ? 'sent' : 'not sent'}${state.requestKey ? ` | Request key: ${state.requestKey}` : ''}`
+}
+
+function recentLoopLines(state: LoopState, index: number): string[] {
+  const duration = formatDuration(computeElapsedSeconds(state.startedAt, state.completedAt))
+  return [
+    `${index + 1}. ${state.loopName}`,
+    `   Status: ${state.terminationReason ?? 'unknown'} | Iterations: ${state.iteration} | Duration: ${duration} | Completed: ${state.completedAt ?? 'unknown'}`,
+    firstPromptListLine(state),
+    '',
+  ]
+}
+
+function firstPromptDetailLines(state: LoopState): string[] {
+  return [
+    `First prompt: ${state.firstPromptSentAt ? 'sent' : 'not sent'}`,
+    ...(state.requestKey ? [`Request key: ${state.requestKey}`] : []),
+  ]
+}
+
+function agentOverrideLines(ctx: ToolContext, state: LoopState): string[] {
+  const executionAgent = resolveLoopExecutionAgent(ctx.config, state)
+  const auditorAgent = resolveLoopAuditorAgent(ctx.config, state)
+  const lines: string[] = []
+  if (executionAgent !== DEFAULT_LOOP_EXECUTION_AGENT) {
+    lines.push(`Lead agent: ${executionAgent}`)
+  }
+  if (auditorAgent !== DEFAULT_LOOP_AUDITOR_AGENT) {
+    lines.push(`Reviewer agent: ${auditorAgent}`)
+  }
+  return lines
+}
+
+function sessionOutputLines(sessionOutput: LoopSessionOutput): string[] {
+  return ['', 'Session Output:', ...formatSessionOutput(sessionOutput)]
 }
 
 function makeService(ctx: ToolContext, sourceSessionId?: string) {
@@ -140,7 +182,8 @@ export function createLoopTools(ctx: ToolContext) {
         const auditorModel = config.auditorModel
         const loopName = args.loopName ? slugify(args.loopName) : slugify(sessionTitle)
 
-        const command = buildStartLoopCommand({
+        const command: StartLoopCommand = {
+          type: 'loop.start',
           source,
           title: sessionTitle,
           loopName,
@@ -150,7 +193,7 @@ export function createLoopTools(ctx: ToolContext) {
           lifecycle: {
             startWatchdog: true,
           },
-        })
+        }
         const result = await service.dispatch(execCtx, command)
 
         if (!result.ok) {
@@ -240,6 +283,42 @@ export function createLoopStatusRunner(ctx: ToolContext) {
     const { config, logger, loopHandler } = ctx
     const active = ctx.loop.listActive()
 
+    const loadSessionOutput = (state: LoopState) => fetchSessionOutput(
+      ctx.client,
+      state.sessionId,
+      state.worktreeDir,
+      logger,
+      {
+        fallbackModel: resolveUsageFallbackModelLabel(config, state, state.phase),
+        childFallbackModel: state.executionModel ?? config.executionModel,
+        role: usageRoleForPhase(state.phase),
+      },
+    )
+
+    const restartStatusLines = (state: LoopState): string[] => {
+      const restartability = getRestartability(state, {
+        branchExists: () => loopBranchExists(state, ctx.directory),
+      })
+      if (!restartability.restartable) {
+        if (restartability.restartBlockedReason === 'completed') return ['Restart: not available (completed)']
+        if (restartability.restartBlockedMessage) return [`Restart blocked: ${restartability.restartBlockedMessage}`]
+        return []
+      }
+      if (restartability.restartRequiresForce) return ['Restart: available with force=true']
+      return [`Restart: available with loop-status name=${state.loopName} restart=true`]
+    }
+
+    const cumulativeUsageLines = async (state: LoopState, sessionOutput: LoopSessionOutput | null): Promise<string[]> => {
+      const { formatCumulativeUsage } = await import('../utils/loop-format')
+      return formatCumulativeUsage(
+        ctx.loopSessionUsageRepo,
+        ctx.projectId,
+        state.loopName,
+        state.sessionId,
+        sessionOutput,
+      )
+    }
+
     if (args.restart) {
       if (!args.name) {
         return {
@@ -317,13 +396,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
         }
 
         const lines: string[] = ['Recent Loops', '']
-        recent.forEach((s, i) => {
-          const durationStr = formatDuration(computeElapsedSeconds(s.startedAt, s.completedAt))
-          lines.push(`${i + 1}. ${s.loopName}`)
-          lines.push(`   Status: ${s.terminationReason ?? 'unknown'} | Iterations: ${s.iteration} | Duration: ${durationStr} | Completed: ${s.completedAt ?? 'unknown'}`)
-          lines.push(`   First prompt: ${s.firstPromptSentAt ? 'sent' : 'not sent'}${s.requestKey ? ` | Request key: ${s.requestKey}` : ''}`)
-          lines.push('')
-        })
+        recent.forEach((s, i) => lines.push(...recentLoopLines(s, i)))
         lines.push('Use loop-status <name> for detailed info.')
         return { ok: true, summary: 'Recent Loops', message: lines.join('\n') }
       }
@@ -345,7 +418,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
       const lines: string[] = [`Active Loops (${active.length})`, '']
       active.forEach((s, i) => {
         const duration = formatDuration(computeElapsedSeconds(s.startedAt))
-        const iterInfo = s.maxIterations && s.maxIterations > 0 ? `${s.iteration} / ${s.maxIterations}` : `${s.iteration} (unlimited)`
+        const iterInfo = iterationInfo(s)
         const isBusy = Object.entries(statuses).some(([sid, v]) =>
           ctx.loop.service.resolveLoopName(sid) === s.loopName && v.type === 'busy',
         )
@@ -356,7 +429,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
         const stallSuffix = stallCount > 0 ? ` | Stalls: ${stallCount}${stallReason}` : ''
         lines.push(`${i + 1}. ${s.loopName}`)
         lines.push(`   Phase: ${s.phase} | Iteration: ${iterInfo} | Duration: ${duration} | Status: ${sessionStatus}${stallSuffix}`)
-        lines.push(`   First prompt: ${s.firstPromptSentAt ? 'sent' : 'not sent'}${s.requestKey ? ` | Request key: ${s.requestKey}` : ''}`)
+        lines.push(firstPromptListLine(s))
         lines.push('')
       })
 
@@ -364,13 +437,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
         lines.push('Recent Loops:')
         lines.push('')
         const limitedRecent = recent.slice(0, 10)
-        limitedRecent.forEach((s, i) => {
-          const durationStr = formatDuration(computeElapsedSeconds(s.startedAt, s.completedAt))
-          lines.push(`${i + 1}. ${s.loopName}`)
-          lines.push(`   Status: ${s.terminationReason ?? 'unknown'} | Iterations: ${s.iteration} | Duration: ${durationStr} | Completed: ${s.completedAt ?? 'unknown'}`)
-          lines.push(`   First prompt: ${s.firstPromptSentAt ? 'sent' : 'not sent'}${s.requestKey ? ` | Request key: ${s.requestKey}` : ''}`)
-          lines.push('')
-        })
+        limitedRecent.forEach((s, i) => lines.push(...recentLoopLines(s, i)))
         if (recent.length > 10) {
           lines.push(`   ... and ${recent.length - 10} more. Use loop-status <name> for details.`)
           lines.push('')
@@ -399,7 +466,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
     }
 
     if (!state.active) {
-      const maxInfo = state.maxIterations && state.maxIterations > 0 ? `${state.iteration} / ${state.maxIterations}` : `${state.iteration} (unlimited)`
+      const maxInfo = iterationInfo(state)
       const durationStr = formatDuration(computeElapsedSeconds(state.startedAt, state.completedAt))
 
       const statusLines: string[] = [
@@ -413,8 +480,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
         `Iteration: ${maxInfo}`,
         `Duration: ${durationStr}`,
         `Reason: ${state.terminationReason ?? 'unknown'}`,
-        `First prompt: ${state.firstPromptSentAt ? 'sent' : 'not sent'}`,
-        ...(state.requestKey ? [`Request key: ${state.requestKey}`] : []),
+        ...firstPromptDetailLines(state),
       )
       if (state.worktreeBranch) {
         statusLines.push(`Branch: ${state.worktreeBranch}`)
@@ -427,14 +493,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
         `Minions model: ${state.executionModel ?? config.executionModel ?? 'default'}`,
         `Lead model: ${auditorModelStatusLabel(ctx, state)}`,
       )
-      const executionAgent = resolveLoopExecutionAgent(ctx.config, state)
-      const auditorAgent = resolveLoopAuditorAgent(ctx.config, state)
-      if (executionAgent !== DEFAULT_LOOP_EXECUTION_AGENT) {
-        statusLines.push(`Lead agent: ${executionAgent}`)
-      }
-      if (auditorAgent !== DEFAULT_LOOP_AUDITOR_AGENT) {
-        statusLines.push(`Reviewer agent: ${auditorAgent}`)
-      }
+      statusLines.push(...agentOverrideLines(ctx, state))
 
       if (state.postActionReport) {
         statusLines.push(...formatPostActionReportLines(state.postActionReport))
@@ -446,49 +505,19 @@ export function createLoopStatusRunner(ctx: ToolContext) {
         statusLines.push(...formatAuditResult(state.lastAuditResult))
       }
 
-      const sessionOutput = state.worktreeDir ? await fetchSessionOutput(
-        ctx.client,
-        state.sessionId,
-        state.worktreeDir,
-        logger,
-        {
-          fallbackModel: resolveUsageFallbackModelLabel(config, state, state.phase),
-          childFallbackModel: state.executionModel ?? config.executionModel,
-          role: usageRoleForPhase(state.phase),
-        },
-      ) : null
+      const sessionOutput = state.worktreeDir ? await loadSessionOutput(state) : null
       if (sessionOutput) {
-        statusLines.push('')
-        statusLines.push('Session Output:')
-        statusLines.push(...formatSessionOutput(sessionOutput))
+        statusLines.push(...sessionOutputLines(sessionOutput))
       }
 
-      const restartability = getRestartability(state, {
-        branchExists: () => loopBranchExists(state, ctx.directory),
-      })
-      if (!restartability.restartable) {
-        if (restartability.restartBlockedReason === 'completed') {
-          statusLines.push('Restart: not available (completed)')
-        } else if (restartability.restartBlockedMessage) {
-          statusLines.push(`Restart blocked: ${restartability.restartBlockedMessage}`)
-        }
-      } else {
-        statusLines.push(`Restart: available with loop-status name=${state.loopName} restart=true`)
-      }
+      statusLines.push(...restartStatusLines(state))
 
-      const { formatCumulativeUsage } = await import('../utils/loop-format')
-      statusLines.push(...formatCumulativeUsage(
-        ctx.loopSessionUsageRepo,
-        ctx.projectId,
-        state.loopName,
-        state.sessionId,
-        sessionOutput,
-      ))
+      statusLines.push(...await cumulativeUsageLines(state, sessionOutput))
 
       return { ok: true, summary: `Loop status: ${state.loopName}`, message: statusLines.join('\n') }
     }
 
-    const maxInfo = state.maxIterations && state.maxIterations > 0 ? `${state.iteration} / ${state.maxIterations}` : `${state.iteration} (unlimited)`
+    const maxInfo = iterationInfo(state)
     const specification = state.prompt
     const specificationPreview = specification && specification.length > 100 ? `${specification.substring(0, 97)}...` : (specification ?? '')
 
@@ -543,67 +572,31 @@ export function createLoopStatusRunner(ctx: ToolContext) {
     let sessionOutput: LoopSessionOutput | null = null
     if (state.worktreeDir) {
       try {
-        sessionOutput = await fetchSessionOutput(
-          ctx.client,
-          state.sessionId,
-          state.worktreeDir,
-          logger,
-          {
-            fallbackModel: resolveUsageFallbackModelLabel(config, state, state.phase),
-            childFallbackModel: state.executionModel ?? config.executionModel,
-            role: usageRoleForPhase(state.phase),
-          },
-        )
+        sessionOutput = await loadSessionOutput(state)
       } catch {
       }
     }
     if (sessionOutput) {
-      statusLines.push('')
-      statusLines.push('Session Output:')
-      statusLines.push(...formatSessionOutput(sessionOutput))
+      statusLines.push(...sessionOutputLines(sessionOutput))
     }
 
     if (state.lastAuditResult) {
       statusLines.push(...formatAuditResult(state.lastAuditResult))
     }
 
-    const restartability = getRestartability(state, {
-      branchExists: () => loopBranchExists(state, ctx.directory),
-    })
-    if (!restartability.restartable) {
-      if (restartability.restartBlockedMessage) {
-        statusLines.push(`Restart blocked: ${restartability.restartBlockedMessage}`)
-      }
-    } else if (restartability.restartRequiresForce) {
-      statusLines.push('Restart: available with force=true')
-    } else {
-      statusLines.push(`Restart: available with loop-status name=${state.loopName} restart=true`)
-    }
+    statusLines.push(...restartStatusLines(state))
 
-    const { formatCumulativeUsage } = await import('../utils/loop-format')
-    statusLines.push(...formatCumulativeUsage(
-      ctx.loopSessionUsageRepo,
-      ctx.projectId,
-      state.loopName,
-      state.sessionId,
-      sessionOutput,
-    ))
+    statusLines.push(...await cumulativeUsageLines(state, sessionOutput))
 
     statusLines.push(
       '',
       `Started: ${state.startedAt}`,
       `Error count: ${state.errorCount} (retries before termination: ${MAX_RETRIES})`,
       `Audit count: ${state.auditCount ?? 0}`,
-      `First prompt: ${state.firstPromptSentAt ? 'sent' : 'not sent'}`,
-      ...(state.requestKey ? [`Request key: ${state.requestKey}`] : []),
+      ...firstPromptDetailLines(state),
       `Minions model: ${state.executionModel ?? config.executionModel ?? 'default'}`,
       `Lead model: ${auditorModelStatusLabel(ctx, state)}`,
-      ...(resolveLoopExecutionAgent(ctx.config, state) !== DEFAULT_LOOP_EXECUTION_AGENT
-        ? [`Lead agent: ${resolveLoopExecutionAgent(ctx.config, state)}`]
-        : []),
-      ...(resolveLoopAuditorAgent(ctx.config, state) !== DEFAULT_LOOP_AUDITOR_AGENT
-        ? [`Reviewer agent: ${resolveLoopAuditorAgent(ctx.config, state)}`]
-        : []),
+      ...agentOverrideLines(ctx, state),
       ...(stallCount > 0 ? [`Stalls: ${stallCount}`] : []),
       ...(stallReason ? [`Last stall reason: ${stallReason}`] : []),
       ...(stallStatus ? [`Last stall status: ${stallStatus}`] : []),

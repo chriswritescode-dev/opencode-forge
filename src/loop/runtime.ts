@@ -1098,6 +1098,33 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     }
   }
 
+  async function releaseRetainedSessions(
+    loopName: string,
+    retained: RetainedSessionMeta[],
+    trigger: 'terminate' | 'clear',
+    keepSessionId?: string,
+  ): Promise<void> {
+    for (const entry of retained) {
+      if (keepSessionId !== undefined && entry.sessionId === keepSessionId) continue
+      await captureLoopSessionUsage({
+        loopName,
+        sessionId: entry.sessionId,
+        directory: entry.directory,
+        role: entry.role,
+        fallbackModel: entry.fallbackModel,
+      }).catch((cause: unknown) => {
+        logger.error(`Loop: failed to capture usage for retained session ${entry.sessionId} on ${trigger} (loop=${loopName})`, cause)
+      })
+      void deleteSessionBestEffort(
+        client,
+        { sessionID: entry.sessionId, directory: entry.directory },
+        logger,
+        `Loop: failed to delete retained session ${entry.sessionId} on ${trigger} (loop=${loopName})`,
+      )
+    }
+    loopRetainedSessions.delete(loopName)
+  }
+
   async function terminateLoop(loopName: string, state: LoopState, reason: TerminationReason, summary?: string): Promise<void> {
     if (terminatingLoops.has(loopName)) {
       logger.debug(`Loop: terminateLoop called for already-terminating loop ${loopName}, skipping`)
@@ -1130,27 +1157,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     clearStartInFlightForGeneration(projectId, loopName, state.startedAt)
 
     const retained = loopRetainedSessions.get(loopName)
-    if (retained) {
-      for (const entry of retained) {
-        if (entry.sessionId === sessionId) continue
-        await captureLoopSessionUsage({
-          loopName,
-          sessionId: entry.sessionId,
-          directory: entry.directory,
-          role: entry.role,
-          fallbackModel: entry.fallbackModel,
-        }).catch((cause: unknown) => {
-          logger.error(`Loop: failed to capture usage for retained session ${entry.sessionId} on terminate (loop=${loopName})`, cause)
-        })
-        void deleteSessionBestEffort(
-          client,
-          { sessionID: entry.sessionId, directory: entry.directory },
-          logger,
-          `Loop: failed to delete retained session ${entry.sessionId} on terminate (loop=${loopName})`,
-        )
-      }
-      loopRetainedSessions.delete(loopName)
-    }
+    if (retained) await releaseRetainedSessions(loopName, retained, 'terminate', sessionId)
 
     let busyChildSessions: string[] = []
     try {
@@ -2690,26 +2697,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     coalescedLimitSessions.delete(loopName)
 
     const retained = loopRetainedSessions.get(loopName)
-    if (retained) {
-      for (const entry of retained) {
-        await captureLoopSessionUsage({
-          loopName,
-          sessionId: entry.sessionId,
-          directory: entry.directory,
-          role: entry.role,
-          fallbackModel: entry.fallbackModel,
-        }).catch((cause: unknown) => {
-          logger.error(`Loop: failed to capture usage for retained session ${entry.sessionId} on clear (loop=${loopName})`, cause)
-        })
-        void deleteSessionBestEffort(
-          client,
-          { sessionID: entry.sessionId, directory: entry.directory },
-          logger,
-          `Loop: failed to delete retained session ${entry.sessionId} on clear (loop=${loopName})`,
-        )
-      }
-      loopRetainedSessions.delete(loopName)
-    }
+    if (retained) await releaseRetainedSessions(loopName, retained, 'clear')
   }
 
   function runExclusive<T>(loopName: string, fn: () => Promise<T>): Promise<T> {

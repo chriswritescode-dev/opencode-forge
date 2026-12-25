@@ -126,6 +126,17 @@ async function attachForgeSession(
     }
 
     const cfg = getForgeWorkspaceForgeLoop(ws)
+    const toastDirectory = ws.directory ?? deps.directory
+    const removeAndToast = async (
+      removalAction: 'remove-fully' | 'remove-registration-only',
+      message: string,
+    ): Promise<void> => {
+      await removeForgeWorkspaceWithContext(
+        { client: deps.client, pendingTeardowns: deps.execDeps.pendingTeardowns, logger: deps.logger },
+        { workspaceId, loopName, action: removalAction },
+      )
+      publishAttachFailureToast(deps, toastDirectory, `Forge loop "${loopName}"`, message)
+    }
 
     if (cfg?.initialPromptOwner === 'tui' && sendInitialPrompt) {
       deps.logger.log(`[forge-session-attach] skip session=${sessionId} loop=${loopName} reason=tui-owned-initial-prompt`)
@@ -163,16 +174,7 @@ async function attachForgeSession(
     if ((action.action === 'remove-fully' && action.reason === 'missing-row') || (action.action === 'keep' && action.reason === 'pending-attach') || isTerminalNameConflict) {
       if (!cfg) {
         if (action.action === 'remove-fully') {
-          await removeForgeWorkspaceWithContext(
-            { client: deps.client, pendingTeardowns: deps.execDeps.pendingTeardowns, logger: deps.logger },
-            { workspaceId, loopName, action: 'remove-fully' },
-          )
-          publishAttachFailureToast(
-            deps,
-            ws.directory ?? deps.directory,
-            `Forge loop "${loopName}"`,
-            'Loop metadata missing. Removed stale workspace registration.',
-          )
+          await removeAndToast('remove-fully', 'Loop metadata missing. Removed stale workspace registration.')
         } else {
           const extraKeys = ws.extra ? Object.keys(ws.extra) : []
           deps.logger.log(`[forge-session-attach] skip session=${sessionId} workspace=${workspaceId} reason=no-forgeLoop-config extraKeys=[${extraKeys.join(',')}]`)
@@ -180,16 +182,7 @@ async function attachForgeSession(
         return
       }
       if (action.action === 'remove-fully' && cfg.initialPromptOwner === 'tui' && !isPendingAttachWorkspace(classifyEntry)) {
-        await removeForgeWorkspaceWithContext(
-          { client: deps.client, pendingTeardowns: deps.execDeps.pendingTeardowns, logger: deps.logger },
-          { workspaceId, loopName, action: 'remove-fully' },
-        )
-        publishAttachFailureToast(
-          deps,
-          ws.directory ?? deps.directory,
-          `Forge loop "${loopName}"`,
-          'Loop attach window expired. Run a new plan to start fresh.',
-        )
+        await removeAndToast('remove-fully', 'Loop attach window expired. Run a new plan to start fresh.')
         return
       }
       deps.logger.log(`[forge-session-attach] session=${sessionId} loop=${loopName} projectId=${sessionProjectId} proceeding (fresh-attach)`)
@@ -197,28 +190,10 @@ async function attachForgeSession(
       deps.logger.log(`[forge-session-attach] skip session=${sessionId} loop=${loopName} reason=already-running`)
       return
     } else if (action.action === 'remove-fully' && action.reason === 'completed') {
-      await removeForgeWorkspaceWithContext(
-        { client: deps.client, pendingTeardowns: deps.execDeps.pendingTeardowns, logger: deps.logger },
-        { workspaceId, loopName, action: 'remove-fully' },
-      )
-      publishAttachFailureToast(
-        deps,
-        ws.directory ?? deps.directory,
-        `Forge loop "${loopName}"`,
-        'Loop already completed. Run a new plan to start fresh.',
-      )
+      await removeAndToast('remove-fully', 'Loop already completed. Run a new plan to start fresh.')
       return
     } else if (action.action === 'remove-registration-only') {
-      await removeForgeWorkspaceWithContext(
-        { client: deps.client, pendingTeardowns: deps.execDeps.pendingTeardowns, logger: deps.logger },
-        { workspaceId, loopName, action: 'remove-registration-only' },
-      )
-      publishAttachFailureToast(
-        deps,
-        ws.directory ?? deps.directory,
-        `Forge loop "${loopName}"`,
-        `Loop "${loopName}" is in terminal status. Use Loop-status restart to resume.`,
-      )
+      await removeAndToast('remove-registration-only', `Loop "${loopName}" is in terminal status. Use Loop-status restart to resume.`)
       return
     } else {
       deps.logger.log(`[forge-session-attach] skip session=${sessionId} loop=${loopName} reason=unexpected-classification`)

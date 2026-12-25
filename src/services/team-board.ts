@@ -267,6 +267,16 @@ function createEmptyTeam(hydrated: boolean): Team {
   }
 }
 
+function evictOldestEntries(team: Team): void {
+  while (team.entries.length > MAX_TEAM_ENTRIES) {
+    const evicted = team.entries.shift()
+    if (evicted === undefined) break
+    if (evicted.key !== undefined && team.entriesByKey.get(evicted.key) === evicted.id) {
+      team.entriesByKey.delete(evicted.key)
+    }
+  }
+}
+
 function populateTeamEntries(
   team: Team,
   records: ReturnType<TeamBoardRepo['listEntries']>,
@@ -329,13 +339,7 @@ function populateTeamEntries(
 
   team.entries.sort((a, b) => (a.at !== b.at ? a.at - b.at : a.id - b.id))
 
-  while (team.entries.length > MAX_TEAM_ENTRIES) {
-    const evicted = team.entries.shift()
-    if (evicted === undefined) break
-    if (evicted.key !== undefined && team.entriesByKey.get(evicted.key) === evicted.id) {
-      team.entriesByKey.delete(evicted.key)
-    }
-  }
+  evictOldestEntries(team)
   const kept = new Set(team.entries)
   return toPersist.filter((entry) => kept.has(entry))
 }
@@ -755,13 +759,7 @@ export function postNote(
     team.entries.push(entry)
     if (key !== undefined) team.entriesByKey.set(key, id)
   }
-  while (team.entries.length > MAX_TEAM_ENTRIES) {
-    const evicted = team.entries.shift()
-    if (evicted === undefined) break
-    if (evicted.key !== undefined && team.entriesByKey.get(evicted.key) === evicted.id) {
-      team.entriesByKey.delete(evicted.key)
-    }
-  }
+  evictOldestEntries(team)
   const binding = activeRepoBinding()
   if (binding !== undefined) {
     try {

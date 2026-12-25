@@ -9,6 +9,14 @@ export const PLAN_EXECUTION_LABELS = [
 
 export const MAX_LOOP_NAME_LENGTH = 60
 
+export function hashPlanText(text: string): string {
+  let hash = 5381
+  for (let i = 0; i < text.length; i += 1) {
+    hash = ((hash << 5) + hash) ^ text.charCodeAt(i)
+  }
+  return (hash >>> 0).toString(36)
+}
+
 export type PlanExecutionLabel = typeof PLAN_EXECUTION_LABELS[number]
 
 const STRUCTURAL_PLAN_HEADINGS = new Set([
