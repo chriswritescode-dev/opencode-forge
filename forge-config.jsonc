@@ -1,5 +1,5 @@
 {
-  // Data directory for plugin storage (forge.db, logs)
+  // Data directory for plugin storage (forge.db, worktrees)
   // When empty, resolves to ~/.local/share/opencode/forge (or XDG_DATA_HOME equivalent)
   "dataDir": "",
 
@@ -100,10 +100,11 @@
     // "imageExtensions": [
     //   { "dockerfile": "~/sandbox/mytool.Dockerfile", "context": "~/src/mytool" }
     // ],
-    // Run every regular (non-loop) session of a project in one shared host-session sandbox,
-    // started in the background at plugin load and reused by new sessions. `Toggle sandbox` turns
-    // it on or off for the current session. With it false, nothing is sandboxed until a session is
-    // toggled on. Requires "enabled". Defaults to true.
+    // Run regular (non-loop) sessions of a project in host-session sandboxes: sessions in the
+    // project root share one root sandbox, started in the background at plugin load and reused by
+    // new sessions; sessions in other directories get their own folder sandbox, created on first
+    // use. `Toggle sandbox` turns it on or off for the current session. With it false, nothing is
+    // sandboxed until a session is toggled on. Requires "enabled". Defaults to true.
     "hostSessions": true
     // Mount the source project directory read-only at its identical host path. Defaults to true.
     // "mountProjectReadonly": true,
@@ -149,11 +150,12 @@
     //   // "substitution" ("headers", "headerFields", "query", "body"), "passthrough",
     //   // "violationAction" ("block", "block-and-log", "block-and-terminate"), and
     //   // "requireTlsIdentity" (false substitutes over plain HTTP for the secret's hosts).
-    //   // The named variable must be exported in the environment that launches opencode: a bound
-    //   // secret with a missing variable makes every sandboxed shell command fail, and forge
-    //   // logs a warning naming the variable. Instead of a host variable, "file" reads the value
-    //   // from a file: "~/..." resolves under the home directory, an absolute path is used as is,
-    //   // and a relative path resolves against this config's directory. The value is read right
+    //   // The named variable must be exported in the environment that launches opencode; when it
+    //   // is missing, msb sandbox create, start, and modify fail (including an exec that must start
+    //   // a stopped sandbox) and forge logs a warning naming the variable. Instead of a host
+    //   // variable, "file" reads the value from a file: "~/..." resolves under the home
+    //   // directory, an absolute path is used as is, and a relative path resolves against
+    //   // this config's directory. The value is read right
     //   // before each msb create/start/modify, passed only in that child's environment, and a
     //   // missing or empty file skips the secret with a log. Not allowed for per-loop secrets.
     //   // "vars" adds plain (non-secret) guest environment variables beside the credential; they
@@ -246,7 +248,7 @@
   "completedLoopTtlMs": 604800000
 
   // Per-agent overrides for Forge's bundled agents. Keys are agent display names:
-  // "code", "code-loop", "architect", "auditor", "auditor-loop", "minion".
+  // "code", "code-loop", "lead-loop", "architect", "auditor", "auditor-loop", "minion".
   // Unknown names are ignored. Supported fields: model, variant, temperature
   // (0.0 - 2.0), steps, hidden, description, prompt, mode ("primary" | "subagent" | "all"),
   // color. Overriding "model" without "variant" clears an inherited variant; "variant": ""

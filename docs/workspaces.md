@@ -6,7 +6,7 @@ See also: [Loop System](loop-system.md), [Architecture](architecture.md), [Commo
 
 ## Requirements
 
-Worktrees and locations are first-class in OpenCode 2.x, so there is no experimental runtime toggle, no environment variable, and no version floor. The only prerequisite is the repository requirement below.
+Worktrees and locations are first-class in OpenCode 2.x, so there is no experimental runtime toggle and no environment variable. Forge requires OpenCode 2.4.0 or later; the repository requirement below is the only other prerequisite.
 
 All worktree-based execution paths require a git repository with at least one root commit: `execute-plan` (Loop mode) and TUI Loop execution dialog launches check for the root commit before creating worktrees or sessions. If OpenCode started before the initial commit, it resolves the project as `global`; create the commit, restart OpenCode, and retry.
 
@@ -30,7 +30,7 @@ Forge deliberately does not register a `worktree.transform` strategy: that would
 
 When a loop carries an explicit base ref — passed by a `FORGE_RPC.executePlan` caller as `baseRef` — the adapter branches the worktree from that exact commit instead of the project `HEAD` (`git worktree add <dir> -b <branch> <baseRef>`). Both fields travel on the workspace `extra` object: `baseRef` for the base commit, and `branch` for an explicit local branch.
 
-An explicit `branch` (`extra.branch`, for example `pm-61-export`) replaces the generated `forge/<loop>` name and is the branch the loop runs on. With a `baseRef` set, an existing branch is reused only when it equals the base ref or is behind it: the adapter fast-forwards it to `baseRef` and refuses with `Branch <branch> has commits that <baseRef> does not contain` when it carries commits the base ref lacks. Without a `baseRef`, an existing branch is continued as-is, which is the restart path. A start that fast-forwarded an existing branch and then fails moves the branch back to its previous tip, except a provider-limit stop, which keeps the loop restartable with its worktree.
+An explicit `branch` (`extra.branch`, for example `pm-61-export`) replaces the generated `forge/<loop>` name and is the branch the loop runs on. With a `baseRef` set, an existing branch is reused only when it equals the base ref or is behind it: the adapter fast-forwards it to `baseRef` and refuses with `Branch <branch> has commits that <baseRef> does not contain` when it carries commits the base ref lacks. Without a `baseRef`, an existing branch is continued as-is, which is the restart path. A start that fast-forwarded an existing branch and then fails moves the branch back to its previous tip.
 
 `execute-plan` validates the request before creating any workspace or session: `git check-ref-format --branch` for the branch name, the worktree inventory for a branch already checked out elsewhere, and `git rev-parse` for the base ref. A worktree registration whose directory was deleted without `git worktree prune` is marked prunable by git and does not count as holding the branch. Forge never fetches, so a `baseRef` must already resolve locally. Restart and workspace recovery re-create the worktree from the persisted `worktreeBranch` with no base ref, so a loop continues on the same branch at its tip; when another checkout holds that branch they fail with `Branch <branch> is checked out in worktree <path>; choose another branch or free it`.
 

@@ -78,11 +78,11 @@ Default log path: `~/.local/share/opencode/forge/logs/forge.log` or `$XDG_DATA_H
 | Option | Default | Description |
 |---|---:|---|
 | `codeGraph.install` | `true` | Install the pinned `codegraph` (v1.6.4) into the sandbox template image; `false` builds the image without it. The template is built once, so rebuild it ("Build sandbox template") after changing this. |
-| `codeGraph.enabled` | unset | Unset means on whenever `codegraph` is in the sandbox; `false` turns the integration off. `true` behaves like unset but logs an error when a sandbox has no `codegraph`. |
+| `codeGraph.enabled` | unset | Unset means on whenever `codegraph` is in the sandbox; `false` turns the integration off. `true` behaves like unset, but a missing `codegraph` is logged as an error when `enabled` or `install` is explicitly `true`. |
 
 While the integration is on, sandboxed loops index their worktree with the sandbox's `codegraph` and write snapshot reports to `.forge/codegraph/` from inside the sandbox, so the loop agents can see the structural impact of their edits. A sandbox without `codegraph` (`codeGraph.install: false`, or a template built before codegraph was added) skips the snapshots. Non-sandboxed loops never take them.
 
-The index lives on the sandbox cache disk, never in the repository. The worktree only gets a `.codegraph` symlink to it, which Forge does not add to any git ignore file: Forge's section checkpoint and teardown commits unstage it, and review snapshots leave it out, so it never enters loop history or the pushed branch. `git status` in a loop worktree lists it as untracked. A `.codegraph` the repository tracks itself is committed and reviewed like any other path, and the loop takes no snapshots because it cannot place its link there.
+The index lives on the sandbox cache disk, never in the repository. The worktree only gets a `.codegraph` symlink to it, added to the worktree's git exclude file: Forge's section checkpoint and teardown commits unstage it, and review snapshots leave it out, so it never enters loop history or the pushed branch. A `.codegraph` the repository tracks itself is committed and reviewed like any other path, and the loop takes no snapshots because it cannot place its link there.
 
 Loop and review sessions also deny every `codegraph_*` tool, which is how OpenCode names the tools of an MCP server called `codegraph`. A host-side MCP server cannot read a loop's index, which lives on the sandbox cache disk, so loop agents query it with the `codegraph` CLI in `bash` instead. The deny is removed from the model's tool list, not just refused at call time, and subagents inherit it. Other sessions, such as planning, keep the MCP tools. An MCP server registered under a different name is not matched; deny it with [`loop.permissions`](#loop-permissions).
 
@@ -98,10 +98,10 @@ Loop and review sessions also deny every `codegraph_*` tool, which is how OpenCo
 | Option | Default | Description |
 |---|---:|---|
 | `loop.enabled` | `true` | Enable iterative loops. |
-| `loop.defaultMaxIterations` | `15` | Default max iterations. `0` means unlimited. The TUI execution dialog can override this per loop. |
+| `loop.defaultMaxIterations` | `0` | Default max iterations when the key is unset (`0` means unlimited); the bundled config sets `15`. The TUI execution dialog can override this per loop. |
 | `loop.cleanupWorktree` | `false` | Auto-remove worktree on cancel. |
 | `loop.stallTimeoutMs` | `60000` | Stall watchdog timeout in milliseconds. |
-| `loop.maxConsecutiveStalls` | `5` | Consecutive stalls before terminating with `stall_timeout`. `0` disables stall termination. Streamed session content since the last stall resets the consecutive stall counter; `busy` alone does not. |
+| `loop.maxConsecutiveStalls` | `5` | Consecutive stalls before terminating with `stall_timeout`. `0` disables stall recovery and termination. Streamed session content since the last stall resets the consecutive stall counter; `busy` alone does not. |
 | `loop.busyStallTimeoutMs` | `900000` | How long a session may stay busy with no sign of progress before the watchdog aborts the wedged message and sends a continue prompt. Both tool activity and streamed content (including reasoning/thinking deltas) count as progress, in the loop session or any of its subagent sessions, so a long thinking stretch is not mistaken for a wedged stream. It also bounds how long a failed session-status lookup can wait before counting a stall: a status error never counts while a known loop session has an active tool call or while activity/content is newer than this timeout. Provider refusals never end the loop or stop a session; exhausted model chains wait 60 s doubling to at most 5 minutes before retrying from the first model. `0` disables busy nudging and makes status lookup failures log-only. |
 | `loop.modelInputLimit` | `300000` | Input token limit applied to every model inside loop worktrees, so OpenCode's automatic compaction runs earlier (close to this limit, minus OpenCode's `compaction.buffer`). It only lowers limits: models with a smaller limit keep their own. `0` keeps every model's own limit. Sessions outside loops are unaffected. |
 | `loop.executionAgent` | `"lead-loop"` | Agent that leads each loop section and fix round. Defaults to the hidden `lead-loop` agent; a stored or configured `code-loop` is treated as the default `lead-loop`. Any other Forge or user-defined agent name works. |
@@ -147,7 +147,7 @@ The block applies to loop sessions.
 | Option | Default | Description |
 |---|---:|---|
 | `loop.worktreeLogging.enabled` | `false` | Enable worktree loop completion logging. |
-| `loop.worktreeLogging.directory` | `""` | Completion log directory. Empty resolves to the platform data dir. |
+| `loop.worktreeLogging.directory` | `""` | Completion log directory. Empty resolves to `<dataDir>/worktree-logs`. |
 
 ### Post-Action
 
@@ -239,7 +239,7 @@ See [Sandbox](sandbox.md) for detailed behavior and security notes.
 | `sandbox.network.env` | `[]` | Host environment variables to inject into the sandbox at create time as bare names (values never appear on forge's command line). |
 | `sandbox.network.envFiles` | `{}` | Guest environment variables whose values are read from files at create time. Keys are variable names and values are paths resolved like `sandbox.network.secrets[].file`; the trimmed file contents become the real guest value, stored in the sandbox when it is created. Values enter the guest (unlike secrets), and a missing or empty file skips the name with a log. See [Sandbox → Environment Passthrough](sandbox.md#environment-passthrough). |
 | `sandbox.network.vars` | `{}` | Literal guest environment variables set at create time. Values are passed only in the msb child process environment (bare `-e NAME`), never on forge's command line, but they are visible inside the guest. A bound secret with the same name wins; `vars` wins over `envFiles`, and both win over `env`. See [Sandbox → Environment Passthrough](sandbox.md#environment-passthrough). |
-| `sandbox.network.secrets` | `[]` | Host-held credentials bound at create time. Each entry names a host env var and the hosts allowed to receive its real value; the value never enters the guest. Entries also accept optional substitution, `passthrough`, `violationAction`, `requireTlsIdentity`, `file`, and `vars` fields (see [Sandbox → Secrets](sandbox.md#secrets)). Without `file`, the named variable must be exported in the environment that launches opencode — a bound secret with a missing variable breaks every sandboxed shell command. With `file`, the trimmed contents of that file supply the value instead, and a missing or empty file skips the secret with a log. `vars` adds plain guest environment variables that are set only while the secret is bound; they are passed to the guest as `-e NAME=VALUE` on msb's command line because they are not secret, never through the host msb environment, and credentials belong in the secret itself. |
+| `sandbox.network.secrets` | `[]` | Host-held credentials bound at create time. Each entry names a host env var and the hosts allowed to receive its real value; the value never enters the guest. Entries also accept optional substitution, `passthrough`, `violationAction`, `requireTlsIdentity`, `file`, and `vars` fields (see [Sandbox → Secrets](sandbox.md#secrets)). Without `file`, the named variable must be exported in the environment that launches opencode; a missing variable makes msb fail when creating, starting, or modifying a sandbox with that secret. With `file`, the trimmed contents of that file supply the value instead, and a missing or empty file skips the secret with a log. `vars` adds plain guest environment variables that are set only while the secret is bound; they are passed to the guest as `-e NAME=VALUE` on msb's command line because they are not secret, never through the host msb environment, and credentials belong in the secret itself. |
 | `sandbox.network.allowLan` | `false` | Allow the sandbox to reach private (LAN) address ranges, which msb blocks by default even when public egress is open. This exposes every service on your LAN to commands the agent runs. Applied at create time. |
 | `sandbox.network.publishedPorts` | `{ "start": 28100, "end": 28129 }` or `false` to disable | Inclusive host port range split into aligned pairs from `start` (`[start, start+1]`, `[start+2, start+3]`, …), from which each host-session sandbox gets one pair of consecutive published ports, so a dev server running inside it opens in the host browser at `http://localhost:P` (and a backend at `http://localhost:P+1`). Published on host loopback only (`127.0.0.1:N` → guest `N`, same number inside and out); a trailing odd port is unused, the default gives 15 pairs, and loop sandboxes get no ports. Non-integer, inverted (`start` > `end`), outside `1024`–`65535`, or shorter-than-2-port ranges are logged and the default is used. Setting it to `false` disables automatic port publishing entirely (no host ports are mapped; affects new sandboxes only). Fixed at create time: existing sandboxes gain ports only when recreated, and changing the range affects only new sandboxes. See [Sandbox → Browser Access](sandbox.md#browser-access-published-ports). |
 
@@ -271,7 +271,7 @@ Credentials that should never be readable inside the guest belong in `sandbox.ne
 }
 ```
 
-Each named variable must be exported in the environment that **launches opencode** unless the entry sets `file`. Once such a secret is bound, every `msb exec` fails with `invalid config: secret <name>: host environment variable <name> is not set` if the variable is absent from the invoking process's environment; because the shell shim inherits opencode's environment, a missing variable breaks every sandboxed shell command. Forge logs an explicit warning naming the variable.
+Each named variable must be exported in the environment that **launches opencode** unless the entry sets `file`. When the variable is missing, msb fails on create, start, and modify for a sandbox with that secret — including an `msb exec` that must start a stopped sandbox — while `msb exec` against a running sandbox still works; Forge logs an explicit warning naming the variable. See [Sandbox → Secrets](sandbox.md#secrets).
 
 An entry may instead read its value from a file, which avoids the launch-environment requirement:
 
@@ -352,12 +352,12 @@ The installer can also register the plugin in opencode's config directory, inste
 | Flag | Behavior |
 |---|---|
 | `--link` | Writes the server shim `<configDir>/plugin/opencode-forge.js`, re-exporting the absolute path of the current build's `dist/index.js`, and the `plugins` entry in `<configDir>/cli.json` pointing at the build's `dist` directory. Because both point at the live build, a rebuild is picked up on the next opencode start with no reinstall. The entry is tied to that checkout path, so it is not portable to another machine. |
-| `--vendor` | Copies `package.json`, `forge-config.jsonc`, `dist/`, `container/`, and `skills/` into `<configDir>/plugin/opencode-forge/` (~6.5 MB), writes the server shim re-exporting `./opencode-forge/dist/index.js`, and registers the relative spec `./plugin/opencode-forge/dist` in `cli.json`. The whole config folder becomes self-contained and can be version-controlled and moved to another machine. Requires re-running after an upgrade. |
+| `--vendor` | Copies `package.json`, `forge-config.jsonc`, `dist/`, `container/`, and `skills/` into `<configDir>/plugin/opencode-forge/` (~6.5 MB), writes no server shim and removes a stale one, and registers the relative spec `./plugin/opencode-forge/dist` in `cli.json`. OpenCode discovers the vendored package directory directly. The whole config folder becomes self-contained and can be version-controlled and moved to another machine. Requires re-running after an upgrade. |
 | `--unlink` | Removes the server shim, the vendored directory, and the `cli.json` entry. |
 
 From a source checkout the same flags are `pnpm run setup --link`, `pnpm run setup --vendor`, and `pnpm run setup --unlink` (the `run` is required — `setup` is a built-in pnpm command). In a non-interactive shell, `--link` and `--vendor` still require one of `-y`, `-f`, or `-k`, matching every other non-interactive use of the installer.
 
-Both modes write the server shim and the `cli.json` entry (see [Plugin loading](#plugin-loading)).
+Both modes register the TUI in `cli.json`, and only `--link` writes a server shim (see [Plugin loading](#plugin-loading)).
 
 #### Resolved layout
 
@@ -375,7 +375,6 @@ Both modes write the server shim and the `cli.json` entry (see [Plugin loading](
 ```text
 <configDir>/
 ├── plugin/
-│   ├── opencode-forge.js           # export { default } from "./opencode-forge/dist/index.js"
 │   └── opencode-forge/
 │       ├── package.json
 │       ├── forge-config.jsonc
@@ -393,13 +392,13 @@ The vendored copy mirrors the npm package layout rather than being "just dist": 
 
 Package installs expose `./tui` alongside the server entrypoint, which OpenCode can load automatically from the package entry in `opencode.json`. The config-directory installer uses explicit registrations instead (verified on 2.0.15 and 2.2.2):
 
-- **Server** — the `plugins` array in `opencode.json`/`opencode.jsonc`, or any `*.js` file directly in `<configDir>/plugin/`. The installer uses the second: `opencode-forge.js` is a one-line re-export of the server entry. Package directories under `plugin/`, such as the vendored copy, are not loaded on their own.
+- **Server** — the `plugins` array in `opencode.json`/`opencode.jsonc`, any `*.js` file directly in `<configDir>/plugin/`, or a package directory under `plugin/`. `--link` writes a one-line shim `opencode-forge.js` re-exporting the server entry; `--vendor` relies on the vendored package directory `plugin/opencode-forge/`, which OpenCode discovers directly.
 - **TUI** — the `plugins` array in `cli.json`, which resolves a directory spec's package entrypoints rather than accepting a file target. That is why the installer points `cli.json` at the built `dist` directory. Path specs resolve relative to the config file's own directory, which makes the vendored `./plugin/opencode-forge/dist` entry portable.
 
 A `cli.json` entry alone loads only the TUI: the sidebar appears but Forge's agents, tools, and hooks do not.
 
-The installer rewrites the shim and updates an existing forge entry in `cli.json` in place, so re-running it is safe. It does not inspect `opencode.json` — if you list forge there and also install it into the config directory, the server loads twice; remove one of them by hand.
+The installer updates an existing forge entry in `cli.json` in place, and `--link` rewrites the shim, so re-running it is safe. It does not inspect `opencode.json` — if you list forge there and also install it into the config directory, the server loads twice; remove one of them by hand.
 
 #### Verification
 
-`opencode debug config` prints the resolved config. Its `plugins` array should list the forge entry exactly once. `opencode plugin list` should show the shim (`oc-forge`, from `plugin/opencode-forge.js`) and the `cli.json` dist entry.
+`opencode debug config` prints the resolved config. Its `plugins` array should list the forge entry exactly once. `opencode plugin list` should show the `cli.json` dist entry and, for `--link`, the shim (`oc-forge`, from `plugin/opencode-forge.js`).

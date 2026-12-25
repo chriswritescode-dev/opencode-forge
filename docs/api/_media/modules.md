@@ -1,6 +1,6 @@
 # Modules Reference
 
-A source-backed reference for every module in the `src/` directory. Each section lists its purpose, key files, public exports, and relationships.
+A source-backed reference for the core modules in the `src/` directory. Each section lists its purpose, key files, public exports, and relationships.
 
 See also: [Architecture](architecture.md), [Loop System](loop-system.md), [API Reference](api/README.md).
 
@@ -17,15 +17,18 @@ src/
 │
 ├── agents/                  # AI agent definitions
 ├── client/                  # ForgeClient port + V2 host adapter
+├── constants/               # Permission rulesets and plugin constants
 ├── host/                    # Host-neutral core + V2 composition adapter
 ├── hooks/                   # Plugin event/lifecycle hooks
+├── install/                 # Installer CLI, plugin linking, and vendoring
 ├── loop/                    # Core loop state machine & runtime
+├── prompts/                 # Bundled agent and command prompts
 ├── services/                # Business logic services
 ├── sandbox/                 # msb sandbox management
 ├── storage/                 # SQLite persistence layer
 ├── tools/                   # Plugin tools callable by AI agents
 ├── tui/                     # TUI-specific components
-├── utils/                   # Shared utility modules (~40 files)
+├── utils/                   # Shared utility modules
 └── workspace/               # Git worktree / workspace management
 ```
 
@@ -55,8 +58,8 @@ Source: [src/index.ts](../src/index.ts)
 The TUI plugin entry, providing the sidebar widget and dialog system. It talks to the server plugin through the V2 plugin RPC port.
 
 - Exports `{ id: 'oc-forge', setup: setupForgeTuiV2 }`
-- Registers commands: `Execute plan`, `Open dashboard`, `Build sandbox template`, `Toggle sandbox`, and `Sandbox settings`
-- Provides the loop sidebar, loop-session following, and the missing-build-context toast
+- Registers commands: `Execute plan`, `Open dashboard`, `Build sandbox template`, `Toggle sandbox`, `Toggle auto-approve`, and `Sandbox settings`
+- Provides the loop sidebar, loop-session following, and display of server toasts
 - `src/tui/dashboard/` holds the dashboard: `store.ts` keeps all state, performs every `FORGE_RPC` fetch, and tracks staleness because pages remount on navigation; `view-model.ts` and `machine-diagram.ts` hold pure computations; `pages.tsx` renders the `forge-dashboard` and `forge-dashboard-loop` pages. Every value comes from `FORGE_RPC`; nothing is read from a local database.
 
 Source: [src/tui.tsx](../src/tui.tsx), [src/tui/v2.tsx](../src/tui/v2.tsx)
@@ -74,7 +77,7 @@ Host-neutral core plus the thin adapter that maps the OpenCode V2 plugin context
 | `forge-core.ts` | `createForgeCore()` — shared services, handlers, tools, cleanup, sandbox resolution, lookups |
 | `v2.ts` | `setupForgeV2(ctx)` — V2 setup: client, registrations, event pump, cleanup |
 | `v2-events.ts` | Normalizes V2 events into Forge's event shape; busy, idle, and retry derive only from `session.execution.*` and `session.retry.scheduled` |
-| `forge-rpc.ts` | `FORGE_RPC` contract: the TUI methods (`executePlan`, `loopDefaults`, `autoApproveState`/`autoApproveSet`, `loops`, `loopSidebar`, `sessionPlan`, `loopRestart`, `loopPause`/`loopResume`/`loopCancel`, `hostSandboxState`/`hostSandboxSet`, `worktrees`, `dashboardSummary`, `loopDetail`, `projectFindings`, `amendmentDiff`, `planDelete`, `version`); `loopPause`/`loopResume`/`loopCancel` are served by `src/services/tui-rpc-service.ts` through the execution service, and `version` reports the plugin version plus a `capabilities` list (currently `loopPause`, `loopCancel`, `modelFallback`) so callers can detect pause, cancel, and in-session model fallback support; `executePlan` takes the optional `branch` and `baseRef` (validated before any side effect) and reports the loop's `branch` in its result, and an optional `requestKey` makes a launch idempotent (the same key returns the existing loop's row as `deduped: true` with its `status` before plan resolution or any side effect, while a fresh launch returns `status: 'running'`), and `loops` reports each loop's `branch`, whether its first prompt was sent (`firstPromptSent`), and its optional `requestKey`; `sessionPlan` accepts an optional `projectId`; it also declares the `toast`/`sessionDelete`/`loopsChanged`/`plansChanged`/`autoApproveChanged`/`hostSandboxChanged` events the V2 server emits and the V2 TUI consumes |
+| `forge-rpc.ts` | `FORGE_RPC` contract: the TUI methods (`executePlan`, `loopDefaults`, `sandboxTemplateBuildStart`/`sandboxTemplateBuildStatus`, `autoApproveState`/`autoApproveSet`, `loops`, `loopSidebar`, `sessionPlan`, `loopRestart`, `loopPause`/`loopResume`/`loopCancel`, `hostSandboxState`/`hostSandboxSet`, `worktrees`, `dashboardSummary`, `loopDetail`, `projectFindings`, `amendmentDiff`, `planDelete`, `version`); `loopPause`/`loopResume`/`loopCancel` are served by `src/services/tui-rpc-service.ts` through the execution service, and `version` reports the plugin version plus a `capabilities` list (currently `loopPause`, `loopCancel`, `modelFallback`) so callers can detect pause, cancel, and in-session model fallback support; `executePlan` takes the optional `branch` and `baseRef` (validated before any side effect) and reports the loop's `branch` in its result, and an optional `requestKey` makes a launch idempotent (the same key returns the existing loop's row as `deduped: true` with its `status` before plan resolution or any side effect, while a fresh launch returns `status: 'running'`), and `loops` reports each loop's `branch`, whether its first prompt was sent (`firstPromptSent`), and its optional `requestKey`; `sessionPlan` accepts an optional `projectId`; it also declares the `toast`/`sessionDelete`/`loopsChanged`/`plansChanged`/`autoApproveChanged`/`hostSandboxChanged` events the V2 server emits and the V2 TUI consumes |
 | `forge-rpc-dashboard.ts` | Dashboard RPC method schemas, null-free DTOs, and result readers |
 | `v2-hooks.ts` | Registers the core handlers through V2's hook API |
 | `v2-tools.ts` | Registers the shared Forge tools on V2 |
@@ -130,7 +133,7 @@ Defines roles and system prompts for each AI agent used in the forge pipeline.
 ### Public API
 
 ```typescript
-buildAgents(): Record<AgentRole, AgentDefinition>
+buildAgents(promptsDir?, minionModel?): AgentDefinitionsByRole
 
 type AgentRole = 'code' | 'code-loop' | 'lead-loop' | 'architect' | 'auditor' | 'auditor-loop' | 'minion'
 ```
@@ -157,18 +160,16 @@ Translates OpenCode events into loop actions and manages lifecycle side-effects.
 | `forge-session-attach.ts` | Auto-attach loops on `session.created` and `chat.message` events |
 | `loop-permission.ts` | Patches child session permission rulesets on `session.created` for active-loop sessions; drops the lead's `edit`/`write` denies for a coding lead's children while keeping other denies |
 | `sandbox-tools.ts` | Sandbox tool before/after redirection hooks |
-| `sandbox-message.ts` | Adds the container note to every sandboxed request and, once a session's sandbox preference is turned off, the host note to every request until it is turned back on |
+| `sandbox-message.ts` | Keeps the session's `forge-sandbox` instruction entry in sync and rewrites it only when the sandbox is turned on or off, restarted, or recreated |
 | `tool-hook-types.ts` | Shared tool before/after hook types |
 
 ### Public API (barrel exports from `hooks/index.ts`)
 
-```typescript
-createSessionHooks(): SessionHooks          // Session lifecycle hooks (session.ts)
-createLoopEventHandler(): LoopEventHandler  // Loop event handling adapter (loop.ts)
-createToolExecuteBeforeHook()              // Pre-tool execution hook (plan-approval.ts)
-createToolExecuteAfterHook()               // Post-tool execution hook (plan-approval.ts)
-createPlanApprovalEventHook()              // Plan approval event hook (plan-approval.ts)
-```
+- `createSessionHooks()` — session lifecycle hooks (`session.ts`)
+- `createLoopEventHandler()` — loop event handling adapter (`loop.ts`)
+- `createToolExecuteBeforeHook()` — pre-tool execution hook (`plan-approval.ts`)
+- `createToolExecuteAfterHook()` — post-tool execution hook (`plan-approval.ts`)
+- `createPlanApprovalEventHook()` — plan approval event hook (`plan-approval.ts`)
 
 Additional hooks available via direct imports (not re-exported by the barrel):
 - `createSandboxToolBeforeHook()` / `createSandboxToolAfterHook()` — sandbox tool redirection (`sandbox-tools.ts`)
@@ -189,7 +190,7 @@ The heart of Forge. Implements autonomous iterative development with phases: `co
 
 | File | Purpose |
 |------|---------|
-| `index.ts` | Public API barrel (all re-exports) |
+| `index.ts` | Partial public API barrel (re-exports selected types and values from `state`, `termination`, `provider-limit`, `idle-gate`, `runtime`, `service`, and `session-output`) |
 | `runtime.ts` | `createLoop()` factory, `Loop` interface, fresh session creation per section, fix round, and review, child-session cleanup before aborting the loop session, check-claim validation on coder handoff, and `continueAfterCodeGraphSnapshot`: code-graph snapshots run outside the state lock and the transition resumes under it only when the loop is still at the planned state |
 | `service.ts` | DB-backed `LoopService` (`createLoopService`) |
 | `state.ts` | Discriminated union `LoopState` (3 phases: `coding`, `auditing`, `post_action`), row↔state converters, `REVIEW_SCOPE = 'plan'` |
@@ -207,14 +208,12 @@ The heart of Forge. Implements autonomous iterative development with phases: `co
 | `code-graph-runner.ts` | The in-sandbox half of a snapshot: `runCodeGraphSnapshot()` runs under codegraph's bundled Node against the pinned codegraph library (creates a missing index, syncs an existing one and rebuilds it when the sync fails, holding codegraph's `rebuild.pid` while it creates or rebuilds; reports `locked` and leaves the index alone when another live process holds it; exits with a `deadline` result at `deadlineMs`; then per-file symbols and dependents, the `affected`-style reverse-import walk to test files) and must stay self-contained because `buildCodeGraphRunnerScript()` serializes it with `toString()`; `parseCodeGraphRunnerResult()` validates the typed JSON result on the host |
 | `restartability.ts` | `getRestartability()` — decides whether a non-completed loop can restart, blocked, or requires force |
 | `token-usage.ts` | Extract and normalize per-message usage from session output |
-| `name-uniqueness.ts` | Reserve a unique loop identity before any side effects, refusing a name whose `forge/<slug>` branch already exists |
+| `name-uniqueness.ts` | `generateUniqueName()` appends a numeric suffix until the name is free among existing names and the caller's `isTaken` check |
 | `session-output.ts` | Fetch session output for loop display |
 
 ### Key Types
 
 ```typescript
-type Phase = 'coding' | 'auditing' | 'post_action'
-
 type LoopState =
   | CodingState
   | AuditingState
@@ -237,65 +236,6 @@ type TerminationReason =
   | { kind: 'start_interrupted' }
   | { kind: 'first_prompt_failed'; message: string }
 ```
-
-### Public API
-
-```typescript
-// Runtime
-createLoop(deps: LoopRuntimeDeps): Loop
-isWorkspaceNotFoundError(error): boolean
-
-// State
-loopRowToState(row, largeFields?): LoopState
-loopStateToRow(state, projectId): LoopRow
-MAX_RETRIES: number
-
-// Transitions
-nextTransition(state, event): Transition
-
-// Prompts
-buildLeadPrompt(ctx, state, notice?): string
-buildReviewPrompt(ctx, state): string
-buildPostActionPrompt(ctx, state, opts): string
-buildHandoffNudgePrompt(role): string
-buildLoopResumePrompt(role): string
-buildBackgroundStallPrompt(role, jobs, elapsedMs): string
-buildModelSwitchPrompt(phasePrompt): string
-
-// Termination
-terminationStatusFor(reason: TerminationReason): TerminationStatus
-terminationReasonToString(reason): string
-parseTerminationReasonString(str): TerminationReason
-
-// Handoff (imported directly from ./handoff; not re-exported by the barrel)
-coderHandoffSchema, auditorHandoffSchema, postActionCompleteSchema: z.ZodType
-CoderHandoffPayload, AuditorHandoffPayload, PostActionCompletePayload: types
-LoopHandoffRole, LoopHandoffPhase, LoopHandoffStatus, LoopHandoffRecord: types
-parseHandoffWriteInput(role, base, raw): ParsedHandoffWriteInput
-handoffRoleForPhase(phase: string): LoopHandoffRole | null
-formatCoderHandoff(payload): string
-formatSectionSummary(payload): { done, deviations, followUps }
-formatReviewResult(payload, verdict): string
-formatPostActionReport(payload): string
-formatPostActionSummary(payload): string
-handoffCompletionKey(record): string
-
-// Idle gate
-sessionsAwaitingBusy: Map<string, ...>
-AWAITING_BUSY_TIMEOUT_MS: number
-markPromptSent(sessionId, loopName): void
-clearPromptPending(sessionId): void
-isAwaitingBusy(sessionId): boolean
-isAwaitingBusyExpired(sessionId): boolean
-
-// Name uniqueness
-generateUniqueName(baseName: string, existingNames: readonly string[], isTaken?: (name: string) => boolean): string
-
-// Session output
-fetchSessionOutput(client, sessionId, directory, logger?, options?): LoopSessionOutput | null
-```
-
-All external consumers import through the barrel: `src/loop/index.ts`
 
 Source: [src/loop/index.ts](../src/loop/index.ts)
 
@@ -364,26 +304,7 @@ Drives the `msb` CLI to provision isolated sandboxes for loop execution.
 | `secrets.ts` | Sandbox secret definition validation and the in-process secret value provider registry |
 | `env-probe.ts` | Bounded environment probe for the container note |
 
-### SandboxRuntime Interface
-
-```typescript
-interface SandboxRuntime {
-  checkAvailable(): Promise<MsbAvailability>
-  checkTemplate(ref: string): Promise<MsbTemplateStatus>
-  loadTemplate(tarPath: string, ref: string): Promise<void>
-  createSandbox(name: string, workspaces: SandboxWorkspace[], opts: CreateSandboxOpts): Promise<void>
-  removeSandbox(name: string): Promise<void>
-  exec(name: string, command: string, opts?: SandboxExecOpts): Promise<CommandResult>
-  getSandboxState(name: string): Promise<SandboxState>
-  sandboxContainerName(worktreeName: string): string
-  listSandboxesByPrefix(prefix: string): Promise<string[]>
-  refreshSandboxSecrets(name: string, secrets: SandboxSecretConfig[]): Promise<boolean>
-  readSandboxSettings(name: string): Promise<SandboxRuntimeSettings | null>
-  resizeSandbox(name: string, resources: Pick<SandboxResources, 'cpus' | 'memory'>): Promise<void>
-}
-```
-
-`checkTemplate` resolves `'present'` when `msb images` lists the reference, `'missing'` when the query succeeds without it, and `'failed'` with the `msb images` stderr (falling back to stdout, then the exit code) on a non-zero exit. A query that throws or exceeds the command timeout resolves `'unknown'` with a detail instead, because no answer is not evidence that the template is absent.
+`SandboxRuntime.checkTemplate` resolves `'present'` when `msb images` lists the reference, `'missing'` when the query succeeds without it, and `'failed'` with the `msb images` stderr (falling back to stdout, then the exit code) on a non-zero exit. A query that throws or exceeds the command timeout resolves `'unknown'` with a detail instead, because no answer is not evidence that the template is absent.
 
 ### SandboxManager Interface
 
@@ -400,7 +321,7 @@ interface SandboxManager {
 
 `applyOverrides` converges an existing sandbox to its effective settings (persisted overrides over config) and returns whether it was `unchanged`, `resized` (a CPU or memory change restarts the sandbox in place, keeping its disks), or `recreated` (a LAN-access change recreates it, because msb fixes network policy at create time). It rejects when the current settings cannot be read, so a LAN restriction is never assumed to hold.
 
-`SandboxManagerConfig` no longer carries a `dataDir` field — its only reader was the deleted per-sandbox env-file writer. The overlapping-workspace drop rule is a single shared implementation used by both the mount plan and the workspace builder, so a mount conflict resolves identically on either path. `removeSandbox` also removes both of the sandbox's named volumes in one bulk `msb volume rm` — `<container>-docker-data`, which backs `/var/lib/docker` for the in-VM Docker Engine, and `<container>-cache-data`, which backs `/opt/forge/cache`. Because named volumes survive `msb rm`, `stop` routes through the same removal path even when the sandbox is already gone, so a container destroyed out of band still has its disks reclaimed.
+The overlapping-workspace drop rule is a single shared implementation used by both the mount plan and the workspace builder, so a mount conflict resolves identically on either path. `removeSandbox` also removes both of the sandbox's named volumes in one bulk `msb volume rm` — `<container>-docker-data`, which backs `/var/lib/docker` for the in-VM Docker Engine, and `<container>-cache-data`, which backs `/opt/forge/cache`. Because named volumes survive `msb rm`, `stop` routes through the same removal path even when the sandbox is already gone, so a container destroyed out of band still has its disks reclaimed.
 
 Source: [src/sandbox/msb.ts](../src/sandbox/msb.ts), [src/sandbox/manager.ts](../src/sandbox/manager.ts)
 
@@ -421,21 +342,22 @@ All data persistence via `bun:sqlite`. Organized as:
 
 ### Repositories
 
-Each created via `createXxxRepo(db)` factory with project-scoped queries:
+Each created via `createXxxRepo(db)` factory; queries are project-scoped except `TeamBoardRepo`, which is scoped by team ID:
 
 | Repository | Table(s) | Key Types |
 |---|---|---|
 | `LoopsRepo` | `loops`, `loop_large_fields`, `loop_handoffs` | `LoopRow`, `LoopLargeFields`, `LoopHandoffRecord` — `loop_handoffs` is the schema-validated phase handoff history with one pending row per loop |
-| `PlansRepo` | `plans` | `PlanRow` |
+| `PlansRepo` | `plans` | `PlanRow` — session- and loop-scoped plans; the session-scoped plan of record is read by `plan-read`, the approval hook, `execute-plan`, and the TUI plan dialog |
 | `ReviewFindingsRepo` | `review_findings` | `ReviewFindingRow` |
-| `SectionPlansRepo` | `section_plans` | `SectionPlanRow` — one row per **milestone** (decomposed plan section). See [Loop System](loop-system.md#milestones-aka-sections). |
+| `SectionPlansRepo` | `section_plans`, `section_dependencies` | `SectionPlanRow` — one row per **milestone** (decomposed plan section). See [Loop System](loop-system.md#milestones-aka-sections). |
 | `LoopTransitionsRepo` | `loop_transitions` | `LoopTransitionRow` — append-only phase-transition log per loop |
 | `PlanAmendmentsRepo` | `plan_amendments` | `PlanAmendmentRow` — append-only plan-amendment log |
-| `LoopSessionUsageRepo` | `loop_session_usage` | `LoopSessionUsageRow`, `LoopUsageAggregate` |
+| `LoopSessionUsageRepo` | `loop_session_usage` | `LoopSessionUsageRow`, `LoopUsageAggregate` — per-session token/cost usage across rotated loop sessions, including `lead`, `code`, and `auditor` roles |
 | `LoopAttemptsRepo` | `loop_attempts` | `LoopAttemptsRepo` — durable review-attempt history |
 | `LoopChecksRepo` | `loop_checks` | `LoopCheckRow` — persisted `loop-check` runs with exit code, worktree state, and report path |
 | `SessionSandboxPreferencesRepo` | `tui_preferences` (JSON keys `session-sandbox.desired` / `.applied` / `.controller`) | `SessionSandboxPreferencesRepo` — per-session host-sandbox preference and applied state |
 | `SessionAutoApproveRepo` | `tui_preferences` (TTL-scoped JSON keys `session-auto-approve.<sessionId>`) | `SessionAutoApproveRepo` — per-session auto-approve state |
+| `TeamBoardRepo` | `team_board_entries` | `TeamBoardEntryRecord` — scoped by team ID |
 
 ### Migrations
 
@@ -463,12 +385,14 @@ Implements tools callable by AI agents during conversations.
 | `plan-read` | `plan-kv.ts` | Retrieve plans with pagination and pattern search |
 | `section-read` | `section-read.ts` | Retrieve the current, specified, or (with `pending_suffix`) ordered pending sections of an active loop's plan; titles are display labels, section content is the executable requirement |
 | `plan-adjust` | `plan-adjust.ts` | Lead-only, coding-only while the current section is open: revise the current section (`currentSection`) and/or pending sections (`patchSections` in place, or `sections` replacing and requiring `confirmRemoveIds` for removals) of the active loop plan's executable section instructions; the stored master plan row is unchanged. Logged as a plan amendment |
-| `execute-plan` | `loop.ts` | Execute a plan using an iterative development loop, or `mode: new-session` for a fresh standalone session. Args: `title` required; `plan`, `loopName`, `hostSessionId`, `mode` optional. |
+| `execute-plan` | `loop.ts` | Execute a plan using an iterative development loop, or `mode: new-session` for a fresh standalone session. Args: `title` required; `plan`, `loopName`, `mode` optional. |
 | `loop-status` | `loop.ts` | List active/recent loops, show cumulative usage for detailed status, or restart loops with `restart`/`force` arguments |
 | `loop-cancel` | `loop.ts` | Cancel an active loop by worktree name |
 | `loop-check` | `loop-check.ts` | Run a lint/test/typecheck/build command in the active loop worktree or sandbox; `src/loop/checks.ts` records the exit code and worktree state in `loop_checks` and appends full output to `.forge/checks/<sessionId>.md` |
 | `loop-handoff` | `loop-handoff.ts` | Record the lead or reviewer handoff for the current loop phase (validated against the phase role's schema), then end the turn; only the loop's current session may call it |
 | `loop-complete` | `loop-handoff.ts` | Record the post-action completion record (outcome, steps, follow-ups) for the current loop session, then end the turn; only the loop's current post-action session may call it |
+| `team-note` | `team-note.ts` | Post or update a shared team board entry visible to agents under the same orchestrator; accepts `text`, optional `details`, `kind`, `key`, and `files` |
+| `team-read` | `team-note.ts` | Read entries and recently edited sibling files from the shared team board; filter by `id`/`ids`, `kind`, `file`, or `query` |
 
 `tool.ts` is the local `tool()` helper every definition uses; its `schema` is zod 4, and the V2 tool registrar converts each definition's args to JSON Schema.
 
@@ -530,7 +454,7 @@ Source: [src/workspace/forge-adapter.ts](../src/workspace/forge-adapter.ts)
 
 ## `utils/` — Shared Utilities
 
-Cross-cutting helpers (~40 files) organized by concern:
+Cross-cutting helpers organized by concern:
 
 | Group | Files | Purpose |
 |---|---|---|
@@ -593,7 +517,7 @@ createMsbRuntime(logger)          // Sandbox
 createLogger(config)              // Logging
 ```
 
-Dependencies are injected via parameter objects, not global singletons. The one deliberate exception is process-shared state (`processShared` in `src/utils/process-shared.ts`): OpenCode loads a separate module graph per location in one process, so state that must be one per process (host sandbox controllers, idle-gate markers, the loop registry) lives on `globalThis` under registered symbols, and every module copy resolves the same value.
+Dependencies are injected via parameter objects, not global singletons. The one deliberate exception is process-shared state (`processShared` in `src/utils/process-shared.ts`): OpenCode loads a separate module graph per location in one process, so state that must be one per process (host sandbox controllers, idle-gate markers, the loop registry) lives on `globalThis.__opencodeForgeShared` under string keys, and every module copy resolves the same value.
 
 ### Barrel Exports
 
@@ -608,9 +532,8 @@ Other modules do NOT have barrel files (utils, sandbox, services, workspace).
 
 ### Repository Pattern
 
-All data access goes through typed repo interfaces:
-- `LoopsRepo`, `PlansRepo`, `ReviewFindingsRepo`, `SectionPlansRepo`, `LoopSessionUsageRepo`
-- Each created via `createXxxRepo(db)` with project-scoped queries.
+All data access goes through typed repo interfaces listed in [Repositories](#repositories):
+- Each created via `createXxxRepo(db)`; queries are project-scoped except `TeamBoardRepo`, which is scoped by team ID.
 - Rows are mapped to domain objects via `loopRowToState()` etc.
 
 ### State Machine Pattern
@@ -632,7 +555,7 @@ In a loop worktree instance, `registerLoopModelSettingsV2` in `src/host/v2-confi
 
 ### Notification Pattern
 
-A `LoopChangeNotifier` callback is threaded through all state mutation calls. It fires on insert, delete, terminate, `settled`, rotate, phase, iteration, status, session, sandbox, workspace, `audit-result`, `post-action-report`, `model-failed`, error, sections-adjusted, and auditor-fallback events. `terminate` fires when the terminal status is persisted; `settled` fires once afterwards, after the termination side effects (teardown commit, sandbox stop, worktree cleanup) finish.
+A `LoopChangeNotifier` callback is threaded through all state mutation calls. It fires with each `LoopChangeReason` (`src/loop/service.ts`). `terminate` fires when the terminal status is persisted; `settled` fires once afterwards, after the termination side effects (teardown commit, sandbox stop, worktree cleanup) finish.
 
 ### Plugin Hook Pattern
 

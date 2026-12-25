@@ -65,10 +65,10 @@ The TUI plugin provides:
 - The current session's msb state next to the Forge title when sandboxing is configured
 - An execution dialog with plan paste, mode, model, variant, and per-loop settings (iterations, sandbox on/off, resources), also used to restart a loop
 - The full-screen dashboard: a searchable project list, Loops/Findings/Plans sections, and per-loop detail with Overview, Timeline, Sections, Findings, Plan, and Usage tabs
-- Command palette integration (`Execute plan`, `Open dashboard`, `Build sandbox template`, `Toggle sandbox`, `Sandbox settings`)
+- Command palette integration (`Execute plan`, `Open dashboard`, `Build sandbox template`, `Toggle sandbox`, `Toggle auto-approve`, `Sandbox settings`)
 - Model selection with recent-model tracking
 
-The TUI talks to the server through the V2 plugin RPC port (`FORGE_RPC`): `executePlan` for plan launches (an optional `branch`/`baseRef` picks the worktree branch and its base commit, and a loop launch reports the resulting `branch`), `loopDefaults` for the execution dialog's default iterations and sandbox resources, and `autoApproveState`/`autoApproveSet` for per-session auto-approve (served by the core in `src/host/forge-core.ts`), and, served by `src/services/tui-rpc-service.ts`, `loops`/`loopSidebar` for the loop list and sidebar, `sessionPlan` for the stored plan (optionally another project's plan via `projectId`), `loopRestart` for loop restarts, `loopPause`/`loopResume` for pausing a running loop and resuming a paused one, and `loopCancel` for cancelling an exact loop name without deleting its worktree (idempotently returning a terminal status with `changed: false`), all dispatched through the execution service, `hostSandboxState`/`hostSandboxSet` for the host-session sandbox, and `worktrees` for the server's Forge worktree directories, plus, served by `src/host/forge-rpc-dashboard.ts` through `DashboardService` in `src/services/dashboard-service.ts`, `dashboardSummary`/`loopDetail`/`projectFindings`/`amendmentDiff`/`planDelete` for the dashboard; `version` reports the server plugin version and a `capabilities` list (currently `loopPause`, `loopCancel`, `modelFallback`) so callers can detect pause, cancel, and in-session model fallback support. `executePlan` and `loopRestart` can also carry per-loop sandbox secret definitions, whose values are supplied in-process rather than over RPC (see [Per-loop secrets](sandbox.md#per-loop-secrets)). An optional `requestKey` on `executePlan` makes a launch idempotent — the same key returns the existing loop's row as `deduped: true` with its `status` before plan resolution or any side effect, a fresh launch returns `status: 'running'` before the attach code-graph snapshot and first prompt, and `loops` rows report `firstPromptSent` plus the optional `requestKey`. The server pushes `toast`, `sessionDelete`, `loopsChanged`, `plansChanged`, `autoApproveChanged`, and `hostSandboxChanged` events; the TUI never polls — it fetches at startup, when one of these events arrives for its project, when the open session changes, and on `server.connected` after a reconnect. The OpenCode client ends an RPC event subscription for good when its shared event connection closes or the subscriber overflows, so `followRpcEvent` (`src/tui/v2-client.ts`) resubscribes each event stream and re-reads the state that stream drives. The TUI holds no Forge database of its own: every value it shows, the dashboard included, arrives over `FORGE_RPC`, so it works attached to a remote OpenCode server running Forge.
+The TUI talks to the server through the V2 plugin RPC port (`FORGE_RPC`): `executePlan` for plan launches (an optional `branch`/`baseRef` picks the worktree branch and its base commit, and a loop launch reports the resulting `branch`), `loopDefaults` for the execution dialog's default iterations and sandbox resources, and `autoApproveState`/`autoApproveSet` for per-session auto-approve (served by the core in `src/host/forge-core.ts`), and, served by `src/services/tui-rpc-service.ts`, `loops`/`loopSidebar` for the loop list and sidebar, `sessionPlan` for the stored plan (optionally another project's plan via `projectId`), `loopRestart` for loop restarts, `loopPause`/`loopResume` for pausing a running loop and resuming a paused one, and `loopCancel` for cancelling an exact loop name without deleting its worktree (idempotently returning a terminal status with `changed: false`), all dispatched through the execution service, `hostSandboxState`/`hostSandboxSet` for the host-session sandbox, and `worktrees` for the server's Forge worktree directories, plus the dashboard methods declared in `src/host/forge-rpc-dashboard.ts` and served by `DashboardService` in `src/services/dashboard-service.ts` (`dashboardSummary`/`loopDetail`/`projectFindings`/`amendmentDiff`/`planDelete` for the dashboard), `sandboxTemplateBuildStart`/`sandboxTemplateBuildStatus` for the template build dialog, and `version` reports the server plugin version and a `capabilities` list (currently `loopPause`, `loopCancel`, `modelFallback`) so callers can detect pause, cancel, and in-session model fallback support. `executePlan` and `loopRestart` can also carry per-loop sandbox secret definitions, whose values are supplied in-process rather than over RPC (see [Per-loop secrets](sandbox.md#per-loop-secrets)). An optional `requestKey` on `executePlan` makes a launch idempotent — the same key returns the existing loop's row as `deduped: true` with its `status` before plan resolution or any side effect, a fresh launch returns `status: 'running'` before the attach code-graph snapshot and first prompt, and `loops` rows report `firstPromptSent` plus the optional `requestKey`. The server pushes `toast`, `sessionDelete`, `loopsChanged`, `plansChanged`, `autoApproveChanged`, and `hostSandboxChanged` events; the TUI never polls — it fetches at startup, when one of these events arrives for its project, when the open session changes, and on `server.connected` after a reconnect. The OpenCode client ends an RPC event subscription for good when its shared event connection closes or the subscriber overflows, so `followRpcEvent` (`src/tui/v2-client.ts`) resubscribes each event stream and re-reads the state that stream drives. The TUI holds no Forge database of its own: every value it shows, the dashboard included, arrives over `FORGE_RPC`, so it works attached to a remote OpenCode server running Forge.
 
 ## Module Layout
 
@@ -78,18 +78,21 @@ The codebase is organized into these module groups under `src/`:
 |--------|-----------|-----------|
 | `host/` | Host-neutral core plus the V2 adapter | `forge-core.ts`, `v2.ts`, `v2-events.ts`, `v2-hooks.ts`, `v2-tools.ts`, `v2-shell.ts`, `v2-config.ts`, `forge-rpc.ts`, `forge-rpc-dashboard.ts` |
 | `client/` | `ForgeClient` port and the V2 adapter | `port.ts`, `v2-adapter.ts`, `v2-workspaces.ts`, `errors.ts` |
+| `constants/` | Permission rulesets and plugin constants | `loop.ts`, `plugin.ts` |
 | `agents/` | AI agent definitions (code, code-loop, lead-loop, architect, auditor, auditor-loop, minion) | `index.ts`, `types.ts`, `code.ts`, `architect.ts`, `auditor.ts`, `minion.ts` |
 | `hooks/` | Plugin event/lifecycle hooks (session, loop events, plan capture, plan approval, watchdog, sandbox, forge-session-attach, loop-permission, host-side-effects) | `index.ts`, `session.ts`, `loop.ts`, `plan-capture.ts`, `plan-approval.ts`, `watchdog.ts`, `sandbox-tools.ts`, `sandbox-message.ts`, `forge-session-attach.ts`, `loop-permission.ts`, `host-side-effects.ts`, `tool-hook-types.ts` |
+| `install/` | Installer CLI, plugin linking, and vendoring | `cli.ts`, `installer.ts`, `paths.ts`, `plugin-link.ts` |
 | `loop/` | Core loop state machine and runtime | `runtime.ts`, `service.ts`, `state.ts`, `transitions.ts`, `prompts.ts`, `handoff.ts`, `checks.ts`, `restartability.ts`, `in-flight-guard.ts`, `start-owner.ts`, `token-usage.ts`, `name-uniqueness.ts` |
+| `prompts/` | Bundled agent and command prompts with the prompt loader | `loader.ts`, `agents/`, `commands/` |
 | `services/` | Higher-level orchestration services | `execution.ts`, `session-loop-resolver.ts`, `deterministic-decomposer.ts`, `section-bootstrap.ts`, `plan-capture.ts`, `tui-rpc-service.ts`, `dashboard-service.ts`, `unified-sandbox-resolver.ts`, `worktree-log.ts` |
 | `sandbox/` | msb sandbox management | `msb.ts`, `manager.ts`, `context.ts`, `session-controller.ts`, `shell-shim.ts`, `exec-fs.ts`, `env-probe.ts`, `process.ts`, `template.ts`, `loop-settings.ts` |
 | `storage/` | SQLite persistence layer (repos + migrations) | `database.ts`, `repos/*.ts`, `migrations/*.sql` |
 | `tools/` | Plugin tools callable by AI agents | `loop.ts`, `loop-handoff.ts`, `loop-check.ts`, `review.ts`, `plan-kv.ts`, `plan-authoring.ts`, `plan-adjust.ts`, `section-read.ts`, `tool.ts` |
 | `workspace/` | Git worktree / workspace management | `forge-adapter.ts`, `forge-worktree.ts`, `forge-naming.ts`, `forge-workspace-metadata.ts`, `loop-branch.ts`, `pending-teardown.ts`, `worktree-commit.ts`, `worktree-opencode-config.ts`, `classify-stale.ts`, `remove-with-context.ts`, `sweep-stale.ts` |
-| `utils/` | Shared utility modules (~40 files) | `logger.ts`, `lru-cache.ts`, `model-fallback.ts`, `git-service.ts`, `toast.ts`, etc. |
+| `utils/` | Shared utility modules | `logger.ts`, `lru-cache.ts`, `model-fallback.ts`, `git-service.ts`, `toast.ts`, etc. |
 | `tui/` | TUI-specific components | `v2.tsx`, `host.tsx`, `execute-plan-panel.tsx`, `plan-commands.ts`, `loop-settings-dialog.ts`, `host-sandbox.ts`, `session-sandbox-store.ts`, `sandbox-build-dialog.tsx`, `session-follow.ts`, `project-client.ts`, `v2-client.ts`, `options.ts`, `dashboard/` (store, view model, machine diagram, pages) |
 
-All external consumers import through barrel files (`index.ts`) where available. See [Modules](modules.md) for full details.
+See [Modules](modules.md) for full details.
 
 ## Loop System
 
@@ -121,7 +124,7 @@ Sandbox is optional and controlled by `sandbox.enabled` (default `true`) with dr
 - **SandboxContext** (`sandbox/context.ts`) - Tool call redirection
 - **SandboxTools** (`hooks/sandbox-tools.ts`) - Hooks for sandbox integration
 - **SandboxMessage** (`hooks/sandbox-message.ts`) - Keeps the sandbox context note in the session's `forge-sandbox` OpenCode instruction entry and rewrites it only when the session's sandbox is turned on or off, restarted, or recreated; OpenCode places the first value in the system prompt and appends each later change to the history, so the cached prompt prefix survives a toggle
-- **SessionSandboxController** (`sandbox/session-controller.ts`) - Shared host-session sandbox plus per-session preference reconciliation
+- **SessionSandboxController** (`sandbox/session-controller.ts`) - Per-folder host-session sandboxes plus per-session preference reconciliation
 - **Shell shim** (`sandbox/shell-shim.ts`) - Generated shim routing the native `shell` tool through `msb exec`
 
 ### How It Works
@@ -148,8 +151,8 @@ The sandbox state model has five states. `running` and `stopped` are both usable
   The marker prefix is stripped before execution, and an unstripped marker fails with "command not found".
 - **`glob` and `grep`** use output replacement. `tool.hook('execute.before')` runs the equivalent
   `rg` command inside the container and stores the result by `callID`; `tool.hook('execute.after')`
-  overwrites `output.output` with it. Because the before-hook cannot cancel a tool call,
-  the native host search still executes and its result is discarded. The before-hook rejects
+  overwrites `output.output` with it. Because the before-hook cannot supply a replacement result
+  (it can reject by throwing), the native host search still executes and its result is discarded. The before-hook rejects
   absolute paths outside the sandbox mounts, so that host execution stays confined to the
   mounted worktree.
 
@@ -163,7 +166,7 @@ The V2 adapter registers the shared core handlers through V2's hook API:
 
 - `tool.hook('execute.before')` / `tool.hook('execute.after')` — sandbox tool redirection and logging, with V2 tool names (`shell`, `subagent`) mapped back to Forge's names (`bash`, `task`)
 - `shell.hook('create.before')` — sandbox shell routing, keyed by the loop worktree location or the one-off sandbox marker
-- `session.hook('prompt')` — plan capture from submitted prompts
+- `session.hook('prompt')` — session message handling and syncing of the sandbox and team instruction entries
 - `session.hook('context')` — system context injection and the architect reminder
 - `session.hook('compaction')` — compaction instructions
 
@@ -174,7 +177,7 @@ The V2 adapter registers the shared core handlers through V2's hook API:
 
 ### Architect Reminder (`session.hook('context')`)
 
-`src/host/v2-hooks.ts` appends a compact `<system-reminder>` to the last user message in interactive architect sessions, reinforcing stored-plan completion, warning-free structure, and canonical approval dispatch. Agent permissions separately deny filesystem mutation tools and `subagent` while retaining the shell tool for read-only inspection plus `plan-read`, `plan-write`, and `plan-edit`.
+`src/host/v2-hooks.ts` appends a compact `<system-reminder>` to the last user message in interactive architect sessions, reinforcing stored-plan completion, warning-free structure, and stopping once the plan is stored without calling `question` or launching anything. Agent permissions separately deny filesystem mutation tools and `subagent` while retaining the shell tool for read-only inspection plus `plan-read`, `plan-write`, and `plan-edit`.
 
 ### Tool Execution Hooks
 
@@ -183,7 +186,7 @@ The V2 adapter registers the shared core handlers through V2's hook API:
 
 ### Loop Permission Patching (`src/hooks/loop-permission.ts`)
 
-Loops are autonomous and cannot answer permission prompts, but OpenCode's default subagent ruleset falls back to `ask` for most tools. To prevent deadlocks, `createLoopPermissionPatcher` listens for `session.created` events. When the new session resolves to an active loop, the hook calls `v2.session.update()` to overwrite the child session's `permission` ruleset:
+Loops are autonomous and cannot answer permission prompts, but OpenCode's default subagent ruleset falls back to `ask` for most tools. To prevent deadlocks, `createLoopPermissionPatcher` listens for `session.created` events. When the new session resolves to an active loop, the hook calls `client.session.update()` to overwrite the child session's `permission` ruleset:
 
 - If the parent session has an allow-all ruleset, the parent's ruleset is inherited. In the `coding` phase the patch drops the lead's `edit` and `write` denies from that inherited ruleset so a lead's `minion` children can write; other phases keep the parent's ruleset.
 - Otherwise the default loop ruleset from `buildLoopPermissionRuleset()` (`src/constants/loop.ts`) is applied — blanket allow-all inside the worktree (external directories included; in a sandbox the mounts are the boundary), explicit structural denies for `review-write`, `review-delete`, `plan-write`, `plan-edit`, `execute-plan`, `question`, `loop-cancel`, `loop-status`, and `loop-complete`, and the `codegraph_*` deny when the code-graph integration is enabled. User-configured `loop.permissions` rules are layered in after the blanket allow and before these structural denies (via `resolveLoopPermissionOptions`), so they can tailor user tools without overriding a structural deny.
@@ -202,7 +205,7 @@ A `PATCHED_SESSIONS` set deduplicates retries. The lead's coding session is crea
 - **Plan Capture** (`src/hooks/plan-capture.ts`) - Captures the session plan of record. The primary authoring path is the `plan-write` / `plan-edit` tools, which write directly to the session-scoped `plans` row. Marker capture of `<!-- forge-plan:start -->...end-->` from assistant messages is the fallback path and runs on streaming `message.part.updated` events.
 - **Forge Session Attach** (`src/hooks/forge-session-attach.ts`) - Automatically attaches loops when new sessions are created
 - **Watchdog** (`src/hooks/watchdog.ts`) - Stall detection and recovery for loops
-- **Loop-change notifier** (`src/host/forge-core.ts`) - `createLoopChangeNotifier` logs each loop-change reason and publishes `loops-changed` so the dashboard and TUI refresh. `terminate` fires when the terminal status is persisted; `settled` fires once afterwards, when the loop's teardown side effects (teardown commit, sandbox stop, worktree cleanup) finish.
+- **Loop-change notifier** (`src/host/forge-core.ts`) - `createLoopChangeNotifier` logs each loop-change reason and publishes `loopsChanged` so the dashboard and TUI refresh. `terminate` fires when the terminal status is persisted; `settled` fires once afterwards, when the loop's teardown side effects (teardown commit, sandbox stop, worktree cleanup) finish.
 
 ## Storage Architecture
 
@@ -217,23 +220,7 @@ OpenCode Forge uses `bun:sqlite` for all data persistence. The storage layer is 
 
 ### Repository Pattern
 
-All data access goes through typed repository interfaces created via factory functions:
-
-| Repository | Purpose | Key Types |
-|---|---|---|
-| `LoopsRepo` | CRUD for loop rows | `LoopRow`, `LoopLargeFields` |
-| `PlansRepo` | CRUD for plans (session-scoped plan of record read by `plan-read`, the approval hook, `execute-plan`, and the TUI plan dialog) | `PlanRow`, `PlansRepo` |
-| `ReviewFindingsRepo` | CRUD for review findings | `ReviewFindingRow`, `ReviewFindingsRepo` |
-| `SectionPlansRepo` | CRUD for milestone (section) plans used in decomposed loops | `SectionPlanRow`, `SectionPlansRepo` |
-| `LoopTransitionsRepo` | Append-only loop phase-transition log | `LoopTransitionRow` |
-| `PlanAmendmentsRepo` | Append-only log of mid-loop plan amendments | `PlanAmendmentRow` |
-| `LoopSessionUsageRepo` | Per-session token/cost usage across rotated loop sessions, including `lead`, `code`, and `auditor` roles | `LoopSessionUsageRow`, `LoopUsageAggregate` |
-| `LoopAttemptsRepo` | Durable review-attempt history | `LoopAttemptsRepo` |
-| `LoopChecksRepo` | Persisted `loop-check` runs with exit code, worktree state, and report path | `LoopCheckRow`, `LoopChecksRepo` |
-| `SessionSandboxPreferencesRepo` | Desired/applied per-session host-sandbox preference (stored as `tui_preferences` JSON keys) | `SessionSandboxPreferencesRepo` |
-| `SessionAutoApproveRepo` | Per-session auto-approve state (stored as TTL-scoped `tui_preferences` JSON keys) | `SessionAutoApproveRepo` |
-
-Each repository is project-scoped via `projectId` parameter.
+All data access goes through the typed repository interfaces created via factory functions listed in [Repositories](modules.md#repositories).
 
 ### Configuration
 
@@ -248,11 +235,11 @@ The plugin follows this initialization sequence within `createForgeCore()`:
 3. **Pending Teardown Registry** - Track worktree teardown contexts
 4. **Workspace Adapter** - Register the forge workspace adapter
 5. **Database** - Initialize SQLite storage (`initializeDatabase()`)
-6. **Repositories** - Create typed repos (loops, plans, reviewFindings, sectionPlans, loopSessionUsage, transitions, planAmendments, attempts, loopChecks, sessionSandboxPreferences, sessionAutoApprove)
+6. **Repositories** - Create typed repos (loops, plans, reviewFindings, sectionPlans, loopSessionUsage, transitions, planAmendments, attempts, loopChecks, sessionSandboxPreferences, sessionAutoApprove, teamBoard)
 7. **Loop Event Handler** - Connect loop runtime to events and state management
-8. **Session Sandbox Controller** - Start the host-session sandboxes and reconcile per-session preferences
-9. **Tools and Agents** - Register all tools (`createTools()`) and agents (`buildAgents()`)
-10. **Hooks** - Final registration of all hook points
+8. **Agent Config** - Build agents (`buildAgents()`) and the config handler (`createForgeAgentConfig()`)
+9. **Session Sandbox Controller** - Start the host-session sandboxes and reconcile per-session preferences
+10. **Tools and Hooks** - Create tools (`createTools()`) and hook handlers in `createForgeCore()`; V2 registration happens in `setupForgeV2()`
 
 ### No boot-time loop recovery
 
