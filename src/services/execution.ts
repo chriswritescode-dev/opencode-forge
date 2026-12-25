@@ -9,12 +9,11 @@ import type { createLoopEventHandler } from '../hooks'
 import type { SandboxManager } from '../sandbox/manager'
 import { extractPlanExecutionMetadata, createPlanExecutionSession } from '../utils/plan-execution'
 import { parseModelString } from '../utils/model-fallback'
-import { auditorModelChoiceAt, buildAuditorModelChain, usageRoleForPhase, standbyPhaseFor, normalizeAgentName, resolveLoopExecutionAgent, resolveLoopPostActionAgent } from '../utils/loop-helpers'
-import { createUsageCapture } from '../loop/runtime-usage'
+import { auditorModelChoiceAt, buildAuditorModelChain, normalizeAgentName, resolveLoopExecutionAgent, resolveLoopAuditorAgent, resolveLoopPostActionAgent } from '../utils/loop-helpers'
 import { classifyProviderLimit, extractErrorSignal } from '../loop/provider-limit'
 
-import { formatLoopSessionTitle, formatPlanSessionTitle } from '../utils/session-titles'
-import { buildLoopPermissionRuleset, buildPermissionRulesetForPhase, resolveLoopPermissionOptions, type LoopStatus } from '../constants/loop'
+import { formatAuditSessionTitle, formatLoopSessionTitle, formatPlanSessionTitle } from '../utils/session-titles'
+import { buildAuditSessionPermissionRuleset, buildPermissionRulesetForPhase, resolveLoopPermissionOptions, type LoopStatus } from '../constants/loop'
 import { resolveLoopPermissionOptionsForWorkspace } from '../utils/loop-permission-options'
 import { findPartialMatch } from '../utils/partial-match'
 import { isSandboxEnabled } from '../sandbox/context'
@@ -104,6 +103,7 @@ export interface AttachLoopInput {
   executionVariant?: string
   auditorVariant?: string
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -167,6 +167,7 @@ export interface StartLoopCommand {
   executionVariant?: string
   auditorVariant?: string
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -200,6 +201,7 @@ export interface BuildStartLoopCommandInput {
   executionVariant?: string
   auditorVariant?: string
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   executionAgent?: string
   auditorAgent?: string
   postActionAgent?: string
@@ -225,6 +227,7 @@ export function buildStartLoopCommand(input: BuildStartLoopCommandInput): StartL
     executionVariant: input.executionVariant,
     auditorVariant: input.auditorVariant,
     auditorFallbackModels: input.auditorFallbackModels,
+    executionFallbackModels: input.executionFallbackModels,
     executionAgent: input.executionAgent,
     auditorAgent: input.auditorAgent,
     postActionAgent: input.postActionAgent,
@@ -246,6 +249,7 @@ export interface RestartLoopCommand {
   auditorModel?: string
   auditorVariant?: string
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   executionModel?: string
   executionVariant?: string
   executionAgent?: string
@@ -261,6 +265,7 @@ export interface CancelLoopCommand {
   type: 'loop.cancel'
   selector?: LoopSelector
   cleanupWorktree?: boolean
+  idempotent?: boolean
 }
 
 export interface GetLoopStatusCommand {
@@ -354,6 +359,8 @@ export interface LoopCancelledResult {
   worktreeRemoved: boolean
   worktree: boolean
   worktreeBranch?: string
+  status: LoopStatus
+  changed: boolean
 }
 
 export interface LoopStatusView {
@@ -628,6 +635,7 @@ export async function attachLoopToSession(
     executionVariant,
     auditorVariant,
     auditorFallbackModels,
+    executionFallbackModels,
     executionAgent,
     auditorAgent,
     postActionAgent,
@@ -644,8 +652,6 @@ export async function attachLoopToSession(
     abortSourceSessionOnSuccess,
     onStarted,
   } = input
-
-  const loopModel = parseModelString(executionModel)
 
   const existing = deps.loopsRepo.get(ctx.projectId, loopName)
   if (existing) {
@@ -684,9 +690,8 @@ export async function attachLoopToSession(
           deps.logger.log(`attachLoopToSession: loop ${loopName} was cancelled or restarted before its first prompt was built; skipping prompt and watchdog`)
           return
         }
-        const promptText = totalSections > 0
-          ? deps.loop.service.buildSectionInitialPrompt(updatedState)
-          : deps.loop.service.buildPlanInitialPrompt(planText)
+        const auditorChoice = auditorModelChoiceAt(buildAuditorModelChain(deps.config, updatedState), 0)
+        const promptText = deps.loop.service.buildLeadPrompt(updatedState)
         const sessionDir = worktreeDir
         const promptParts = [{ type: 'text' as const, text: promptText }]
         const promptResult = await sendLoopPrompt({
@@ -695,7 +700,7 @@ export async function attachLoopToSession(
           sessionId,
           agent: executionAgentName,
           logger: deps.logger,
-          primaryModel: loopModel,
+          primaryModel: auditorChoice.model,
           useInFlightGuard: false,
           performPrompt: async (model) => {
             markPromptSent(ctx.projectId, loopName, sessionId, deps.logger)
@@ -709,7 +714,7 @@ export async function attachLoopToSession(
               }
               if (workspaceId) promptParams.workspace = workspaceId
               if (model) promptParams.model = model
-              if (model && executionVariant) promptParams.variant = executionVariant
+              if (model && auditorChoice.variant) promptParams.variant = auditorChoice.variant
               await deps.client.session.promptAsync(promptParams)
               return {}
             } catch (err) {
@@ -725,13 +730,16 @@ export async function attachLoopToSession(
           }
           const limitReason = classifyProviderLimit(extractErrorSignal(promptResult.result.error))
           if (limitReason) {
-            deps.logger.error('attachLoopToSession: initial prompt hit provider limit, terminating loop', promptResult.result.error)
-            await deps.loop.terminate(loopName, { kind: 'provider_limit', message: limitReason })
+            if (await deps.loop.handleAuditorProviderLimit(loopName, limitReason)) {
+              deps.logger.log('attachLoopToSession: initial prompt hit provider limit, fallback model prompted')
+            } else {
+              deps.logger.error('attachLoopToSession: initial prompt hit provider limit and no fallback was prompted; leaving recovery to the watchdog', promptResult.result.error)
+            }
+          } else {
+            deps.logger.error('attachLoopToSession: failed to send prompt', promptResult.result.error)
+            await deps.loop.terminate(loopName, { kind: 'first_prompt_failed', message: errorMessage(promptResult.result.error) })
             return
           }
-          deps.logger.error('attachLoopToSession: failed to send prompt', promptResult.result.error)
-          await deps.loop.terminate(loopName, { kind: 'first_prompt_failed', message: errorMessage(promptResult.result.error) })
-          return
         }
       } catch (err) {
         deps.logger.error('attachLoopToSession: unexpected error while sending the first prompt', err)
@@ -804,6 +812,7 @@ export async function attachLoopToSession(
       executionVariant,
       auditorVariant,
       auditorFallbackModels: auditorFallbackModels !== undefined ? [...auditorFallbackModels] : undefined,
+      executionFallbackModels: executionFallbackModels !== undefined ? [...executionFallbackModels] : undefined,
       executionAgent,
       auditorAgent,
       postActionAgent,
@@ -1275,7 +1284,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       const sandboxEnabled = isSandboxEnabled(deps.config, deps.sandboxManager) && command.sandbox?.enabled !== false
       sandboxEnabledForLoop = sandboxEnabled
 
-      const permissionRuleset = buildLoopPermissionRuleset(resolveLoopPermissionOptions(deps.config))
+      const permissionRuleset = buildPermissionRulesetForPhase('coding', resolveLoopPermissionOptions(deps.config))
 
       const createResult = await createLoopSessionWithWorkspace({
         client: deps.client,
@@ -1336,6 +1345,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         executionVariant: resolvedExecutionVariant,
         auditorVariant: resolvedAuditorVariant,
         auditorFallbackModels: command.auditorFallbackModels !== undefined ? [...command.auditorFallbackModels] : undefined,
+        executionFallbackModels: command.executionFallbackModels !== undefined ? [...command.executionFallbackModels] : undefined,
         executionAgent: resolvedExecutionAgent,
         auditorAgent: resolvedAuditorAgent,
         postActionAgent: resolvedPostActionAgent,
@@ -1547,6 +1557,30 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         return fail('conflict', 409, 'Multiple active loops. Specify a name.', undefined, active.map(s => s.loopName))
       }
       state = active[0]
+    } else if (command.selector.kind === 'exact') {
+      const name = command.selector.name
+      const found = deps.loop.inspect(name)
+      if (!found) {
+        return fail('not_found', 404, `No loop named "${name}".`)
+      }
+      state = found
+      if (!state.active && state.status !== 'paused') {
+        if (command.idempotent) {
+          return ok({
+            operation: 'loop.cancel',
+            loopName: state.loopName,
+            sessionId: state.sessionId,
+            iteration: state.iteration,
+            worktreeDir: state.worktreeDir,
+            worktreeRemoved: false,
+            worktree: !!state.worktree,
+            worktreeBranch: state.worktreeBranch,
+            status: state.status,
+            changed: false,
+          })
+        }
+        return fail('conflict', 409, `Loop "${state.loopName}" has already completed.`)
+      }
     } else {
       const name = command.selector.name
       const { match, candidates } = deps.loop.findMatchByName(name)
@@ -1568,6 +1602,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
     }
 
     await deps.loop.cancel(state.loopName)
+    const finalStatus = deps.loop.inspect(state.loopName)?.status ?? 'cancelled'
     deps.logger.log(`loop-cancel: cancelled loop=${state.loopName} for session=${state.sessionId} at iteration ${state.iteration}`)
 
     let worktreeRemoved = false
@@ -1591,6 +1626,8 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       worktreeRemoved,
       worktree: !!state.worktree,
       worktreeBranch: state.worktreeBranch,
+      status: finalStatus,
+      changed: finalStatus === 'cancelled',
     })
   }
   
@@ -1700,8 +1737,8 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
     type RestartOutcome =
       | { ok: true; newSessionId: string; previousSessionId: string; sandbox: boolean; bindFailed: boolean }
       | { ok: false; error: string }
-      | { ok: false; error: string; providerLimitMessage: string }
 
+    let restartLimitReason: string | null = null
     let restartStartToken: string | undefined = markStartInFlight(ctx.projectId, stoppedState.loopName)
     const outcome = await deps.loopHandler.runExclusive<RestartOutcome>(stoppedState.loopName, async () => {
       const latestState = deps.loop.service.getActiveState(stoppedState.loopName)
@@ -1771,6 +1808,9 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       if (command.executionVariant !== undefined) {
         stoppedState.executionVariant = overrideExecutionVariant
       }
+      if (command.executionFallbackModels !== undefined) {
+        stoppedState.executionFallbackModels = [...command.executionFallbackModels]
+      }
 
       const overrideExecutionAgent = normalizeAgentName(command.executionAgent)
       if (command.executionAgent !== undefined) {
@@ -1795,30 +1835,6 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         stoppedState.postActionVariant = undefined
       }
 
-      if (stoppedState.standbySessionId && stoppedState.standbySessionId !== previousSessionId) {
-        const standbyPhase = standbyPhaseFor(stoppedState.phase)
-        const standbyUsage = createUsageCapture({
-          client: deps.client,
-          logger: deps.logger,
-          getConfig: () => deps.config,
-          projectId: ctx.projectId,
-          loopSessionUsageRepo: deps.loopSessionUsageRepo,
-        })
-        await standbyUsage.captureLoopSessionUsage({
-          loopName: stoppedState.loopName,
-          sessionId: stoppedState.standbySessionId,
-          directory: stoppedState.worktreeDir,
-          role: usageRoleForPhase(standbyPhase),
-          fallbackModel: standbyUsage.getFallbackModelForSession(stoppedState, standbyPhase),
-        })
-        await deleteSessionBestEffort(
-          deps.client,
-          { sessionID: stoppedState.standbySessionId, directory: stoppedState.worktreeDir },
-          deps.logger,
-          `loop-restart: failed to delete standby session ${stoppedState.standbySessionId}`,
-        )
-      }
-
       deps.loop.service.discardPendingHandoff(stoppedState.loopName)
 
       if (stoppedState.phase === 'post_action' && !resolvePostActionConfig(deps.config).enabled) {
@@ -1837,7 +1853,6 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       }
 
       const permissionOptions = await resolveLoopPermissionOptionsForWorkspace(deps.client, deps.config, stoppedState.workspaceId)
-      const permissionRuleset = buildPermissionRulesetForPhase(stoppedState.phase, permissionOptions)
 
       stoppedState.iteration = 1
 
@@ -1873,29 +1888,6 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         }
       }
 
-      const createResult = await createLoopSessionWithWorkspace({
-        client: deps.client,
-        title: formatLoopSessionTitle(stoppedState.loopName, {
-          iteration: stoppedState.iteration ?? 0,
-          currentSectionIndex: stoppedState.currentSectionIndex ?? 0,
-          totalSections: stoppedState.totalSections ?? 0,
-        }),
-        directory: stoppedState.worktreeDir,
-        permission: permissionRuleset,
-        workspaceId: stoppedState.workspaceId,
-        loopName: stoppedState.loopName,
-        logPrefix: 'loop-restart',
-        logger: deps.logger,
-      })
-
-      if (!createResult) return { ok: false, error: 'Failed to create new session for restart.' }
-
-      const newSessionId = createResult.sessionId
-      if (createResult.bindFailed) {
-        stoppedState.workspaceId = undefined
-        bindFailed = true
-      }
-
       if (!stoppedState.totalSections) {
         const planText = stoppedState.prompt ?? ''
         const decomposition = applyPlanDecomposition({
@@ -1914,8 +1906,43 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         }
       }
 
+      const resumePoint = stoppedState.phase === 'post_action'
+        ? null
+        : deps.loop.service.resolveResumePoint(stoppedState)
+      const restartPhase = stoppedState.phase === 'post_action' ? 'post_action' as const : resumePoint!.phase
+      const restartSectionIndex = resumePoint ? resumePoint.sectionIndex : stoppedState.currentSectionIndex
+
+      const permissionRuleset = restartPhase === 'auditing'
+        ? buildAuditSessionPermissionRuleset(permissionOptions)
+        : buildPermissionRulesetForPhase(restartPhase, permissionOptions)
+      const sessionTitle = restartPhase === 'auditing'
+        ? formatAuditSessionTitle(stoppedState.loopName, stoppedState.iteration ?? 0)
+        : formatLoopSessionTitle(stoppedState.loopName, {
+            iteration: stoppedState.iteration ?? 0,
+            currentSectionIndex: restartSectionIndex,
+            totalSections: stoppedState.totalSections ?? 0,
+          })
+
+      const createResult = await createLoopSessionWithWorkspace({
+        client: deps.client,
+        title: sessionTitle,
+        directory: stoppedState.worktreeDir,
+        permission: permissionRuleset,
+        workspaceId: stoppedState.workspaceId,
+        loopName: stoppedState.loopName,
+        logPrefix: 'loop-restart',
+        logger: deps.logger,
+      })
+
+      if (!createResult) return { ok: false, error: 'Failed to create new session for restart.' }
+
+      const newSessionId = createResult.sessionId
+      if (createResult.bindFailed) {
+        stoppedState.workspaceId = undefined
+        bindFailed = true
+      }
+
       const effectiveSessionId = newSessionId
-      const restartPhase = stoppedState.phase === 'post_action' ? 'post_action' as const : 'coding' as const
 
       const newState: import('../loop/state').LoopState = {
         active: true,
@@ -1942,6 +1969,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         executionVariant: stoppedState.executionVariant,
         auditorVariant: stoppedState.auditorVariant,
         auditorFallbackModels: stoppedState.auditorFallbackModels,
+        executionFallbackModels: stoppedState.executionFallbackModels,
         executionAgent: stoppedState.executionAgent,
         auditorAgent: stoppedState.auditorAgent,
         postActionAgent: stoppedState.postActionAgent,
@@ -1949,44 +1977,38 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         postActionVariant: stoppedState.postActionVariant,
         workspaceId: stoppedState.workspaceId,
         hostSessionId: stoppedState.hostSessionId,
-        currentSectionIndex: stoppedState.currentSectionIndex,
+        currentSectionIndex: restartSectionIndex,
         totalSections: stoppedState.totalSections,
       }
       let promptText: string
       let postActionCfg: ResolvedPostActionConfig | undefined
 
-      if (stoppedState.phase === 'post_action') {
+      if (restartPhase === 'post_action') {
         postActionCfg = resolvePostActionConfig(deps.config, newState)
         promptText = deps.loop.service.buildPostActionPrompt(newState, { skill: postActionCfg.skill, prompt: postActionCfg.prompt })
-      } else if (stoppedState.totalSections > 0) {
-        const outstandingBugs = deps.loop.service.getOutstandingFindings(stoppedState.loopName, 'bug')
-        if (deps.loop.service.getBlockingBugFindings(stoppedState).length > 0) {
-          promptText = deps.loop.service.buildSectionContinuationPrompt(newState, undefined, outstandingBugs)
-        } else {
-          promptText = deps.loop.service.buildSectionInitialPrompt(newState)
-        }
+      } else if (restartPhase === 'auditing') {
+        promptText = deps.loop.service.buildReviewPrompt(newState)
       } else {
-        promptText = deps.loop.service.buildPlanInitialPrompt(stoppedState.prompt ?? '')
+        promptText = deps.loop.service.buildLeadPrompt(
+          newState,
+          'This loop was restarted. Work from the previous session may already be in the worktree: check `git status` and `git diff` before briefing anyone.',
+        )
       }
 
       const restartAuditorState = {
         ...stoppedState,
         auditorModel: normalizeModelString(stoppedState.auditorModel ?? deps.config.auditorModel),
-        modelFailed: false,
         auditorFallbackIndex: 0,
         auditorFallbackModels: stoppedState.auditorFallbackModels,
       }
       const restartAuditorChoice = auditorModelChoiceAt(buildAuditorModelChain(deps.config, restartAuditorState), 0)
       const restartAuditorModel = restartAuditorChoice.model
-      const loopModel = stoppedState.phase === 'post_action' && postActionCfg?.model
-        ? parseModelString(postActionCfg.model)
-        : stoppedState.phase === 'post_action'
-          ? restartAuditorModel
-          : parseModelString(stoppedState.executionModel) ?? parseModelString(deps.config.executionModel)
-      const loopFallbackModel = stoppedState.phase === 'post_action' && postActionCfg?.model
+      const loopModel = restartPhase === 'post_action'
+        ? (postActionCfg?.model ? parseModelString(postActionCfg.model) ?? restartAuditorModel : restartAuditorModel)
+        : restartAuditorModel
+      const loopFallbackModel = restartPhase === 'post_action' && postActionCfg?.model
         ? restartAuditorModel
         : undefined
-
 
       deps.loopsRepo.restart(ctx.projectId, stoppedState.loopName, {
         sessionId: newState.sessionId,
@@ -1999,6 +2021,7 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         auditorModel: restartAuditorState.auditorModel ?? null,
         auditorVariant: command.auditorVariant === undefined ? undefined : overrideAuditorVariant ?? null,
         auditorFallbackModels: command.auditorFallbackModels === undefined ? undefined : [...command.auditorFallbackModels],
+        executionFallbackModels: command.executionFallbackModels === undefined ? undefined : [...command.executionFallbackModels],
         executionModel: overrideExecutionModel,
         executionVariant: command.executionVariant === undefined ? undefined : overrideExecutionVariant ?? null,
         executionAgent: command.executionAgent === undefined ? undefined : overrideExecutionAgent ?? null,
@@ -2018,6 +2041,13 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       deps.loop.service.registerLoopSession(effectiveSessionId, stoppedState.loopName)
       deps.loop.registerSessionReverseIndex(effectiveSessionId, stoppedState.loopName)
 
+      if (restartPhase !== 'post_action') {
+        const sectionRow = deps.sectionPlansRepo?.get(ctx.projectId, stoppedState.loopName, restartSectionIndex)
+        if (sectionRow?.status === 'pending') {
+          deps.loop.service.startSection(stoppedState.loopName, restartSectionIndex)
+        }
+      }
+
       const restartPhaseChanged = restartPhase !== stoppedState.phase
       if (restartPhaseChanged) {
         deps.loop.service.recordTransition(stoppedState.loopName, {
@@ -2030,15 +2060,17 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         })
       }
 
-      const restartAgent = stoppedState.phase === 'post_action'
+      const restartAgent = restartPhase === 'post_action'
         ? resolveLoopPostActionAgent(deps.config, newState)
-        : resolveLoopExecutionAgent(deps.config, newState)
+        : restartPhase === 'auditing'
+          ? resolveLoopAuditorAgent(deps.config, newState)
+          : resolveLoopExecutionAgent(deps.config, newState)
 
       const performRestartPrompt = async (model?: { providerID: string; modelID: string }): Promise<{ error?: unknown }> => {
         markPromptSent(ctx.projectId, stoppedState.loopName, effectiveSessionId, deps.logger)
-        const variant = stoppedState.phase === 'post_action'
+        const variant = restartPhase === 'post_action'
           ? (postActionCfg?.model && model === loopModel ? postActionCfg.variant : restartAuditorChoice.variant)
-          : stoppedState.executionVariant
+          : restartAuditorChoice.variant
         try {
           const promptParams: SessionPromptAsyncParams = {
             sessionID: effectiveSessionId,
@@ -2080,19 +2112,10 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
         await new Promise((resolve) => setTimeout(resolve, backoffMs))
       }
 
-      if (promptResult.error) {
-        const limitReason = classifyProviderLimit(extractErrorSignal(promptResult.error))
-        if (limitReason) {
-          deps.logger.error(`loop-restart: provider limit detected for ${stoppedState.loopName}: ${limitReason}, terminating`)
-          clearPromptPending(ctx.projectId, stoppedState.loopName, deps.logger)
-          deps.loop.unregisterSessionReverseIndex(effectiveSessionId)
-          return {
-            ok: false as const,
-            error: `Provider limit on restart prompt: ${limitReason}`,
-            providerLimitMessage: limitReason,
-          }
-        }
+      if (promptResult.error) restartLimitReason = classifyProviderLimit(extractErrorSignal(promptResult.error))
+      if (restartLimitReason) clearPromptPending(ctx.projectId, stoppedState.loopName, deps.logger)
 
+      if (promptResult.error && !restartLimitReason) {
         const isConcurrent = promptResult.error instanceof ConcurrentPromptError
         if (!isConcurrent) {
           clearPromptPending(ctx.projectId, stoppedState.loopName, deps.logger)
@@ -2165,11 +2188,6 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       }
 
       return { ok: true, newSessionId: effectiveSessionId, previousSessionId, sandbox: restartSandbox, bindFailed }
-    }).then(async (result) => {
-      if (!result.ok && 'providerLimitMessage' in result) {
-        await deps.loop.terminate(stoppedState.loopName, { kind: 'provider_limit', message: result.providerLimitMessage })
-      }
-      return result
     }).finally(() => {
       if (restartStartToken) clearStartInFlight(ctx.projectId, stoppedState.loopName, restartStartToken)
     })
@@ -2202,14 +2220,11 @@ export function createForgeExecutionService(deps: ForgeExecutionServiceDeps): Fo
       })
     }
 
-    if (!outcome.ok && 'providerLimitMessage' in outcome) {
-      if (restartSandbox && deps.sandboxManager) {
-        await deps.sandboxManager.stop(stoppedState.loopName).catch(() => {})
-      }
-      return fail('internal_error', 500, outcome.error)
-    }
-
     if (!outcome.ok) return fail('internal_error', 500, outcome.error)
+
+    if (restartLimitReason && !(await deps.loop.handleAuditorProviderLimit(stoppedState.loopName, restartLimitReason))) {
+      deps.logger.error(`loop-restart: restart prompt for ${stoppedState.loopName} hit a provider limit (${restartLimitReason}) and no fallback was prompted; leaving recovery to the watchdog`)
+    }
 
     return restartSucceeded(outcome.newSessionId, outcome.previousSessionId, outcome.bindFailed)
   }

@@ -435,17 +435,6 @@ describe('LoopsRepo', () => {
     })
   })
 
-  describe('setModelFailed', () => {
-    test('should set model_failed flag', () => {
-      repo.insert(testRow, testLarge)
-      
-      repo.setModelFailed(testRow.projectId, testRow.loopName, true)
-      
-      const retrieved = repo.get(testRow.projectId, testRow.loopName)
-      expect(retrieved!.modelFailed).toBe(true)
-    })
-  })
-
   describe('auditorFallbackIndex', () => {
     test('a freshly inserted row reads back auditorFallbackIndex === 0', () => {
       repo.insert(testRow, testLarge)
@@ -537,6 +526,98 @@ describe('LoopsRepo', () => {
       const changed = repo.resetAuditorFallbackIndex(testRow.projectId, testRow.loopName)
       expect(changed).toBe(false)
       expect(repo.get(testRow.projectId, testRow.loopName)!.auditorFallbackIndex).toBe(1)
+    })
+  })
+
+  describe('executionFallbackIndex and executionFallbackModels', () => {
+    const restartOpts = (overrides: Partial<Parameters<typeof repo.restart>[2]> = {}) => ({
+      sessionId: 'restart-session',
+      phase: 'coding' as const,
+      iteration: 0,
+      auditCount: 0,
+      sandbox: false,
+      sandboxContainer: null,
+      workspaceId: null,
+      auditorModel: null,
+      currentSectionIndex: 0,
+      totalSections: 0,
+      startedAt: Date.now(),
+      startOwner: 'test-owner',
+      ...overrides,
+    })
+
+    test('a freshly inserted row defaults to index 0 and no execution fallback models', () => {
+      repo.insert(testRow, testLarge)
+      const retrieved = repo.get(testRow.projectId, testRow.loopName)!
+      expect(retrieved.executionFallbackIndex).toBe(0)
+      expect(retrieved.executionFallbackModels).toBeNull()
+    })
+
+    test('round-trips execution fallback models and index through storage and state mapping', () => {
+      const models = ['prov/a', { model: 'prov/b', variant: 'high' }]
+      repo.insert({ ...testRow, executionFallbackModels: models, executionFallbackIndex: 2 }, testLarge)
+
+      const retrieved = repo.get(testRow.projectId, testRow.loopName)!
+      expect(retrieved.executionFallbackModels).toEqual(models)
+      expect(retrieved.executionFallbackIndex).toBe(2)
+
+      const state = loopRowToState(retrieved, null)
+      expect(state.executionFallbackModels).toEqual(models)
+      expect(state.executionFallbackIndex).toBe(2)
+      const mapped = loopStateToRow(state, retrieved.projectId)
+      expect(mapped.executionFallbackModels).toEqual(models)
+      expect(mapped.executionFallbackIndex).toBe(2)
+    })
+
+    test('advance persists via CAS and a second stale call returns null', () => {
+      repo.insert(testRow, testLarge)
+
+      const first = repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 0, 1)
+      expect(first).toBe(1)
+      expect(repo.get(testRow.projectId, testRow.loopName)!.executionFallbackIndex).toBe(1)
+
+      const second = repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 0, 2)
+      expect(second).toBeNull()
+      expect(repo.get(testRow.projectId, testRow.loopName)!.executionFallbackIndex).toBe(1)
+
+      const third = repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 1, 2)
+      expect(third).toBe(2)
+    })
+
+    test('advance can wrap back to 0', () => {
+      repo.insert({ ...testRow, executionFallbackIndex: 2 }, testLarge)
+
+      const wrapped = repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 2, 0)
+      expect(wrapped).toBe(0)
+      expect(repo.get(testRow.projectId, testRow.loopName)!.executionFallbackIndex).toBe(0)
+    })
+
+    test('reset returns the index to 0 and reports a change', () => {
+      repo.insert(testRow, testLarge)
+      repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 0, 1)
+
+      const changed = repo.resetExecutionFallbackIndex(testRow.projectId, testRow.loopName)
+      expect(changed).toBe(true)
+      expect(repo.get(testRow.projectId, testRow.loopName)!.executionFallbackIndex).toBe(0)
+
+      expect(repo.resetExecutionFallbackIndex(testRow.projectId, testRow.loopName)).toBe(false)
+    })
+
+    test('restart resets the execution fallback index, preserves models when omitted, and overrides when supplied', () => {
+      const models = ['prov/a', { model: 'prov/b', variant: 'high' }]
+      repo.insert({ ...testRow, executionFallbackModels: models, executionFallbackIndex: 1 }, testLarge)
+
+      repo.restart(testRow.projectId, testRow.loopName, restartOpts())
+      let retrieved = repo.get(testRow.projectId, testRow.loopName)!
+      expect(retrieved.executionFallbackIndex).toBe(0)
+      expect(retrieved.executionFallbackModels).toEqual(models)
+
+      repo.advanceExecutionFallbackIndex(testRow.projectId, testRow.loopName, 0, 1)
+      const overridden = ['prov/new-fb']
+      repo.restart(testRow.projectId, testRow.loopName, restartOpts({ executionFallbackModels: overridden }))
+      retrieved = repo.get(testRow.projectId, testRow.loopName)!
+      expect(retrieved.executionFallbackIndex).toBe(0)
+      expect(retrieved.executionFallbackModels).toEqual(overridden)
     })
   })
 
@@ -1042,7 +1123,8 @@ describe('LoopsRepo', () => {
     const coderPayload = (summary: string) => ({
       changes: [{ summary, reason: 'because the plan said so' }],
       deviations: [],
-      verification: [{ command: 'pnpm test', cwd: 'repo', outcome: 'pass' as const, changedAfter: false }],
+      verification: [{ command: 'pnpm test', cwd: 'repo', outcome: 'pass' as const }],
+      followUps: [],
     })
 
     const handoffInput = (
@@ -1151,6 +1233,40 @@ describe('LoopsRepo', () => {
 
       expect(repo.getPendingHandoff(testRow.projectId, testRow.loopName)).toBeNull()
       expect(repo.listHandoffs(testRow.projectId, testRow.loopName)).toEqual([])
+    })
+
+    test('parses legacy stored payloads with changedAfter and summary, stripping unknown keys', () => {
+      repo.insert(testRow, testLarge)
+      db.prepare(`
+        INSERT INTO loop_handoffs (
+          project_id, loop_name, session_id, role, phase, section_index, iteration, payload, status, created_at, resolved_at
+        ) VALUES (?, ?, ?, 'coder', 'coding', 0, 1, ?, 'pending', ?, NULL)
+      `).run(testRow.projectId, testRow.loopName, 'legacy-coder', JSON.stringify({
+        changes: [{ summary: 'old change', reason: 'old reason' }],
+        deviations: [],
+        verification: [{ command: 'pnpm test', cwd: 'repo', outcome: 'pass', changedAfter: false }],
+      }), Date.now())
+      db.prepare("UPDATE loop_handoffs SET status = 'applied', resolved_at = ? WHERE project_id = ? AND loop_name = ?").run(Date.now(), testRow.projectId, testRow.loopName)
+      db.prepare(`
+        INSERT INTO loop_handoffs (
+          project_id, loop_name, session_id, role, phase, section_index, iteration, payload, status, created_at, resolved_at
+        ) VALUES (?, ?, ?, 'auditor', 'auditing', 0, 1, ?, 'pending', ?, NULL)
+      `).run(testRow.projectId, testRow.loopName, 'legacy-auditor', JSON.stringify({
+        summary: { done: ['old done'], deviations: [], followUps: [] },
+        notes: 'old notes',
+      }), Date.now() + 1)
+
+      const records = repo.listHandoffs(testRow.projectId, testRow.loopName)
+      expect(records).toHaveLength(2)
+      const coder = records.find((record) => record.role === 'coder')
+      const auditor = records.find((record) => record.role === 'auditor')
+      if (coder?.role !== 'coder' || auditor?.role !== 'auditor') throw new Error('expected coder and auditor records')
+      expect(coder.payload.changes[0].summary).toBe('old change')
+      expect(coder.payload.followUps).toEqual([])
+      expect(coder.payload.verification[0]).toEqual({ command: 'pnpm test', cwd: 'repo', outcome: 'pass' })
+      expect(coder.payload.verification[0]).not.toHaveProperty('changedAfter')
+      expect(auditor.payload).toEqual({ notes: 'old notes' })
+      expect(auditor.payload).not.toHaveProperty('summary')
     })
   })
 })

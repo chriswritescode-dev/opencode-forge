@@ -1,8 +1,6 @@
 import { z } from 'zod'
 import type { SessionStatus } from '../client/port'
 import type { LoopService, LoopState, TerminationReason } from '../loop'
-import { classifyProviderLimit } from '../loop/provider-limit'
-import { isAuditorPhase } from '../utils/loop-helpers'
 import type { Logger } from '../types'
 import type { ForgeClient } from '../client/port'
 import type { ActiveToolCall, PendingBackgroundWork } from '../loop/idle-gate'
@@ -86,7 +84,7 @@ export function createLoopWatchdog(input: {
   nudge(loopName: string, state: LoopState, context: LoopWatchdogRecoveryContext): Promise<void>
   nudgeBackground(loopName: string, state: LoopState, context: LoopWatchdogRecoveryContext): Promise<void>
   terminate(loopName: string, state: LoopState, reason: TerminationReason): Promise<void>
-  handleAuditorProviderLimit?: (loopName: string, limitReason: string) => Promise<boolean>
+  isProviderWaitPending?: (loopName: string) => boolean
   resolveSessionLoopName?: (sessionId: string) => Promise<string | null>
   isPromptQueued?: (sessionId: string) => boolean
   getPendingBackgroundWork?: (sessionId: string) => PendingBackgroundWork | null
@@ -107,16 +105,51 @@ export function createLoopWatchdog(input: {
     error?: string
     at: number
   }>()
+  const lastBusySessions = new Map<string, string[]>()
+  const knownSessionsByLoop = new Map<string, Set<string>>()
+  const lastStallAt = new Map<string, number>()
 
   const maxStalls = input.loopService.getMaxConsecutiveStalls()
   const statusRetryAttempts = input.statusRetryAttempts ?? 3
   const statusRetryBackoffMs = input.statusRetryBackoffMs ?? 250
+
+  function trackSession(loopName: string, sessionId: string): void {
+    let sessions = knownSessionsByLoop.get(loopName)
+    if (!sessions) {
+      sessions = new Set()
+      knownSessionsByLoop.set(loopName, sessions)
+    }
+    sessions.add(sessionId)
+  }
+
+  function latestContentAtForLoop(loopName: string): number {
+    const sessions = knownSessionsByLoop.get(loopName)
+    if (!sessions) return 0
+    let latest = 0
+    for (const sessionId of sessions) {
+      const at = lastContentBySession.get(sessionId)
+      if (at !== undefined && at > latest) latest = at
+    }
+    return latest
+  }
+
+  function resetStallsForContentProgress(loopName: string): void {
+    const count = consecutiveStalls.get(loopName) ?? 0
+    if (count === 0) return
+    const stallAt = lastStallAt.get(loopName)
+    if (stallAt === undefined) return
+    if (latestContentAtForLoop(loopName) > stallAt) {
+      consecutiveStalls.set(loopName, 0)
+      input.logger.debug(`Loop watchdog: content progress for ${loopName} since the last stall, resetting stall counter`)
+    }
+  }
 
   function resetActivity(loopName: string, source: string): void {
     lastActivityTime.set(loopName, Date.now())
     consecutiveStalls.set(loopName, 0)
     busySince.delete(loopName)
     stallDetails.delete(loopName)
+    lastStallAt.delete(loopName)
     input.logger.debug(`Loop watchdog: activity for ${loopName} from ${source}, resetting timer`)
   }
 
@@ -141,6 +174,7 @@ export function createLoopWatchdog(input: {
     state: LoopState,
     contextWithoutCount: { reason: LoopWatchdogStallReason; status?: string; error?: unknown; elapsedMs: number },
   ): Promise<void> {
+    resetStallsForContentProgress(loopName)
     const stallCount = (consecutiveStalls.get(loopName) ?? 0) + 1
     consecutiveStalls.set(loopName, stallCount)
     lastActivityTime.set(loopName, Date.now())
@@ -151,11 +185,13 @@ export function createLoopWatchdog(input: {
         ? undefined
         : formatError(contextWithoutCount.error)
 
+    const stalledAt = Date.now()
+    lastStallAt.set(loopName, stalledAt)
     stallDetails.set(loopName, {
       reason: contextWithoutCount.reason,
       status: contextWithoutCount.status,
       error: formattedError,
-      at: Date.now(),
+      at: stalledAt,
     })
 
     if (maxStalls > 0 && stallCount >= maxStalls) {
@@ -218,12 +254,39 @@ export function createLoopWatchdog(input: {
           stop(loopName)
           return
         }
+        trackSession(loopName, state.sessionId)
+        resetStallsForContentProgress(loopName)
 
         const statusResult = await getStatusWithRetry(state.worktreeDir, statusRetryAttempts, statusRetryBackoffMs)
 
         if (!statusResult.ok) {
           if (!stallReady) return
-          input.logger.error(`Loop watchdog: failed to check session status after retries for ${loopName}, treating as stall`, statusResult.cause)
+          input.logger.error(`Loop watchdog: failed to check session status after retries for ${loopName}`, statusResult.cause)
+          if (input.isProviderWaitPending?.(loopName)) {
+            input.logger.debug(`Loop watchdog: status check failed for ${loopName} while a provider wait is pending, not counting a stall`)
+            return
+          }
+          const busyTimeout = input.loopService.getBusyStallTimeoutMs()
+          if (busyTimeout <= 0) return
+          const knownSessions = new Set<string>([state.sessionId, ...(lastBusySessions.get(loopName) ?? [])])
+          for (const sid of knownSessions) {
+            trackSession(loopName, sid)
+            if ((input.getActiveToolCalls?.(sid) ?? []).length > 0) {
+              input.logger.debug(`Loop watchdog: status check failed for ${loopName} but session ${sid} has an active tool call, not counting a stall`)
+              return
+            }
+          }
+          let latestContentAt = 0
+          for (const sid of knownSessions) {
+            const contentAt = lastContentBySession.get(sid)
+            if (contentAt !== undefined && contentAt > latestContentAt) latestContentAt = contentAt
+          }
+          const lastActivity = lastActivityTime.get(loopName) ?? 0
+          if (Date.now() - Math.max(lastActivity, latestContentAt) < busyTimeout) {
+            input.logger.debug(`Loop watchdog: status check failed for ${loopName} but recent activity is within the busy timeout, not counting a stall`)
+            return
+          }
+          input.logger.error(`Loop watchdog: failed to check session status after retries for ${loopName}, treating as stall`)
           await handleStall(loopName, state, {
             reason: 'status_error',
             error: statusResult.cause,
@@ -240,6 +303,8 @@ export function createLoopWatchdog(input: {
         let latestContentAt = 0
         const busySessionIds: string[] = []
         const activeSessions = await activeLoopSessions(statusResult.data, resolvedLoopName, input.resolveSessionLoopName ?? input.loopService.resolveLoopName)
+        for (const [sid] of activeSessions) trackSession(loopName, sid)
+        resetStallsForContentProgress(loopName)
         for (const [sid, snapshot] of activeSessions) {
 
           if (snapshot.type === 'busy') {
@@ -250,24 +315,10 @@ export function createLoopWatchdog(input: {
           }
 
           if (snapshot.type === 'retry') {
-            const limitReason = classifyProviderLimit({ message: snapshot.message })
-            if (limitReason) {
-              const freshState = input.loopService.getActiveState(loopName)
-              if (!freshState?.active) return
-              if (input.handleAuditorProviderLimit && isAuditorPhase(freshState.phase)) {
-                const absorbed = await input.handleAuditorProviderLimit(loopName, limitReason)
-                if (absorbed) {
-                  resetActivity(loopName, 'status:retry')
-                  input.logger.debug(`Loop watchdog: auditor provider limit absorbed via fallback for ${loopName}, resetting timer`)
-                  return
-                }
-              }
-              await input.terminate(loopName, freshState, { kind: 'provider_limit', message: limitReason })
-              return
-            }
             anyRetrying = true
           }
         }
+        lastBusySessions.set(loopName, busySessionIds)
 
         if (anyBusy) {
           const busyTimeout = input.loopService.getBusyStallTimeoutMs()
@@ -312,6 +363,11 @@ export function createLoopWatchdog(input: {
           return
         }
 
+        if (input.isProviderWaitPending?.(loopName)) {
+          input.logger.debug(`Loop watchdog: provider wait pending for ${loopName}, skipping stall tick`)
+          return
+        }
+
         const pendingBackground = input.getPendingBackgroundWork?.(state.sessionId) ?? null
         if (pendingBackground) {
           const busyTimeout = input.loopService.getBusyStallTimeoutMs()
@@ -342,6 +398,8 @@ export function createLoopWatchdog(input: {
           status,
           elapsedMs: elapsed,
         })
+      } catch (err) {
+        input.logger.error(`Loop watchdog: unexpected tick error for ${loopName}`, err)
       } finally {
         watchdogRunning.set(loopName, false)
       }
@@ -362,6 +420,9 @@ export function createLoopWatchdog(input: {
     busySince.delete(loopName)
     watchdogRunning.delete(loopName)
     stallDetails.delete(loopName)
+    lastBusySessions.delete(loopName)
+    knownSessionsByLoop.delete(loopName)
+    lastStallAt.delete(loopName)
   }
 
   function clearAll(): void {
@@ -375,6 +436,9 @@ export function createLoopWatchdog(input: {
     lastContentBySession.clear()
     watchdogRunning.clear()
     stallDetails.clear()
+    lastBusySessions.clear()
+    knownSessionsByLoop.clear()
+    lastStallAt.clear()
   }
 
   function recordActivity(loopName: string, source = 'external'): void {
@@ -389,6 +453,7 @@ export function createLoopWatchdog(input: {
   }
 
   function getStallInfo(loopName: string): LoopWatchdogStallInfo | null {
+    resetStallsForContentProgress(loopName)
     const lastActivity = lastActivityTime.get(loopName)
     if (lastActivity === undefined) return null
     const details = stallDetails.get(loopName)

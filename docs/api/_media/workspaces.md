@@ -17,7 +17,7 @@ When a worktree loop starts, Forge:
 1. Creates the git worktree through its own adapter (`type: "forge"`, `branch: null`, `extra: { loopName, projectDirectory, workspaceCreatedAt }`, plus `baseRef` and `branch` when the loop carries them), including orphaned-branch reuse, worktree config, and sandbox provisioning
 2. Persists the worktree metadata in `<worktree>/.forge/workspace.json` — git-excluded and removed with the worktree
 3. Publishes the worktree into the V2 project inventory with `ctx.worktree.refresh`
-4. Creates the loop session directly at `location.directory = <worktree>`, so the session starts in the worktree location
+4. Creates the first lead session directly at `location.directory = <worktree>`, so the session starts in the worktree location
 5. Moves a session into the worktree with `session.move` when a later path still needs it
 
 The adapter's `remove` hook commits in-flight changes (when teardown context allows), stops the sandbox container if any, and removes the worktree directory unless the loop is restartable. Branches are preserved for later restart or merge. Workspaces are listed, reported, and removed from the persisted metadata; a record whose directory is gone is pruned.

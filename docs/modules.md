@@ -56,7 +56,7 @@ The TUI plugin entry, providing the sidebar widget and dialog system. It talks t
 
 - Exports `{ id: 'oc-forge', setup: setupForgeTuiV2 }`
 - Registers commands: `Execute plan`, `Open dashboard`, `Build sandbox template`, `Toggle sandbox`, and `Sandbox settings`
-- Provides the loop sidebar, session-rotation following, and the missing-build-context toast
+- Provides the loop sidebar, loop-session following, and the missing-build-context toast
 - `src/tui/dashboard/` holds the dashboard: `store.ts` keeps all state, performs every `FORGE_RPC` fetch, and tracks staleness because pages remount on navigation; `view-model.ts` and `machine-diagram.ts` hold pure computations; `pages.tsx` renders the `forge-dashboard` and `forge-dashboard-loop` pages. Every value comes from `FORGE_RPC`; nothing is read from a local database.
 
 Source: [src/tui.tsx](../src/tui.tsx), [src/tui/v2.tsx](../src/tui/v2.tsx)
@@ -74,10 +74,11 @@ Host-neutral core plus the thin adapter that maps the OpenCode V2 plugin context
 | `forge-core.ts` | `createForgeCore()` — shared services, handlers, tools, cleanup, sandbox resolution, lookups |
 | `v2.ts` | `setupForgeV2(ctx)` — V2 setup: client, registrations, event pump, cleanup |
 | `v2-events.ts` | Normalizes V2 events into Forge's event shape; busy, idle, and retry derive only from `session.execution.*` and `session.retry.scheduled` |
-| `forge-rpc.ts` | `FORGE_RPC` contract: the TUI methods (`executePlan`, `loopDefaults`, `autoApproveState`/`autoApproveSet`, `loops`, `loopSidebar`, `sessionPlan`, `loopRestart`, `loopPause`/`loopResume`, `hostSandboxState`/`hostSandboxSet`, `worktrees`, `dashboardSummary`, `loopDetail`, `projectFindings`, `amendmentDiff`, `planDelete`, `version`); `loopPause`/`loopResume` are served by `src/services/tui-rpc-service.ts` through the execution service, and `version` reports the plugin version plus a `capabilities` list (currently `loopPause`) so callers can detect pause support; `executePlan` takes the optional `branch` and `baseRef` (validated before any side effect) and reports the loop's `branch` in its result, and an optional `requestKey` makes a launch idempotent (the same key returns the existing loop's row as `deduped: true` with its `status` before plan resolution or any side effect, while a fresh launch returns `status: 'running'`), and `loops` reports each loop's `branch`, whether its first prompt was sent (`firstPromptSent`), and its optional `requestKey`; `sessionPlan` accepts an optional `projectId`; it also declares the `toast`/`sessionDelete`/`loopsChanged`/`plansChanged`/`autoApproveChanged`/`hostSandboxChanged` events the V2 server emits and the V2 TUI consumes |
+| `forge-rpc.ts` | `FORGE_RPC` contract: the TUI methods (`executePlan`, `loopDefaults`, `autoApproveState`/`autoApproveSet`, `loops`, `loopSidebar`, `sessionPlan`, `loopRestart`, `loopPause`/`loopResume`/`loopCancel`, `hostSandboxState`/`hostSandboxSet`, `worktrees`, `dashboardSummary`, `loopDetail`, `projectFindings`, `amendmentDiff`, `planDelete`, `version`); `loopPause`/`loopResume`/`loopCancel` are served by `src/services/tui-rpc-service.ts` through the execution service, and `version` reports the plugin version plus a `capabilities` list (currently `loopPause`, `loopCancel`, `modelFallback`) so callers can detect pause, cancel, and in-session model fallback support; `executePlan` takes the optional `branch` and `baseRef` (validated before any side effect) and reports the loop's `branch` in its result, and an optional `requestKey` makes a launch idempotent (the same key returns the existing loop's row as `deduped: true` with its `status` before plan resolution or any side effect, while a fresh launch returns `status: 'running'`), and `loops` reports each loop's `branch`, whether its first prompt was sent (`firstPromptSent`), and its optional `requestKey`; `sessionPlan` accepts an optional `projectId`; it also declares the `toast`/`sessionDelete`/`loopsChanged`/`plansChanged`/`autoApproveChanged`/`hostSandboxChanged` events the V2 server emits and the V2 TUI consumes |
 | `forge-rpc-dashboard.ts` | Dashboard RPC method schemas, null-free DTOs, and result readers |
 | `v2-hooks.ts` | Registers the core handlers through V2's hook API |
 | `v2-tools.ts` | Registers the shared Forge tools on V2 |
+| `v2-shell.ts` | `runHostShell()` — runs a command through the location's registered OpenCode `shell` tool and returns its exit code and full output |
 | `v2-config.ts` | Resolves and registers agents and commands on V2 |
 
 ### Public API
@@ -121,9 +122,9 @@ Defines roles and system prompts for each AI agent used in the forge pipeline.
 |------|---------|
 | `index.ts` | `buildAgents()` factory, barrel exports |
 | `types.ts` | `AgentRole`, `AgentDefinition`, `AgentConfig` types |
-| `code.ts` | Code execution agent |
+| `code.ts` | Code, code-loop (post-action default), and lead-loop agents |
 | `architect.ts` | Read-only planning/design agent |
-| `auditor.ts` | Code review agent + auditor-loop variant |
+| `auditor.ts` | Code review agent and whole-branch reviewer (`auditor-loop`) |
 | `minion.ts` | Scoped implementation subagent |
 
 ### Public API
@@ -131,7 +132,7 @@ Defines roles and system prompts for each AI agent used in the forge pipeline.
 ```typescript
 buildAgents(): Record<AgentRole, AgentDefinition>
 
-type AgentRole = 'code' | 'architect' | 'auditor' | 'auditor-loop' | 'minion'
+type AgentRole = 'code' | 'code-loop' | 'lead-loop' | 'architect' | 'auditor' | 'auditor-loop' | 'minion'
 ```
 
 Source: [src/agents/index.ts](../src/agents/index.ts)
@@ -154,7 +155,7 @@ Translates OpenCode events into loop actions and manages lifecycle side-effects.
 | `plan-approval.ts` | Plan approval dedup/event gating + tool execute before/after hooks |
 | `plan-capture.ts` | Marked-plan capture from streaming assistant message parts |
 | `forge-session-attach.ts` | Auto-attach loops on `session.created` and `chat.message` events |
-| `loop-permission.ts` | Patches subagent permission rulesets on `session.created` for active-loop sessions |
+| `loop-permission.ts` | Patches child session permission rulesets on `session.created` for active-loop sessions; drops the lead's `edit`/`write` denies for a coding lead's children while keeping other denies |
 | `sandbox-tools.ts` | Sandbox tool before/after redirection hooks |
 | `sandbox-message.ts` | Adds the container note to every sandboxed request and, once a session's sandbox preference is turned off, the host note to every request until it is turned back on |
 | `tool-hook-types.ts` | Shared tool before/after hook types |
@@ -182,27 +183,27 @@ Source: [src/hooks/index.ts](../src/hooks/index.ts)
 
 ## `loop/` — Core Loop State Machine
 
-The heart of Forge. Implements autonomous iterative development with phases: `coding → auditing → post_action`.
+The heart of Forge. Implements autonomous iterative development with phases: `coding` (a fresh lead session per section or fix round), `auditing` (one fresh read-only whole-branch review), and `post_action`.
 
 ### Files
 
 | File | Purpose |
 |------|---------|
 | `index.ts` | Public API barrel (all re-exports) |
-| `runtime.ts` | `createLoop()` factory, `Loop` interface, session rotation and standby-session reuse (`inspectReusableStandby`, `switchToCodingPhase`, `switchToAuditingPhase`), and `continueAfterCodeGraphSnapshot`: code-graph snapshots run outside the state lock and the transition resumes under it only when the loop is still at the planned state |
+| `runtime.ts` | `createLoop()` factory, `Loop` interface, fresh session creation per section, fix round, and review, child-session cleanup before aborting the loop session, check-claim validation on coder handoff, and `continueAfterCodeGraphSnapshot`: code-graph snapshots run outside the state lock and the transition resumes under it only when the loop is still at the planned state |
 | `service.ts` | DB-backed `LoopService` (`createLoopService`) |
-| `state.ts` | Discriminated union `LoopState` (3 phases: `coding`, `auditing`, `post_action`), row↔state converters |
+| `state.ts` | Discriminated union `LoopState` (3 phases: `coding`, `auditing`, `post_action`), row↔state converters, `REVIEW_SCOPE = 'plan'` |
 | `transitions.ts` | Pure `nextTransition()` table — no side effects; includes `'post-action-complete'` event and `handlePostActionEvent` |
 | `termination.ts` | `TerminationReason` union, `terminationStatusFor()` |
-| `handoff.ts` | Per-role handoff schemas (`coderHandoffSchema`, `auditorHandoffSchema`, `postActionCompleteSchema`), record types, renderers (`formatCoderHandoff`, `formatSectionSummary`, `formatAuditHandoffResult`, `formatPostActionReport`, `formatPostActionSummary`), `parseHandoffWriteInput()`, `handoffSchemaForRole()`, `handoffRoleForPhase()`, `handoffCompletionKey()` |
-| `prompts.ts` | Prompt builders for each loop phase, including `buildPlanInitialPrompt()`, `buildPostActionPrompt()`, and the reused-session follow-ups `buildCoderFollowUpPrompt()` / `buildAuditFollowUpPrompt()` |
-| `section-scope.ts` | `blockingBugFindings()` / `isFindingInSectionScope()` — the single rule for which findings block a section |
-| `finding-recurrence.ts` | Recurrence keys and `RECURRENCE_ESCALATION_THRESHOLD`, shared by prompt escalation and the session-reuse predicate |
+| `handoff.ts` | Per-role handoff schemas (`coderHandoffSchema`, `auditorHandoffSchema`, `postActionCompleteSchema`), record types, renderers (`formatCoderHandoff`, `formatSectionSummary`, `formatReviewResult`, `formatPostActionReport`, `formatPostActionSummary`), `parseHandoffWriteInput()`, `handoffSchemaForRole()`, `handoffRoleForPhase()`, `handoffCompletionKey()` |
+| `prompts.ts` | Prompt builders: `buildLeadPrompt()` (section, whole-plan, or fix round), `buildReviewPrompt()`, `buildPostActionPrompt()`, `buildHandoffNudgePrompt()`, `buildLoopResumePrompt()`, `buildBackgroundStallPrompt()`, `buildModelSwitchPrompt()`, `buildAttemptHistoryBlock()` |
+| `checks.ts` | `normalizeCheck()`, `toWorktreeCwd()`, `extractRequiredCheckCommands()`, `validateCheckClaims()`, and `runLoopCheck()` — runs `loop-check` commands through the OpenCode `shell` tool, records exit code and worktree state in `loop_checks`, appends the full output to `.forge/checks/<sessionId>.md`, and validates coder handoff claims |
+| `finding-recurrence.ts` | Recurrence keys and `RECURRENCE_ESCALATION_THRESHOLD`, shared by prompt escalation and review-round recurrence tracking |
 | `post-action-config.ts` | `ResolvedPostActionConfig` interface and `resolvePostActionConfig()` resolver |
 | `idle-gate.ts` | Session busy detection and timeout tracking |
 | `in-flight-guard.ts` | Single-flight guard for concurrent loop start attempts |
 | `start-owner.ts` | Start ownership: `currentStartOwner()` returns `<hostname>:<pid>:<process-shared random token>`; `markStartInFlight()`/`clearStartInFlight()`/`isStartInFlight()` track in-flight starts in process-shared state keyed by `projectLoopKey`; `START_INTERRUPTED_BACKSTOP_MS` and `isInterruptedStart()` decide when a `running` loop that never sent its first prompt is `interrupted` (the owner process is gone, this process's own token has no in-flight start, or the backstop elapsed; a legacy NULL `start_owner` never matches) |
-| `code-graph.ts` | Sole owner of `codegraph` execution in loop sandboxes: `resolveLoopCodeGraphTarget()`, `createCodeGraphSnapshotter()` (installation probe, the `.codegraph` cache link, exactly one runner exec per snapshot, report formatting with tests that import each file directly and, at audit checkpoints, the callers of changed symbols plus the code still referencing removed or renamed symbols; no `codegraph` CLI call), report paths under `.forge/codegraph/` with the in-sandbox report write (the host never writes into the agent-writable worktree), and the `## Code graph` prompt block, which points at the report and, at audit checkpoints, also inlines the changed files, the tests that import them, the callers of changed symbols, and the references to removed or renamed symbols |
+| `code-graph.ts` | Sole owner of `codegraph` execution in loop sandboxes: `resolveLoopCodeGraphTarget()`, `createCodeGraphSnapshotter()` (installation probe, the `.codegraph` cache link, exactly one runner exec per snapshot, report formatting with tests that import each file directly and, at review checkpoints, the callers of changed symbols plus the code still referencing removed or renamed symbols; no `codegraph` CLI call), report paths under `.forge/codegraph/` with the in-sandbox report write (the host never writes into the agent-writable worktree), and the `## Code graph` prompt block, which points at the report and, at review checkpoints, also inlines the changed files, the tests that import them, the callers of changed symbols, and the references to removed or renamed symbols |
 | `code-graph-runner.ts` | The in-sandbox half of a snapshot: `runCodeGraphSnapshot()` runs under codegraph's bundled Node against the pinned codegraph library (creates a missing index, syncs an existing one and rebuilds it when the sync fails, holding codegraph's `rebuild.pid` while it creates or rebuilds; reports `locked` and leaves the index alone when another live process holds it; exits with a `deadline` result at `deadlineMs`; then per-file symbols and dependents, the `affected`-style reverse-import walk to test files) and must stay self-contained because `buildCodeGraphRunnerScript()` serializes it with `toString()`; `parseCodeGraphRunnerResult()` validates the typed JSON result on the host |
 | `restartability.ts` | `getRestartability()` — decides whether a non-completed loop can restart, blocked, or requires force |
 | `token-usage.ts` | Extract and normalize per-message usage from session output |
@@ -253,15 +254,13 @@ MAX_RETRIES: number
 nextTransition(state, event): Transition
 
 // Prompts
-buildPlanInitialPrompt(planText): string
-buildContinuationPrompt(ctx, state, notice?, outstandingBugs?): string
-buildAuditPrompt(ctx, state): string
-buildSectionInitialPrompt(ctx, state): string
-buildSectionAuditPrompt(ctx, state): string
-buildSectionContinuationPrompt(ctx, state, notice?, outstandingBugs?): string
-buildCoderFollowUpPrompt(ctx, state, outstandingBugs?, notice?): string
-buildAuditFollowUpPrompt(ctx, state): string
+buildLeadPrompt(ctx, state, notice?): string
+buildReviewPrompt(ctx, state): string
 buildPostActionPrompt(ctx, state, opts): string
+buildHandoffNudgePrompt(role): string
+buildLoopResumePrompt(role): string
+buildBackgroundStallPrompt(role, jobs, elapsedMs): string
+buildModelSwitchPrompt(phasePrompt): string
 
 // Termination
 terminationStatusFor(reason: TerminationReason): TerminationStatus
@@ -276,8 +275,8 @@ parseHandoffWriteInput(role, base, raw): ParsedHandoffWriteInput
 handoffSchemaForRole(role: LoopHandoffRole): z.ZodType
 handoffRoleForPhase(phase: string): LoopHandoffRole | null
 formatCoderHandoff(payload): string
-formatSectionSummary(summary): { done, deviations, followUps }
-formatAuditHandoffResult(payload, verdict): string
+formatSectionSummary(payload): { done, deviations, followUps }
+formatReviewResult(payload, verdict): string
 formatPostActionReport(payload): string
 formatPostActionSummary(payload): string
 handoffCompletionKey(record): string
@@ -437,15 +436,16 @@ Each created via `createXxxRepo(db)` factory with project-scoped queries:
 | `ReviewFindingsRepo` | `review_findings` | `ReviewFindingRow` |
 | `SectionPlansRepo` | `section_plans` | `SectionPlanRow` — one row per **milestone** (decomposed plan section). See [Loop System](loop-system.md#milestones-aka-sections). |
 | `LoopTransitionsRepo` | `loop_transitions` | `LoopTransitionRow` — append-only phase-transition log per loop |
-| `PlanAmendmentsRepo` | `plan_amendments` | `PlanAmendmentRow` — append-only plan-amendment audit trail |
+| `PlanAmendmentsRepo` | `plan_amendments` | `PlanAmendmentRow` — append-only plan-amendment log |
 | `LoopSessionUsageRepo` | `loop_session_usage` | `LoopSessionUsageRow`, `LoopUsageAggregate` |
-| `LoopAttemptsRepo` | `loop_attempts` | `LoopAttemptsRepo` — durable audit-attempt history |
+| `LoopAttemptsRepo` | `loop_attempts` | `LoopAttemptsRepo` — durable review-attempt history |
+| `LoopChecksRepo` | `loop_checks` | `LoopCheckRow` — persisted `loop-check` runs with exit code, worktree state, and report path |
 | `SessionSandboxPreferencesRepo` | `tui_preferences` (JSON keys `session-sandbox.desired` / `.applied` / `.controller`) | `SessionSandboxPreferencesRepo` — per-session host-sandbox preference and applied state |
 | `SessionAutoApproveRepo` | `tui_preferences` (TTL-scoped JSON keys `session-auto-approve.<sessionId>`) | `SessionAutoApproveRepo` — per-session auto-approve state |
 
 ### Migrations
 
-Migrations are registered explicitly, in execution order, in the `migrations` array (ids 100–159; inline migrations are valid, so not every id ships a `.sql` file) and tracked in a `migrations` table. `156` creates `loop_handoffs`; `157` drops the removed goals feature's `goals` and `goal_chunks` tables; `158` adds the nullable `code_graph` report column to `section_plans` and `loop_attempts`; `159` adds the nullable `checkpoint_commit` sha section audits scope from.
+Migrations are registered explicitly, in execution order, in the `migrations` array (ids 100–168; inline migrations are valid, so not every id ships a `.sql` file) and tracked in a `migrations` table. `156` creates `loop_handoffs`; `157` drops the removed goals feature's `goals` and `goal_chunks` tables; `158` adds the nullable `code_graph` report column to `section_plans` and `loop_attempts`; `159` adds the nullable `checkpoint_commit` sha to `section_plans`; `166` creates `loop_checks`; `167` rebuilds `loop_session_usage` with the `lead` usage role; `168` adds `execution_fallback_models` and `execution_fallback_index` to `loops`.
 
 See [storage/migrations/README.md](../src/storage/migrations/README.md) for migration details.
 
@@ -468,11 +468,12 @@ Implements tools callable by AI agents during conversations.
 | `plan-edit` | `plan-authoring.ts` | Architect agents edit the stored session plan by exact string replacement (`oldString`/`newString`/`replaceAll`); returns a structure report. |
 | `plan-read` | `plan-kv.ts` | Retrieve plans with pagination and pattern search |
 | `section-read` | `section-read.ts` | Retrieve the current, specified, or (with `pending_suffix`) ordered pending sections of an active loop's plan; titles are display labels, section content is the executable requirement |
-| `plan-adjust` | `plan-adjust.ts` | Auditor-only, section-audit-only: revise the section under audit (`currentSection`) and/or destructively replace the pending suffix (`sections`) of the active loop plan's executable section instructions; the stored master plan row is unchanged. Logged as a plan amendment |
+| `plan-adjust` | `plan-adjust.ts` | Lead-only, coding-only while the current section is open: revise the current section (`currentSection`) and/or pending sections (`patchSections` in place, or `sections` replacing and requiring `confirmRemoveIds` for removals) of the active loop plan's executable section instructions; the stored master plan row is unchanged. Logged as a plan amendment |
 | `execute-plan` | `loop.ts` | Execute a plan using an iterative development loop, or `mode: new-session` for a fresh standalone session. Args: `title` required; `plan`, `loopName`, `hostSessionId`, `mode` optional. |
 | `loop-status` | `loop.ts` | List active/recent loops, show cumulative usage for detailed status, or restart loops with `restart`/`force` arguments |
 | `loop-cancel` | `loop.ts` | Cancel an active loop by worktree name |
-| `loop-handoff` | `loop-handoff.ts` | Record the coder or auditor handoff for the current loop phase (validated against the phase role's schema), then end the turn; only the loop's current session may call it |
+| `loop-check` | `loop-check.ts` | Run a lint/test/typecheck/build command in the active loop worktree or sandbox; `src/loop/checks.ts` records the exit code and worktree state in `loop_checks` and appends full output to `.forge/checks/<sessionId>.md` |
+| `loop-handoff` | `loop-handoff.ts` | Record the lead or reviewer handoff for the current loop phase (validated against the phase role's schema), then end the turn; only the loop's current session may call it |
 | `loop-complete` | `loop-handoff.ts` | Record the post-action completion record (outcome, steps, follow-ups) for the current loop session, then end the turn; only the loop's current post-action session may call it |
 
 `tool.ts` is the local `tool()` helper every definition uses; its `schema` is zod 4, and the V2 tool registrar converts each definition's args to JSON Schema.
@@ -499,6 +500,7 @@ interface ToolContext {
   loopsRepo: LoopsRepo
   sectionPlansRepo: SectionPlansRepo
   loopSessionUsageRepo?: LoopSessionUsageRepo
+  loopChecksRepo: LoopChecksRepo
   pendingTeardowns: PendingTeardownRegistry
   resolveActiveLoopForSession: (sessionID) => Promise<ResolvedLoop | null>
 }
@@ -544,7 +546,7 @@ Cross-cutting helpers (~40 files) organized by concern:
 | Plan | `plan-execution.ts`, `plan-structure.ts`, `marked-plan-parser.ts`, `markdown-fences.ts` | Plan parsing, structure reports, marker extraction |
 | Sections | `section-capture.ts` | Parsed section shape (`ParsedSection`) shared by the decomposer and `SectionPlansRepo` |
 | Loop | `loop-helpers.ts`, `loop-format.ts`, `loop-session.ts`, `loop-registry.ts`, `loop-permission-options.ts`, `loop-permission-warnings.ts` | Loop model/format/session/permission helpers |
-| Sessions | `audit-session.ts`, `audit-snapshot.ts`, `session-ancestry.ts`, `session-titles.ts` | Session naming, ancestry, audit history |
+| Sessions | `audit-session.ts`, `audit-snapshot.ts`, `session-ancestry.ts`, `session-titles.ts` | Session naming, ancestry, review snapshots |
 | TUI | `tui-execution-preferences.ts`, `tui-execution-context-cache.ts`, `tui-models.ts` | TUI preferences and models |
 | Workspace | `worktree-cleanup.ts`, `git-service.ts` | Worktree cleanup and git operations |
 | Sandbox | `sandbox-ready.ts` | Sandbox readiness probe |
@@ -554,16 +556,17 @@ Cross-cutting helpers (~40 files) organized by concern:
 
 ## `constants/` — Permission Rulesets
 
-Security rules for loop and audit sessions.
+Security rules for loop and review sessions.
 
 ```typescript
-buildPermissionRulesetForPhase(phase, options?): PermissionRule[] // Per-phase ruleset; denies the phase tool the phase must not use (loop-handoff in post_action, loop-complete otherwise)
-buildLoopPermissionRuleset(options?): PermissionRule[]  // Allow-all, then configured rules, then review/plan/loop structural denies
-buildAuditSessionPermissionRuleset(options?): PermissionRule[] // Allow-all, configured rules, then AUDIT_SESSION_DENIED_TOOL_NAMES: audit-only structural denies for edit/write plus the shared plan/loop denies and loop-complete
-AUDIT_SESSION_DENIED_TOOL_NAMES: readonly string[]        // Every tool an audit session denies
+buildPermissionRulesetForPhase(phase, options?): PermissionRule[] // Per-phase ruleset; coding also denies edit/write for the lead; other phases deny the phase tool they must not use (loop-handoff in post_action, loop-complete otherwise)
+buildLoopPermissionRuleset(options?): PermissionRule[]  // Allow-all, then configured rules, then review/plan/loop structural denies; this is what child minion sessions get
+buildAuditSessionPermissionRuleset(options?): PermissionRule[] // Allow-all, configured rules, then AUDIT_SESSION_DENIED_TOOL_NAMES: read-only review denies for edit/write plus the shared plan/loop denies and loop-complete
+AUDIT_SESSION_DENIED_TOOL_NAMES: readonly string[]        // Every tool a review session denies
 resolveLoopPermissionOptions(config?): LoopPermissionRulesetOptions // Local resolver: configured loop.permissions deny rules
-resolveSessionReuseContextPercent(config?, role): number        // loop.sessionReuse percent for 'code' | 'auditor', defaulting invalid values to 50
-parseSessionReuseConfig(raw): ParsedSessionReuseConfig          // Validates loop.sessionReuse; returns warnings for ignored values
+DEFAULT_LOOP_EXECUTION_AGENT = 'lead-loop'               // Lead agent default; DEFAULT_LOOP_AUDITOR_AGENT = 'auditor-loop'; DEFAULT_LOOP_POST_ACTION_AGENT = 'code-loop'
+LOOP_CHECK_TOOL_NAME = 'loop-check'
+DEFAULT_LOOP_MODEL_INPUT_LIMIT = 300_000
 ```
 
 Only `deny` entries are honoured; Forge-managed permissions and blanket denies of Forge-required
@@ -621,19 +624,21 @@ All data access goes through typed repo interfaces:
 The loop follows a strict phase-based state machine:
 - States: `coding`, `auditing`, `post_action`
 - Transitions managed by `nextTransition()` in `transitions.ts`
-- Each phase has dedicated prompt builders and session rotation logic; a reusable standby session is resumed on same-section phase switches in both directions (coding → auditing and dirty audit → coding), while a new section always starts fresh (see below)
+- Each section, fix round, and whole-branch review runs in a fresh session; a lead handoff completes and commits the section, then starts a fresh lead on the next ready section or the whole-branch review; a dirty review starts a fresh lead fix round and then a new review
 - A phase turn ends only on a persisted handoff (`loop-handoff`, or `loop-complete` in post-action); the runtime does not infer completion from assistant text
 - State changes are persisted to SQLite after every mutation
 
-### Session Reuse
+### Fresh Sessions and Loop Model Settings
 
-`loops.standby_session_id` (migration 155) holds the one session a loop may resume: always the role opposite the current phase. It is set when a fresh audit session replaces the coder and when a resumed coder replaces the audit session, and is released (usage captured, session deleted) on a section advance, loop completion, termination, shutdown, restart, or any switch to a fresh session.
+Every phase turn that moves to a new unit of work starts a fresh session. A new lead session is created for each section and each fix round, and a fresh reviewer session is created for each review; the previous session is queued for usage capture and deletion (`SESSION_RETENTION` is 0). Findings and review attempts are loop-wide (`REVIEW_SCOPE = 'plan'`); a finding's `sectionIndex` is only a label.
 
-`inspectReusableStandby` is the single reuse predicate: the standby exists with messages, is not the current session, has no bug finding at the recurrence escalation threshold, and its role's reuse percentage is not `0` (`loop.sessionReuse.coderContextPercent` / `auditorContextPercent`, resolved by `resolveSessionReuseContextPercent`). The percentage applies to the role the standby holds: coder while auditing, auditor while coding. `inspectStandbyCandidate` reads the model from the last assistant message and resolves `limit.context` through the `ForgeClient.model.contextLimit` port method; when the last turn reached the role's percentage it returns the candidate with `needsCompaction`, and `compactStandbySession` queues `ForgeClient.session.compact` before the follow-up prompt so the session continues from the compaction summary. An unknown context window allows reuse without compaction, and a failed compaction falls back to a fresh session with the full prompt. Reused sessions get `buildCoderFollowUpPrompt` / `buildAuditFollowUpPrompt` instead of the full plan prompt. A reused session's previous reply is never mistaken for the new turn: turn completion comes only from a persisted handoff row scoped to that session and applied once.
+In a loop worktree instance, `registerLoopModelSettingsV2` in `src/host/v2-config.ts` caps each model's `limit.input` at `loop.modelInputLimit` (default 300,000, `0` disables the cap) when its input and context limits are higher, and enables `settings.cache.warming` for models with a cache-read price. Compaction uses the custom prompt when `compaction.customPrompt` is true (default), and `LOOP_COMPACTION_CONTEXT` is added to compaction for the active coding lead session.
+
+`src/loop/checks.ts` owns `loop-check`: `runLoopCheck` runs the command through the OpenCode `shell` tool (the `runShell` of the tool call context, implemented by `runHostShell` in `src/host/v2-shell.ts`), which applies permission rules and sandbox routing, stores the exit code and before/after worktree state in `loop_checks`, and appends full output to `.forge/checks/<sessionId>.md`; `validateCheckClaims` validates a coder handoff's `verification` against the latest recorded run and the current worktree state and requires every command named in the section's Verification. `runtime.ts` `recordHandoff` calls `validateCheckClaims` before accepting a coding handoff.
 
 ### Notification Pattern
 
-A `LoopChangeNotifier` callback is threaded through all state mutation calls. It fires on insert, delete, terminate, `settled`, rotate, phase, iteration, status, session, sandbox, workspace, audit-result, error, and reconcile events. `terminate` fires when the terminal status is persisted; `settled` fires once afterwards, after the termination side effects (teardown commit, sandbox stop, worktree cleanup) finish.
+A `LoopChangeNotifier` callback is threaded through all state mutation calls. It fires on insert, delete, terminate, `settled`, rotate, phase, iteration, status, session, sandbox, workspace, `audit-result`, `post-action-report`, `model-failed`, error, sections-adjusted, and auditor-fallback events. `terminate` fires when the terminal status is persisted; `settled` fires once afterwards, after the termination side effects (teardown commit, sandbox stop, worktree cleanup) finish.
 
 ### Plugin Hook Pattern
 

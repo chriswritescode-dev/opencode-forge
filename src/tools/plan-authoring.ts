@@ -11,7 +11,7 @@ function assertWritableSession(ctx: ToolContext, sessionID: string): string | nu
   if (state) {
     return (
       `Cannot modify the plan from an active loop session (loop: ${state.loopName}). ` +
-      `The stored master plan row of a running loop is unchanged; plan-adjust amends only the executable current/pending section instructions during a section audit.`
+      `The stored master plan row of a running loop is unchanged; plan-adjust amends only the executable current/pending section instructions while a lead works on a section.`
     )
   }
   return null

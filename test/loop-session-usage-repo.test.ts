@@ -117,6 +117,22 @@ describe('LoopSessionUsageRepo', () => {
       expect(result.find(r => r.model === 'model-a')?.inputTokens).toBe(5000)
       expect(result.find(r => r.model === 'model-c')?.inputTokens).toBe(3000)
     })
+
+    test('batch upsert replaces stale rows for every distinct session in the batch', () => {
+      repo.upsertSessionUsage([
+        createUsageRow({ sessionId: 'session-1', model: 'old-model' }),
+        createUsageRow({ sessionId: 'session-2', model: 'old-model' }),
+      ])
+
+      repo.upsertSessionUsage([
+        createUsageRow({ sessionId: 'session-1', model: 'new-model' }),
+        createUsageRow({ sessionId: 'session-2', model: 'new-model' }),
+      ])
+
+      const result = repo.listSessionUsage(projectId, loopName)
+      expect(result).toHaveLength(2)
+      expect(result.every((r) => r.model === 'new-model')).toBe(true)
+    })
   })
 
   describe('getAggregate', () => {
@@ -447,6 +463,13 @@ describe('LoopSessionUsageRepo', () => {
   })
 
   describe('role field validation', () => {
+    test('accepts lead role', () => {
+      const row = createUsageRow({ role: 'lead' })
+      expect(() => repo.upsertSessionUsage(row)).not.toThrow()
+      const agg = repo.getAggregate(projectId, loopName)
+      expect(agg?.byRole.lead?.cost).toBe(0.002)
+    })
+
     test('accepts code role', () => {
       const row = createUsageRow({ role: 'code' })
       expect(() => repo.upsertSessionUsage(row)).not.toThrow()

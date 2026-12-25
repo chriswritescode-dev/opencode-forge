@@ -1,18 +1,24 @@
 import type { Plugin } from '@opencode/plugin'
-import { LOOP_PHASE_TOOL_NAMES } from '../constants/loop'
+import { LOOP_CHECK_TOOL_NAME, LOOP_PHASE_TOOL_NAMES } from '../constants/loop'
 import { canonicalizePath } from '../sandbox/path'
 import { TEAM_TOOL_NAMES } from '../services/team-board'
 import { createToolManifest } from '../tools'
 import { tool, type ToolDefinition } from '../tools/tool'
 import { processShared } from '../utils/process-shared'
 import { errorMessage } from '../utils/error-message'
+import { runHostShell } from './v2-shell'
 
 const z = tool.schema
 
-type LocationTools = Map<string, Promise<Record<string, ToolDefinition>>>
+interface LocationEntry {
+  ctx: Plugin.Context
+  tools: Promise<Record<string, ToolDefinition>>
+}
+
+export type LocationTools = Map<string, LocationEntry>
 
 function locationToolRegistry(): LocationTools {
-  return processShared('v2-location-tools.v2', () => new Map())
+  return processShared('v2-location-tools.v3', () => new Map())
 }
 
 function notLoadedError(directory: string): Error {
@@ -48,7 +54,7 @@ function formatIssues(issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; 
 }
 
 function toolOptions(name: string) {
-  if (LOOP_PHASE_TOOL_NAMES.some((phaseName) => phaseName === name)) return { codemode: false as const }
+  if (name === LOOP_CHECK_TOOL_NAME || LOOP_PHASE_TOOL_NAMES.some((phaseName) => phaseName === name)) return { codemode: false as const }
   if (TEAM_TOOL_NAMES.some((teamTool) => teamTool === name)) return { codemode: true as const }
   return { codemode: { pinned: true } }
 }
@@ -58,9 +64,10 @@ export async function registerForgeToolsV2(
   tools: Promise<Record<string, ToolDefinition>>,
 ): Promise<() => void> {
   const location = canonicalizePath(ctx.location.directory)
+  const entry: LocationEntry = { ctx, tools }
   const registry = locationToolRegistry()
   const unregister = () => {
-    if (registry.get(location) === tools) registry.delete(location)
+    if (registry.get(location) === entry) registry.delete(location)
   }
   const manifest = createToolManifest()
 
@@ -74,9 +81,9 @@ export async function registerForgeToolsV2(
         options: toolOptions(name),
         execute: async (input, context) => {
           const directory = await resolveSessionDirectory(ctx, context.sessionID)
-          const pending = registry.get(canonicalizePath(directory))
-          if (!pending) throw notLoadedError(directory)
-          const target = await pending.catch((cause: unknown) => {
+          const owner = registry.get(canonicalizePath(directory))
+          if (!owner) throw notLoadedError(directory)
+          const target = await owner.tools.catch((cause: unknown) => {
             throw startFailedError(cause)
           })
           const targetDef = target[name]
@@ -93,13 +100,14 @@ export async function registerForgeToolsV2(
             messageID: context.messageID,
             agent: context.agent,
             signal: context.signal,
+            runShell: (shellInput) => runHostShell(owner.ctx, context, shellInput),
           })
           return { content: output }
         },
       })
     }
   })
-  registry.set(location, tools)
+  registry.set(location, entry)
 
   return unregister
 }

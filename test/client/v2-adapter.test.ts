@@ -149,6 +149,50 @@ describe('createForgeClientFromV2', () => {
     })
   })
 
+  describe('session.children', () => {
+    it('maps children from a single page', async () => {
+      const list = vi.fn().mockResolvedValue({
+        data: [sessionInfo({
+          id: 'ses_child_1',
+          parentID: 'ses_1',
+          permissions: [{ action: 'shell', resource: '*', effect: 'deny' }],
+        })],
+        cursor: {},
+      })
+      const { client } = clientFor({ session: { list } })
+
+      const children = await client.session.children({ sessionID: 'ses_1', directory: '/wt' })
+
+      expect(children).toHaveLength(1)
+      expect(children[0].id).toBe('ses_child_1')
+      expect(children[0].parentID).toBe('ses_1')
+      expect(children[0].directory).toBe('/wt')
+      expect(children[0].permission).toEqual([{ permission: 'bash', pattern: '*', action: 'deny' }])
+      expect(list).toHaveBeenCalledTimes(1)
+      expect(list).toHaveBeenCalledWith({ parentID: 'ses_1', cursor: undefined })
+    })
+
+    it('follows cursor.next until the pages are exhausted', async () => {
+      const list = vi.fn()
+        .mockResolvedValueOnce({
+          data: [sessionInfo({ id: 'ses_child_1', parentID: 'ses_1' })],
+          cursor: { next: 'page-2' },
+        })
+        .mockResolvedValueOnce({
+          data: [sessionInfo({ id: 'ses_child_2', parentID: 'ses_1' })],
+          cursor: {},
+        })
+      const { client } = clientFor({ session: { list } })
+
+      const children = await client.session.children({ sessionID: 'ses_1' })
+
+      expect(children.map((child) => child.id)).toEqual(['ses_child_1', 'ses_child_2'])
+      expect(list).toHaveBeenCalledTimes(2)
+      expect(list).toHaveBeenNthCalledWith(1, { parentID: 'ses_1', cursor: undefined })
+      expect(list).toHaveBeenNthCalledWith(2, { parentID: 'ses_1', cursor: 'page-2' })
+    })
+  })
+
   describe('session.update', () => {
     it('forwards the loop permission ruleset as a V2 ruleset', async () => {
       const { client, calls } = clientFor()

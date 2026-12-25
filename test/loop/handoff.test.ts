@@ -2,10 +2,10 @@ import { describe, test, expect, beforeEach, afterEach } from 'vitest'
 import {
   auditorHandoffSchema,
   coderHandoffSchema,
-  formatAuditHandoffResult,
   formatCoderHandoff,
   formatPostActionReport,
   formatPostActionSummary,
+  formatReviewResult,
   formatSectionSummary,
   handoffCompletionKey,
   handoffRoleForPhase,
@@ -42,18 +42,28 @@ describe('handoff schemas', () => {
     })).success).toBe(false)
   })
 
-  test('coder schema defaults deviations to an empty list', () => {
+  test('coder schema defaults deviations and followUps to empty lists', () => {
     const parsed = coderHandoffSchema.parse({
       changes: [{ summary: 'did a thing', reason: 'needed' }],
-      verification: [{ command: 'true', cwd: '.', outcome: 'not-run', changedAfter: true }],
+      verification: [{ command: 'true', cwd: '.', outcome: 'not-run' }],
     })
     expect(parsed.deviations).toEqual([])
+    expect(parsed.followUps).toEqual([])
   })
 
-  test('auditor schema rejects a summary with an empty done list and allows no summary', () => {
+  test('coder schema strips changedAfter from verification entries', () => {
+    const parsed = coderHandoffSchema.parse({
+      ...coderPayload(),
+      verification: [{ command: 'true', cwd: '.', outcome: 'pass', changedAfter: false }],
+    })
+    expect(parsed.verification[0]).toEqual({ command: 'true', cwd: '.', outcome: 'pass' })
+    expect(parsed.verification[0]).not.toHaveProperty('changedAfter')
+  })
+
+  test('auditor schema allows empty notes and rejects a summary', () => {
     expect(auditorHandoffSchema.safeParse({}).success).toBe(true)
-    expect(auditorHandoffSchema.safeParse({ summary: { done: ['shipped it'] } }).success).toBe(true)
-    expect(auditorHandoffSchema.safeParse({ summary: { done: [] } }).success).toBe(false)
+    expect(auditorHandoffSchema.safeParse({ notes: 'looks clear' }).success).toBe(true)
+    expect(auditorHandoffSchema.safeParse({ summary: { done: ['shipped it'] } }).success).toBe(false)
   })
 
   test('post-action schema rejects a payload without steps', () => {
@@ -74,62 +84,80 @@ describe('handoff schemas', () => {
 })
 
 describe('handoff renderers', () => {
-  test('formatCoderHandoff renders decisions, deviations, verification, and notes', () => {
+  test('formatCoderHandoff renders changes, deviations, verification, follow-ups, and notes', () => {
     const text = formatCoderHandoff(coderPayload({
       deviations: [{ planItem: 'use a queue', actual: 'used a lock', reason: 'one process only' }],
       verification: [
-        { command: 'pnpm typecheck', cwd: 'repo', outcome: 'pass', changedAfter: true },
-        { command: 'pnpm test', cwd: 'repo', outcome: 'not-run', changedAfter: false },
+        { command: 'pnpm typecheck', cwd: 'repo', outcome: 'pass' },
+        { command: 'pnpm test', cwd: 'repo', outcome: 'not-run' },
       ],
-      notes: 'Auditor should re-read the repo layer.',
+      followUps: ['add a stress test'],
+      notes: 'Reviewer should re-read the repo layer.',
     }))
 
-    expect(text).toContain('### Decisions')
+    expect(text).toContain('### Changes')
     expect(text).toContain('- Implemented the requested change — Satisfies the section acceptance criteria')
     expect(text).toContain('### Deviations')
     expect(text).toContain('- use a queue — used a lock (one process only)')
     expect(text).toContain('### Verification')
-    expect(text).toContain('- `pnpm typecheck` in `repo` — pass (code changed afterwards)')
+    expect(text).toContain('- `pnpm typecheck` in `repo` — pass')
     expect(text).toContain('- `pnpm test` in `repo` — not-run')
-    expect(text).toContain('### Notes for auditor')
-    expect(text).toContain('Auditor should re-read the repo layer.')
+    expect(text).not.toContain('code changed afterwards')
+    expect(text).toContain('### Follow-ups\n- add a stress test')
+    expect(text).toContain('### Notes')
+    expect(text).toContain('Reviewer should re-read the repo layer.')
   })
 
-  test('formatCoderHandoff renders none for empty deviations and absent notes', () => {
+  test('formatCoderHandoff renders none for empty deviations, follow-ups, and absent notes', () => {
     const text = formatCoderHandoff(coderPayload())
     const deviationSection = text.split('### Deviations\n')[1].split('\n### Verification')[0]
+    const followUpSection = text.split('### Follow-ups\n')[1].split('\n### Notes')[0]
     expect(deviationSection).toBe('none')
-    expect(text.endsWith('### Notes for auditor\nnone')).toBe(true)
+    expect(followUpSection).toBe('none')
+    expect(text.endsWith('### Notes\nnone')).toBe(true)
   })
 
-  test('formatSectionSummary turns arrays into bullets and empty arrays into none', () => {
-    expect(formatSectionSummary({
-      done: ['built it', 'tested it'],
-      deviations: [],
+  test('formatSectionSummary renders coder changes, deviations, and follow-ups as bullets', () => {
+    expect(formatSectionSummary(coderPayload({
+      changes: [
+        { summary: 'built it', reason: 'plan said so' },
+        { summary: 'tested it', reason: 'acceptance criteria' },
+      ],
+      deviations: [{ planItem: 'use a queue', actual: 'used a lock', reason: 'one process only' }],
       followUps: ['document later'],
-    })).toEqual({
-      done: '- built it\n- tested it',
-      deviations: 'none',
+    }))).toEqual({
+      done: '- built it — plan said so\n- tested it — acceptance criteria',
+      deviations: '- use a queue — used a lock (one process only)',
       followUps: '- document later',
     })
   })
 
-  test('formatAuditHandoffResult renders the verdict, counts, and summary sections', () => {
-    const text = formatAuditHandoffResult(
-      {
-        summary: { done: ['fixed the race'], deviations: [], followUps: ['add a stress test'] },
-        notes: 'Second audit of this section.',
-      },
-      { clean: false, blockingBugs: 2, sectionIndex: 1 },
+  test('formatSectionSummary renders none for empty deviations and follow-ups', () => {
+    expect(formatSectionSummary(coderPayload())).toEqual({
+      done: '- Implemented the requested change — Satisfies the section acceptance criteria',
+      deviations: 'none',
+      followUps: 'none',
+    })
+  })
+
+  test('formatReviewResult renders the verdict, counts, and notes', () => {
+    const text = formatReviewResult(
+      { notes: 'Second review of this branch.' },
+      { clean: false, blockingBugs: 2, warnings: 1 },
     )
 
     expect(text).toContain('Verdict: dirty')
     expect(text).toContain('Blocking bugs: 2')
-    expect(text).toContain('Section: 1')
-    expect(text).toContain('### Done\n- fixed the race')
-    expect(text).toContain('### Deviations\nnone')
-    expect(text).toContain('### Follow-ups\n- add a stress test')
-    expect(text).toContain('### Notes\nSecond audit of this section.')
+    expect(text).toContain('Warnings: 1')
+    expect(text).toContain('### Notes\nSecond review of this branch.')
+  })
+
+  test('formatReviewResult renders none for absent notes', () => {
+    const text = formatReviewResult({}, { clean: true, blockingBugs: 0, warnings: 0 })
+    expect(text).toContain('Verdict: clean')
+    expect(text).toContain('Blocking bugs: 0')
+    expect(text).toContain('Warnings: 0')
+    expect(text.endsWith('### Notes\nnone')).toBe(true)
   })
 
   test('formatPostActionReport renders the outcome, steps table, and follow-ups', () => {
@@ -242,5 +270,38 @@ describe('LoopService handoff store', () => {
 
     expect(service.getPendingHandoff(loopRow.loopName)).toBeNull()
     expect(service.listHandoffs(loopRow.loopName).map((record) => record.status)).toEqual(['applied', 'discarded'])
+  })
+
+  test('lists handoffs stored by earlier versions with legacy fields', () => {
+    const now = Date.now()
+    db.prepare(`
+      INSERT INTO loop_handoffs (
+        project_id, loop_name, session_id, role, phase, section_index, iteration, payload, status, created_at, resolved_at
+      ) VALUES (?, ?, ?, 'coder', 'coding', 0, 1, ?, 'pending', ?, NULL)
+    `).run(loopRow.projectId, loopRow.loopName, 'legacy-coder', JSON.stringify({
+      changes: [{ summary: 'old change', reason: 'old reason' }],
+      deviations: [],
+      verification: [{ command: 'pnpm test', cwd: '.', outcome: 'pass', changedAfter: false }],
+    }), now)
+    db.prepare("UPDATE loop_handoffs SET status = 'applied', resolved_at = ? WHERE project_id = ? AND loop_name = ?").run(now, loopRow.projectId, loopRow.loopName)
+    db.prepare(`
+      INSERT INTO loop_handoffs (
+        project_id, loop_name, session_id, role, phase, section_index, iteration, payload, status, created_at, resolved_at
+      ) VALUES (?, ?, ?, 'auditor', 'auditing', 0, 1, ?, 'pending', ?, NULL)
+    `).run(loopRow.projectId, loopRow.loopName, 'legacy-auditor', JSON.stringify({
+      summary: { done: ['old done'], deviations: [], followUps: [] },
+      notes: 'old notes',
+    }), now + 1)
+
+    const records = service.listHandoffs(loopRow.loopName)
+    expect(records).toHaveLength(2)
+    const coder = records.find((record) => record.role === 'coder')
+    const auditor = records.find((record) => record.role === 'auditor')
+    if (coder?.role !== 'coder' || auditor?.role !== 'auditor') throw new Error('expected both roles')
+    expect(coder.payload.followUps).toEqual([])
+    expect(coder.payload.verification[0]).toEqual({ command: 'pnpm test', cwd: '.', outcome: 'pass' })
+    expect(coder.payload.verification[0]).not.toHaveProperty('changedAfter')
+    expect(auditor.payload).toEqual({ notes: 'old notes' })
+    expect(auditor.payload).not.toHaveProperty('summary')
   })
 })

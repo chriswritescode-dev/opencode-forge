@@ -419,6 +419,18 @@ export function createForgeClientFromV2(ctx: V2ClientLike, options: V2ForgeClien
     }),
     get: (params) => call('session.get', async () =>
       toPortSession(await ctx.session.get({ sessionID: params.sessionID }))),
+    children: (params) => call('session.children', async () => {
+      const sessions: Session[] = []
+      let cursor: string | undefined
+      for (;;) {
+        const listed = await ctx.session.list({ parentID: params.sessionID, cursor })
+        for (const info of listed.data) sessions.push(toPortSession(info))
+        const next = listed.cursor.next
+        if (!next) break
+        cursor = next
+      }
+      return sessions
+    }),
     update: (params) => call('session.update', async () => {
       const update: SessionUpdateRequest = { sessionID: params.sessionID }
       if (params.title !== undefined) update.title = params.title

@@ -31,7 +31,7 @@ import { createTestDb } from '../helpers/test-db'
 import { createMockLogger } from '../helpers/logger'
 import { makeLoopState, buildLoopRuntime } from '../helpers/loop-fixtures'
 import { recordAuditorHandoff, recordCoderHandoff, recordPostActionComplete } from '../helpers/loop-handoff'
-import { formatAuditHandoffResult, formatPostActionReport, formatPostActionSummary } from '../../src/loop/handoff'
+import { formatReviewResult, formatPostActionReport, formatPostActionSummary } from '../../src/loop/handoff'
 import { buildBackgroundStallPrompt, buildHandoffNudgePrompt } from '../../src/loop/prompts'
 import { LOOP_HANDOFF_TOOL_NAME } from '../../src/constants/loop'
 import { CODE_GRAPH_PROBE_COMMAND } from '../../src/loop/code-graph'
@@ -184,12 +184,12 @@ describe('Loop Runtime', () => {
       const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
       expect(auditorCalls.length).toBe(0)
 
-      const codeCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop')
-      expect(codeCalls.length).toBe(1)
-      const nudgeText = ((codeCalls[0].params as any)?.parts as Array<{ text: string }>)
+      const leadCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
+      expect(leadCalls.length).toBe(1)
+      const nudgeText = ((leadCalls[0].params as any)?.parts as Array<{ text: string }>)
         .map(part => part.text)
         .join('\n')
-      expect(nudgeText).toContain('Loop iteration')
+      expect(nudgeText).toContain('[Loop plan | iteration 1/5]')
     })
   })
 
@@ -266,10 +266,10 @@ describe('Loop Runtime', () => {
 
       const afterState = loopService.getAnyState(state.loopName)!
       expect(afterState.terminationReason).toBe('completed')
-      expect(afterState.lastAuditResult).toBe(formatAuditHandoffResult(payload, {
+      expect(afterState.lastAuditResult).toBe(formatReviewResult(payload, {
         clean: true,
         blockingBugs: 0,
-        sectionIndex: null,
+        warnings: 0,
       }))
 
       const handoffs = loopService.listHandoffs(state.loopName)
@@ -342,10 +342,10 @@ describe('Loop Runtime', () => {
       expect(afterState).not.toBeNull()
       expect(afterState!.active).toBe(true)
       expect(afterState!.phase).toBe('coding')
-      expect(afterState!.lastAuditResult).toBe(formatAuditHandoffResult({}, {
+      expect(afterState!.lastAuditResult).toBe(formatReviewResult({}, {
         clean: false,
         blockingBugs: 1,
-        sectionIndex: null,
+        warnings: 0,
       }))
 
       const handoffs = loopService.listHandoffs(state.loopName)
@@ -357,7 +357,7 @@ describe('Loop Runtime', () => {
       expect(rows.some(r => r.eventType === 'auditor-handoff')).toBe(true)
     })
 
-    test('an aborted audit session without a pending handoff rotates to coding and records audit-session-aborted', async () => {
+    test('an aborted audit session without a pending handoff starts a fresh review and records audit-session-aborted', async () => {
       const { client } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
 
@@ -369,6 +369,7 @@ describe('Loop Runtime', () => {
         maxIterations: 3,
       })
       loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
 
       await loop.tick({
         type: 'session.error',
@@ -378,10 +379,11 @@ describe('Loop Runtime', () => {
       const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
       expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('coding')
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.sessionId).not.toBe(state.sessionId)
 
       const rows = loopTransitionsRepo.listForLoop(PROJECT_ID, state.loopName)
-      expect(rows.some(r => r.eventType === 'audit-session-aborted' && r.toPhase === 'coding')).toBe(true)
+      expect(rows.some(r => r.eventType === 'audit-session-aborted' && r.fromPhase === 'auditing' && r.toPhase === 'auditing')).toBe(true)
       expect(loopService.listHandoffs(state.loopName)).toHaveLength(0)
     })
   })
@@ -514,9 +516,8 @@ describe('post-action phase', () => {
     expect(afterState!.terminationReason).toBe('completed')
   })
 
-  describe('sectioned loop completion (last open section)', () => {
+  describe('sectioned loop completion', () => {
     const auditReplyText = 'Section audit complete.'
-    const cleanSectionHandoff = { summary: { done: ['Implemented the section'], deviations: [], followUps: [] } }
 
     function seedSections(loopName: string, statuses: Array<'pending' | 'in_progress' | 'completed'>) {
       sectionPlansRepo.bulkInsert({
@@ -551,11 +552,11 @@ describe('post-action phase', () => {
       })
     }
 
-    function seedAuditingLoop(loopName: string, sessionId: string, totalSections: number, currentSectionIndex: number) {
+    function seedCodingLoop(loopName: string, sessionId: string, totalSections: number, currentSectionIndex: number) {
       const state = makeLoopState({
         loopName,
         sessionId,
-        phase: 'auditing',
+        phase: 'coding',
         totalSections,
         currentSectionIndex,
         auditCount: 0,
@@ -567,24 +568,25 @@ describe('post-action phase', () => {
       return state
     }
 
-    function auditTick(loop: Loop, sessionId: string) {
-      return loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: sessionId } })
+    async function runTurn(loop: Loop, sessionId: string) {
+      await loop.tick({ type: 'session.status', properties: { status: { type: 'busy' }, sessionID: sessionId } })
+      await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: sessionId } })
     }
 
-    function codePrompts(calls: RecordedCall[]): string[] {
+    function leadPrompts(calls: RecordedCall[]): string[] {
       return calls
-        .filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop')
+        .filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
         .map(c => (c.params as any)?.parts?.[0]?.text ?? '')
     }
 
-    test('diamond graph schedules ready sections and scopes a sibling bug', async () => {
+    test('diamond graph schedules ready sections and a sibling bug blocks the whole-branch review', async () => {
       const { client, calls } = createFakeForgeClient({
         session: { messages: async () => [{ info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: auditReplyText }] }] },
       })
       const { loop } = buildRuntime({ client })
 
       const loopName = 'diamond-scheduler'
-      seedAuditingLoop(loopName, 'diamond-audit', 4, 0)
+      seedCodingLoop(loopName, 'diamond-lead', 4, 0)
       sectionPlansRepo.bulkInsert({
         projectId: PROJECT_ID,
         loopName,
@@ -597,37 +599,31 @@ describe('post-action phase', () => {
       })
       sectionPlansRepo.setStatus(PROJECT_ID, loopName, 0, 'in_progress')
 
-      async function auditClean(sessionId: string) {
-        loopService.replaceSession(loopName, { newSessionId: sessionId, phase: 'auditing' })
-        await recordAuditorHandoff(loop, sessionId, cleanSectionHandoff)
-        await auditTick(loop, sessionId)
+      for (const expectedNext of [1, 2, 3]) {
+        const state = loopService.getActiveState(loopName)!
+        expect(state.phase).toBe('coding')
+        await recordCoderHandoff(loop, state.sessionId)
+        await runTurn(loop, state.sessionId)
+        const after = loopService.getActiveState(loopName)!
+        expect(after.phase).toBe('coding')
+        expect(after.currentSectionIndex).toBe(expectedNext)
+        expect(after.sessionId).not.toBe(state.sessionId)
+        expect(sectionPlansRepo.get(PROJECT_ID, loopName, expectedNext - 1)!.status).toBe('completed')
       }
 
-      await auditClean('diamond-audit-a')
-      expect(loopService.getActiveState(loopName)!.currentSectionIndex).toBe(1)
-      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 0)!.status).toBe('completed')
+      const last = loopService.getActiveState(loopName)!
+      await recordCoderHandoff(loop, last.sessionId)
+      await runTurn(loop, last.sessionId)
+      const review = loopService.getActiveState(loopName)!
+      expect(review.phase).toBe('auditing')
+      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 3)!.status).toBe('completed')
 
-      await auditClean('diamond-audit-b')
-      expect(loopService.getActiveState(loopName)!.currentSectionIndex).toBe(2)
-      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 1)!.status).toBe('completed')
-
-      // While auditing c, a bug on sibling b is outside c's dependency scope.
       seedFinding(loopName, 'src/b.ts', 21, 1)
-      await auditClean('diamond-audit-c')
-      const afterC = loopService.getActiveState(loopName)!
-      expect(afterC.currentSectionIndex).toBe(3)
-      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 2)!.status).toBe('completed')
-      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 1)!.status).toBe('completed')
-
-      // d is the last open section: every outstanding bug blocks.
-      loopService.replaceSession(loopName, { newSessionId: 'diamond-audit-d', phase: 'auditing' })
-      await recordAuditorHandoff(loop, 'diamond-audit-d')
-      await auditTick(loop, 'diamond-audit-d')
-
-      const afterD = loopService.getActiveState(loopName)!
-      expect(afterD.currentSectionIndex).toBe(3)
-      expect(afterD.phase).toBe('coding')
-      expect(codePrompts(calls).at(-1)).toContain('src/b.ts:21')
+      await recordAuditorHandoff(loop, review.sessionId)
+      await runTurn(loop, review.sessionId)
+      const fix = loopService.getActiveState(loopName)!
+      expect(fix.phase).toBe('coding')
+      expect(leadPrompts(calls).at(-1)).toContain('src/b.ts:21')
     })
 
     test('clean last open section enters post_action when configured', async () => {
@@ -640,21 +636,28 @@ describe('post-action phase', () => {
       })
 
       const loopName = 'last-open-post-action'
-      seedAuditingLoop(loopName, 'last-open-audit', 2, 1)
+      seedCodingLoop(loopName, 'last-open-lead', 2, 1)
       seedSections(loopName, ['completed', 'in_progress'])
 
-      await recordAuditorHandoff(loop, 'last-open-audit', cleanSectionHandoff)
+      const coding = loopService.getActiveState(loopName)!
+      await recordCoderHandoff(loop, coding.sessionId)
+      await runTurn(loop, coding.sessionId)
+      const review = loopService.getActiveState(loopName)!
+      expect(review.phase).toBe('auditing')
+      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 1)!.status).toBe('completed')
 
-      await auditTick(loop, 'last-open-audit')
+      await recordAuditorHandoff(loop, review.sessionId)
+      await runTurn(loop, review.sessionId)
 
       const afterState = loopService.getActiveState(loopName)
       expect(afterState).not.toBeNull()
       expect(afterState!.phase).toBe('post_action')
       expect(afterState!.active).toBe(true)
-      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 1)!.status).toBe('completed')
-      expect(codePrompts(calls).some(text => text.includes('pr-review'))).toBe(true)
+      const postPrompts = calls
+        .filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop')
+        .map(c => (c.params as any)?.parts?.[0]?.text ?? '')
+      expect(postPrompts.some(text => text.includes('pr-review'))).toBe(true)
 
-      // Record the post_action entry row from the auditor handoff verdict.
       const rows = loopTransitionsRepo.listForLoop(PROJECT_ID, loopName)
       expect(rows.some(r => r.eventType === 'auditor-handoff' && r.toPhase === 'post_action')).toBe(true)
 
@@ -665,162 +668,6 @@ describe('post-action phase', () => {
       expect(loopService.getAnyState(loopName)!.terminationReason).toBe('completed')
     })
 
-    test('clean last open section terminates completed without post_action', async () => {
-      const { client } = createFakeForgeClient({
-        session: { messages: async () => [{ info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: auditReplyText }] }] },
-      })
-      const { loop } = buildRuntime({ client })
-
-      const loopName = 'last-open-terminate'
-      seedAuditingLoop(loopName, 'last-open-audit', 2, 1)
-      seedSections(loopName, ['completed', 'in_progress'])
-
-      await recordAuditorHandoff(loop, 'last-open-audit', cleanSectionHandoff)
-
-      await auditTick(loop, 'last-open-audit')
-
-      const afterState = loopService.getAnyState(loopName)!
-      expect(afterState.active).toBe(false)
-      expect(afterState.terminationReason).toBe('completed')
-      expect(afterState.phase).toBe('auditing')
-      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 1)!.status).toBe('completed')
-    })
-
-    test('clean last open section with an earlier-section bug retries the same section and inlines that finding', async () => {
-      const { client, calls } = createFakeForgeClient({
-        session: { messages: async () => [{ info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: auditReplyText }] }] },
-      })
-      const { loop } = buildRuntime({ client })
-
-      const loopName = 'last-open-earlier-bug'
-      seedAuditingLoop(loopName, 'last-open-audit', 2, 1)
-      seedSections(loopName, ['completed', 'in_progress'])
-      seedFinding(loopName, 'src/earlier.ts', 7, 0)
-
-      await recordAuditorHandoff(loop, 'last-open-audit')
-
-      await auditTick(loop, 'last-open-audit')
-
-      const afterState = loopService.getActiveState(loopName)
-      expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('coding')
-      expect(afterState!.currentSectionIndex).toBe(1)
-      const prompt = codePrompts(calls).at(-1) ?? ''
-      expect(prompt).toContain('src/earlier.ts:7')
-      expect(prompt).toContain('Outstanding bug at src/earlier.ts:7')
-    })
-
-    test('clean last open section with a cross-section bug retries the same section and inlines that finding', async () => {
-      const { client, calls } = createFakeForgeClient({
-        session: { messages: async () => [{ info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: auditReplyText }] }] },
-      })
-      const { loop } = buildRuntime({ client })
-
-      const loopName = 'last-open-cross-bug'
-      seedAuditingLoop(loopName, 'last-open-audit', 2, 1)
-      seedSections(loopName, ['completed', 'in_progress'])
-      seedFinding(loopName, 'src/cross.ts', 11, null)
-
-      await recordAuditorHandoff(loop, 'last-open-audit')
-
-      await auditTick(loop, 'last-open-audit')
-
-      const afterState = loopService.getActiveState(loopName)
-      expect(afterState!.phase).toBe('coding')
-      expect(afterState!.currentSectionIndex).toBe(1)
-      expect(codePrompts(calls).at(-1)).toContain('src/cross.ts:11')
-    })
-
-    test('a bug attributed to a later section does not block an earlier section', async () => {
-      const { client, calls } = createFakeForgeClient({
-        session: { messages: async () => [{ info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: auditReplyText }] }] },
-      })
-      const { loop } = buildRuntime({ client })
-
-      const loopName = 'non-last-section'
-      seedAuditingLoop(loopName, 'first-section-audit', 2, 0)
-      seedSections(loopName, ['in_progress', 'pending'])
-      seedFinding(loopName, 'src/later.ts', 9, 1)
-
-      await recordAuditorHandoff(loop, 'first-section-audit', cleanSectionHandoff)
-
-      await auditTick(loop, 'first-section-audit')
-
-      const afterState = loopService.getActiveState(loopName)
-      expect(afterState).not.toBeNull()
-      expect(afterState!.phase).toBe('coding')
-      expect(afterState!.currentSectionIndex).toBe(1)
-      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 0)!.status).toBe('completed')
-      expect(codePrompts(calls).at(-1)).not.toContain('src/later.ts:9')
-    })
-
-    test('a non-last section retries when an earlier section still has a blocking bug', async () => {
-      const { client, calls } = createFakeForgeClient({
-        session: { messages: async () => [{ info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: auditReplyText }] }] },
-      })
-      const { loop } = buildRuntime({ client })
-
-      const loopName = 'non-last-earlier-bug'
-      seedAuditingLoop(loopName, 'second-section-audit', 3, 1)
-      seedSections(loopName, ['completed', 'in_progress', 'pending'])
-      seedFinding(loopName, 'src/earlier.ts', 5, 0)
-
-      await recordAuditorHandoff(loop, 'second-section-audit')
-
-      await auditTick(loop, 'second-section-audit')
-
-      const afterState = loopService.getActiveState(loopName)
-      expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('coding')
-      expect(afterState!.currentSectionIndex).toBe(1)
-      expect(codePrompts(calls).at(-1)).toContain('src/earlier.ts:5')
-    })
-
-    test('a clean last-index section advances to an earlier section left open by a rewind', async () => {
-      const { client } = createFakeForgeClient({
-        session: { messages: async () => [{ info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: auditReplyText }] }] },
-      })
-      const { loop } = buildRuntime({ client })
-
-      const loopName = 'rewind-earlier-open'
-      seedAuditingLoop(loopName, 'rewind-audit', 3, 2)
-      seedSections(loopName, ['in_progress', 'completed', 'in_progress'])
-
-      await recordAuditorHandoff(loop, 'rewind-audit', cleanSectionHandoff)
-
-      await auditTick(loop, 'rewind-audit')
-
-      const afterState = loopService.getActiveState(loopName)
-      expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('coding')
-      // Advances to the lowest section that is still open, not idx + 1 and not completion.
-      expect(afterState!.currentSectionIndex).toBe(0)
-      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 2)!.status).toBe('completed')
-      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 0)!.status).toBe('in_progress')
-    })
-
-    test('rewind: all other sections completed makes an earlier index the last open section', async () => {
-      const { client } = createFakeForgeClient({
-        session: { messages: async () => [{ info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: auditReplyText }] }] },
-      })
-      const { loop } = buildRuntime({ client })
-
-      const loopName = 'rewind-last-open'
-      seedAuditingLoop(loopName, 'rewind-audit', 3, 0)
-      seedSections(loopName, ['in_progress', 'completed', 'completed'])
-
-      await recordAuditorHandoff(loop, 'rewind-audit', cleanSectionHandoff)
-
-      await auditTick(loop, 'rewind-audit')
-
-      const afterState = loopService.getAnyState(loopName)!
-      expect(afterState.active).toBe(false)
-      expect(afterState.terminationReason).toBe('completed')
-      expect(sectionPlansRepo.get(PROJECT_ID, loopName, 0)!.status).toBe('completed')
-    })
   })
 
   test('postAction enabled with prompt only → enters post_action phase and sends prompt text', async () => {
@@ -1053,7 +900,7 @@ describe('post-action phase', () => {
     expect(finalState.terminationReason).toBe('completed')
   })
 
-  test('handoff nudges spent by the auditor do not reduce the coder budget after an audit error rotation', async () => {
+  test('handoff nudges spent by the auditor do not reduce the refreshed review budget after an audit error', async () => {
     const { client, calls } = createFakeForgeClient({
       session: {
         messages: async () => [
@@ -1083,21 +930,21 @@ describe('post-action phase', () => {
       properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'auditor failed' } } },
     })
 
-    const coderState = loopService.getActiveState(state.loopName)!
-    expect(coderState.phase).toBe('coding')
-    expect(coderState.sessionId).not.toBe(state.sessionId)
-    const coderSessionId = coderState.sessionId
+    const reviewState = loopService.getActiveState(state.loopName)!
+    expect(reviewState.phase).toBe('auditing')
+    expect(reviewState.sessionId).not.toBe(state.sessionId)
+    const reviewSessionId = reviewState.sessionId
 
-    for (let i = 0; i < 3; i++) await runTurn(coderSessionId)
+    for (let i = 0; i < 3; i++) await runTurn(reviewSessionId)
 
-    expect(loopService.getActiveState(state.loopName)?.phase).toBe('coding')
-    const codingNudges = calls.filter(c => c.method === 'session.promptAsync'
-      && (c.params as any)?.agent === 'code-loop'
-      && (c.params as any)?.sessionID === coderSessionId
+    expect(loopService.getActiveState(state.loopName)?.phase).toBe('auditing')
+    const reviewNudges = calls.filter(c => c.method === 'session.promptAsync'
+      && (c.params as any)?.agent === 'auditor-loop'
+      && (c.params as any)?.sessionID === reviewSessionId
       && String((c.params as any)?.parts?.[0]?.text ?? '').includes('You ended your turn without calling `loop-handoff`'))
-    expect(codingNudges).toHaveLength(3)
+    expect(reviewNudges).toHaveLength(3)
 
-    await runTurn(coderSessionId)
+    await runTurn(reviewSessionId)
 
     const finalState = loopService.getAnyState(state.loopName)!
     expect(finalState.active).toBe(false)
@@ -1394,7 +1241,7 @@ describe('post-action phase', () => {
 })
 
 describe('loop role agent dispatch', () => {
-  test('defaults coding nudges to code-loop', async () => {
+  test('defaults coding nudges to lead-loop', async () => {
     const { client, calls } = createFakeForgeClient({
       session: {
         messages: async () => [
@@ -1412,7 +1259,7 @@ describe('loop role agent dispatch', () => {
       properties: { status: { type: 'idle' }, sessionID: state.sessionId },
     })
 
-    expect(calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop').length).toBeGreaterThan(0)
+    expect(calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop').length).toBeGreaterThan(0)
     expect(calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')).toHaveLength(0)
   })
 
@@ -1889,7 +1736,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       await stopWatchdogAndDrain(loop, state.loopName)
     })
 
-    test('a wedged coding session receives bounded generic continue nudges on the code agent', async () => {
+    test('a wedged coding session receives bounded generic continue nudges on the lead agent', async () => {
       const { client, calls } = createFakeForgeClient({
         session: {
           status: async () => ({ 'loop-session-id': { type: 'busy' } }),
@@ -1909,10 +1756,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loop.startWatchdog(state.loopName)
       await vi.advanceTimersByTimeAsync(1500)
 
-      const codeCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop')
-      expect(codeCalls.length).toBeGreaterThanOrEqual(1)
-      expect((codeCalls[0].params as any).parts?.[0]?.text).toBe('Continue where you left off.')
-      expect((codeCalls[0].params as any).model).toEqual({ providerID: 'test', modelID: 'model' })
+      const leadCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
+      expect(leadCalls.length).toBeGreaterThanOrEqual(1)
+      expect((leadCalls[0].params as any).parts?.[0]?.text).toBe('Continue where you left off.')
+      expect((leadCalls[0].params as any).model).toEqual({ providerID: 'test', modelID: 'auditor' })
       expect(loopService.getAnyState(state.loopName)?.terminationReason).toBe('stall_timeout')
 
       await stopWatchdogAndDrain(loop, state.loopName)
@@ -1979,9 +1826,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
         vi.useRealTimers()
       }
 
-      const codePrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop')
-      expect(codePrompts).toHaveLength(1)
-      expect((codePrompts[0].params as any).parts?.[0]?.text).toBe(buildBackgroundStallPrompt('coder', jobs, 30))
+      const leadPrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
+      expect(leadPrompts).toHaveLength(1)
+      expect((leadPrompts[0].params as any).parts?.[0]?.text).toBe(buildBackgroundStallPrompt('coder', jobs, 30))
       expect(calls.some(c => c.method === 'session.abort')).toBe(false)
       expect(loopService.getActiveState(state.loopName)!.active).toBe(true)
     })
@@ -2232,38 +2079,6 @@ describe('stall handling terminates with stall timeout when configured cap is re
   })
 
   describe('session retention', () => {
-    test('retains the coder session as standby on coding phase transition', async () => {
-      const { client, calls } = createFakeForgeClient({
-        session: {
-          messages: async () => [
-            { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'All clear.' }] },
-          ],
-        },
-      })
-      const { loop } = buildRuntime({ client })
-
-      const state = makeLoopState({
-        phase: 'coding',
-        totalSections: 0,
-        auditCount: 0,
-      })
-      loopService.setState(state.loopName, state)
-
-      await recordCoderHandoff(loop, state.sessionId)
-
-      await loop.tick({
-        type: 'session.status',
-        properties: { status: { type: 'idle' }, sessionID: state.sessionId },
-      })
-
-      const deleteCalls = calls.filter(c => c.method === 'session.delete')
-      expect(deleteCalls.map((c: any) => c.params.sessionID)).not.toContain(state.sessionId)
-
-      const after = loop.service.getActiveState(state.loopName)!
-      expect(after.phase).toBe('auditing')
-      expect(after.standbySessionId).toBe(state.sessionId)
-    })
-
     test('tolerates delete failure without crashing', async () => {
       const { client, calls } = createFakeForgeClient({
         session: {
@@ -2349,7 +2164,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       }
     }
 
-    test('code session retention captures usage with state.executionModel', async () => {
+    test('coding session usage is captured with state.auditorModel', async () => {
       const { client } = createFakeForgeClient({
         session: {
           messages: async () => [mockAssistantMessage(0.001, { input: 100, output: 50, reasoning: 10 })],
@@ -2371,13 +2186,13 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       await loop.cancel(state.loopName)
 
-      // Wait a tick for async capture to complete
       await new Promise(resolve => setTimeout(resolve, 10))
 
       const usage = loopSessionUsageRepo.getAggregate(PROJECT_ID, state.loopName)
       expect(usage).not.toBeNull()
-      expect(usage!.byModel).toHaveProperty('test/exec-model')
-      expect(usage!.byModel['test/exec-model'].inputTokens).toBe(100)
+      expect(usage!.byModel).toHaveProperty('test/auditor-model')
+      expect(usage!.byModel['test/auditor-model'].inputTokens).toBe(100)
+      expect(usage!.byRole.lead?.inputTokens).toBe(100)
     })
 
     test('audit termination captures usage with state.auditorModel', async () => {
@@ -2425,6 +2240,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({
         phase: 'coding',
         executionModel: 'state/exec-model',
+        auditorModel: undefined,
       })
       loopService.setState(state.loopName, state)
 
@@ -2439,7 +2255,6 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       const usage = loopSessionUsageRepo.getAggregate(PROJECT_ID, state.loopName)
       expect(usage).not.toBeNull()
-      // Should use state.executionModel, not config.executionModel
       expect(usage!.byModel).toHaveProperty('state/exec-model')
     })
 
@@ -2460,64 +2275,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(afterState).not.toBeNull()
       expect(afterState!.active).toBe(false)
 
-      const hasCaptureError = logs.some(l => l.level === 'error' && l.message.includes('failed to capture usage'))
+      const hasCaptureError = logs.some(l => l.level === 'error' && l.message.includes('failed to read usage for session'))
       expect(hasCaptureError).toBe(true)
-    })
-
-    test('retained sessions preserve role and model: coder standby captured on termination', async () => {
-      const messagesBySession = new Map<string, Array<Record<string, unknown>>>()
-      messagesBySession.set('coding-session-1', [
-        mockAssistantMessage(0.001, { input: 100, output: 50, reasoning: 10 }),
-      ])
-      const { client } = createFakeForgeClient({
-        session: {
-          messages: async (params: any) => messagesBySession.get(params.sessionID) ?? [],
-        },
-      })
-      const { loop } = buildRuntime({ client, withUsageRepo: true })
-
-      const state = makeLoopState({
-        phase: 'coding',
-        executionModel: 'state/exec-model',
-        auditorModel: 'state/audit-model',
-        auditCount: 0,
-        loopName: 'test-loop-mixed-1',
-        sessionId: 'coding-session-1',
-      })
-      loopService.setState(state.loopName, state)
-
-      // First transition: coding→audit, the coding session becomes the standby
-      await recordCoderHandoff(loop, state.sessionId)
-      await loop.tick({
-        type: 'session.status',
-        properties: { status: { type: 'idle' }, sessionID: state.sessionId },
-      })
-
-      const afterFirstTick = loopService.getActiveState(state.loopName)!
-      expect(afterFirstTick.phase).toBe('auditing')
-      expect(afterFirstTick.standbySessionId).toBe('coding-session-1')
-
-      // Set up messages for the audit session
-      messagesBySession.set(afterFirstTick.sessionId, [
-        mockAssistantMessage(0.002, { input: 200, output: 100, reasoning: 20 }),
-      ])
-
-      // The standby is retained, not captured, while the loop runs
-      await new Promise(resolve => setTimeout(resolve, 10))
-      expect(loopSessionUsageRepo.getAggregate(PROJECT_ID, state.loopName)).toBeNull()
-
-      // Terminating the loop captures the standby under the code role and the
-      // current audit session under the auditor role.
-      await loop.cancel(state.loopName)
-
-      await new Promise(resolve => setTimeout(resolve, 10))
-
-      const usage = loopSessionUsageRepo.getAggregate(PROJECT_ID, state.loopName)
-      expect(usage).not.toBeNull()
-      expect(usage!.byModel).toHaveProperty('state/exec-model')
-      expect(usage!.byModel['state/exec-model'].inputTokens).toBe(100)
-      expect(usage!.byModel).toHaveProperty('state/audit-model')
-      expect(usage!.byModel['state/audit-model'].inputTokens).toBe(200)
     })
 
     test('retained audit session cleaned up on termination with correct attribution', async () => {
@@ -2559,45 +2318,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(usage!.byModel['state/audit-model'].inputTokens).toBe(200)
     })
 
-    test('retained sessions cleaned up on clearLoopTimers with correct attribution', async () => {
-      const { client } = createFakeForgeClient({
-        session: {
-          messages: async () => [mockAssistantMessage(0.001, { input: 150, output: 75, reasoning: 15 })],
-        },
-      })
-      const { loop } = buildRuntime({ client, withUsageRepo: true })
-
-      const state = makeLoopState({
-        phase: 'coding',
-        executionModel: 'state/exec-model',
-        auditorModel: 'state/audit-model',
-      })
-      loopService.setState(state.loopName, state)
-
-      // Rotation: coding→audit, queues coding session as 'code' role
-      await recordCoderHandoff(loop, state.sessionId)
-      await loop.tick({
-        type: 'session.status',
-        properties: { status: { type: 'idle' }, sessionID: state.sessionId },
-      })
-
-      // Call clearLoopTimers to clean up retained sessions
-      await loop.clearLoopTimers(state.loopName)
-
-      // Wait for async capture
-      await new Promise(resolve => setTimeout(resolve, 10))
-
-      const usage = loopSessionUsageRepo.getAggregate(PROJECT_ID, state.loopName)
-      expect(usage).not.toBeNull()
-
-      // Retained coding session should be captured with state.executionModel
-      expect(usage!.byModel).toHaveProperty('state/exec-model')
-      expect(usage!.byModel['state/exec-model'].inputTokens).toBe(150)
-    })
   })
 
   describe('variant dispatch', () => {
-    test('coding prompt sends executionVariant from loop state', async () => {
+    test('coding prompt sends auditorVariant from loop state', async () => {
       const { client, calls } = createFakeForgeClient({
         session: {
           messages: async () => [
@@ -2636,11 +2360,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      // After auditing phase processes dirty audit, it transitions to coding and sends code prompts
-      const codePrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop')
-      expect(codePrompts.length).toBeGreaterThan(0)
-      for (const call of codePrompts) {
-        expect((call.params as any)?.variant).toBe('thinking-max')
+      const leadPrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
+      expect(leadPrompts.length).toBeGreaterThan(0)
+      for (const call of leadPrompts) {
+        expect((call.params as any)?.variant).toBe('audit-high')
       }
     })
 
@@ -2719,11 +2442,20 @@ describe('stall handling terminates with stall timeout when configured cap is re
     })
 
     test('auditorFallbackIndex 1 uses fallback model and drops variant', async () => {
+      let failPrimary = true
       const { client, calls } = createFakeForgeClient({
         session: {
           messages: async () => [
             { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'Audit passed.' }] },
           ],
+          promptAsync: async (params: any) => {
+            if (failPrimary && params?.agent === 'auditor-loop' && params?.model?.modelID === 'auditor') {
+              failPrimary = false
+              const err = new Error('Request failed')
+              ;(err as any).data = { message: 'You have reached your usage limit', statusCode: 429 }
+              throw err
+            }
+          },
         },
       })
       const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/auditor-2'] } })
@@ -2732,10 +2464,11 @@ describe('stall handling terminates with stall timeout when configured cap is re
         phase: 'coding',
         totalSections: 0,
         auditCount: 0,
-        auditorFallbackIndex: 1,
+        auditorFallbackIndex: 0,
         auditorVariant: 'audit-high',
       })
       loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
 
       await recordCoderHandoff(loop, state.sessionId)
 
@@ -2747,12 +2480,13 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
+      expect(loopService.getActiveState(state.loopName)!.auditorFallbackIndex).toBe(1)
       const auditorPrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
-      expect(auditorPrompts.length).toBeGreaterThan(0)
-      for (const call of auditorPrompts) {
-        expect((call.params as any)?.model).toEqual({ providerID: 'fb', modelID: 'auditor-2' })
-        expect((call.params as any)?.variant).toBeUndefined()
-      }
+      expect(auditorPrompts).toHaveLength(2)
+      expect((auditorPrompts[0].params as any)?.model).toEqual({ providerID: 'test', modelID: 'auditor' })
+      expect((auditorPrompts[0].params as any)?.variant).toBe('audit-high')
+      expect((auditorPrompts[1].params as any)?.model).toEqual({ providerID: 'fb', modelID: 'auditor-2' })
+      expect((auditorPrompts[1].params as any)?.variant).toBeUndefined()
     })
 
     test('model fallback omits variant when model is undefined', async () => {
@@ -2762,26 +2496,27 @@ describe('stall handling terminates with stall timeout when configured cap is re
           messages: async () => [
             { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'Audit passed.' }] },
           ],
-          promptAsync: async () => {
-            if (failCount > 0) {
+          promptAsync: async (params: any) => {
+            if (params?.agent === 'lead-loop' && failCount > 0) {
               failCount--
               throw Object.assign(new Error('simulated model failure'), { name: 'TestError', data: { message: 'simulated model failure' } })
             }
           },
         },
       })
-      const { loop } = buildRuntime({ client, loopConfig: { executionModel: 'test/model' } })
+      const { loop } = buildRuntime({ client, loopConfig: { auditorModel: 'test/model' } })
 
       const state = makeLoopState({
         phase: 'auditing',
         totalSections: 0,
         auditCount: 1,
         executionModel: 'test/model',
-        executionVariant: 'thinking-max',
+        auditorModel: 'test/model',
+        auditorVariant: 'thinking-max',
       })
       loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // Add a bug finding so the audit is dirty and transitions back to coding
       reviewFindingsRepo.write({
         projectId: PROJECT_ID,
         loopName: state.loopName,
@@ -2801,12 +2536,16 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      // Model-based attempts should have been made (and failed)
-      const codePrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop')
-      expect(codePrompts.length).toBeGreaterThan(0)
-      // After model fails, fallback without model should NOT send variant
-      const fallbackPrompts = codePrompts.filter(c => !(c.params as any)?.variant)
-      expect(fallbackPrompts.length).toBeGreaterThan(0)
+      const leadPrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
+      expect(leadPrompts).toHaveLength(3)
+      const modelPrompts = leadPrompts.filter(c => (c.params as any)?.variant === 'thinking-max')
+      expect(modelPrompts).toHaveLength(2)
+      for (const call of modelPrompts) {
+        expect((call.params as any)?.model).toEqual({ providerID: 'test', modelID: 'model' })
+      }
+      const fallbackPrompts = leadPrompts.filter(c => !(c.params as any)?.variant)
+      expect(fallbackPrompts).toHaveLength(1)
+      expect((fallbackPrompts[0].params as any)?.model).toBeUndefined()
     })
 
     test('post-action prompt with no configured model sends auditor model and auditor variant', async () => {
@@ -2927,9 +2666,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
   })
 
   describe('provider limit abort', () => {
-    test('retry event with usage-limit message terminates', async () => {
+    test('retry status event with usage-limit message leaves the loop running and the model index unchanged', async () => {
       const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client })
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a'] } })
 
       const state = makeLoopState({ phase: 'coding' })
       loopService.setState(state.loopName, state)
@@ -2943,14 +2682,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
     test('generic retry event does not terminate', async () => {
@@ -2977,33 +2716,70 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(abortCalls.length).toBe(0)
     })
 
-    test('session.error APIError 403 terminates', async () => {
-      const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client })
+    test('session.error APIError 403 waits and retries the single model instead of terminating', async () => {
+      vi.useFakeTimers()
+      try {
+        const { client, calls } = createFakeForgeClient()
+        const { loop } = buildRuntime({ client })
 
-      const state = makeLoopState({ phase: 'coding' })
-      loopService.setState(state.loopName, state)
-      loopService.registerLoopSession(state.sessionId, state.loopName)
+        const state = makeLoopState({ phase: 'coding' })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      await loop.tick({
-        type: 'session.error',
-        properties: {
-          sessionID: state.sessionId,
-          error: { name: 'APIError', data: { message: 'forbidden', statusCode: 403 } },
-        },
-      })
+        await loop.tick({
+          type: 'session.error',
+          properties: {
+            sessionID: state.sessionId,
+            error: { name: 'APIError', data: { message: 'forbidden', statusCode: 403 } },
+          },
+        })
 
-      const afterState = loopService.getAnyState(state.loopName)
-      expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+        const afterState = loopService.getActiveState(state.loopName)
+        expect(afterState).not.toBeNull()
+        expect(afterState!.active).toBe(true)
+        expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+        expect(afterState!.terminationReason).toBeUndefined()
+        expect(calls.filter(c => c.method === 'session.abort')).toHaveLength(0)
 
-      const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+        await vi.advanceTimersByTimeAsync(60_500)
+        const leadPrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
+        expect(leadPrompts).toHaveLength(1)
+        expect(leadPrompts[0].params).toMatchObject({ model: { providerID: 'test', modelID: 'auditor' } })
+      } finally {
+        vi.useRealTimers()
+      }
     })
 
-    test('session.error ProviderAuthError terminates in coding phase', async () => {
+    test('a duplicate provider error during the wait does not resend early', async () => {
+      vi.useFakeTimers()
+      try {
+        const { client, calls } = createFakeForgeClient()
+        const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a'] } })
+        const state = makeLoopState({ phase: 'coding', auditorFallbackIndex: 1 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession(state.sessionId, state.loopName)
+        const refuse = () => loop.tick({
+          type: 'session.error',
+          properties: {
+            sessionID: state.sessionId,
+            error: { name: 'APIError', data: { message: 'forbidden', statusCode: 403 } },
+          },
+        })
+        const prompts = () => calls.filter(c => c.method === 'session.promptAsync')
+
+        await refuse()
+        await refuse()
+        expect(prompts()).toHaveLength(0)
+
+        await vi.advanceTimersByTimeAsync(60_500)
+        expect(prompts()).toHaveLength(1)
+        expect(prompts()[0].params).toMatchObject({ model: { providerID: 'test', modelID: 'auditor' } })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('session.error ProviderAuthError stays active in coding phase', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
 
@@ -3019,14 +2795,13 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
     test('session.error UnknownError without limit text does not terminate', async () => {
@@ -3053,7 +2828,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(abortCalls.length).toBe(0)
     })
 
-    test('auditing phase usage-limit error terminates instead of rotating', async () => {
+    test('auditing phase usage-limit error waits instead of rotating or terminating', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
 
@@ -3069,21 +2844,20 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
 
-      // Should NOT have rotated to coding
       const createCalls = calls.filter(c => c.method === 'session.create')
       expect(createCalls.length).toBe(0)
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
-    test('stale session provider-limit error terminates the active loop', async () => {
+    test('stale session provider-limit error is ignored and leaves the active loop running', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
 
@@ -3091,12 +2865,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ sessionId: originalSessionId, phase: 'coding' })
       loop.start({ state })
 
-      // Simulate session rotation: new session becomes current
       const rotatedSessionId = 'rotated-session-id'
       const rotatedState = makeLoopState({ sessionId: rotatedSessionId, phase: 'coding' })
       loop.restart(state.loopName, { newState: rotatedState, newSessionId: rotatedSessionId })
 
-      // Stale session emits a provider-limit error
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -3105,14 +2877,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
     test('stale session non-provider-limit error does not terminate', async () => {
@@ -3145,7 +2917,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(abortCalls.length).toBe(0)
     })
 
-    test('stale audit session provider-limit error terminates the active loop', async () => {
+    test('stale audit session provider-limit error is ignored and leaves the active loop running', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
 
@@ -3153,7 +2925,6 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ sessionId: codingSessionId, phase: 'coding' })
       loop.start({ state })
 
-      // Register an audit session (simulates audit creation replacing the coding session)
       const auditSessionId = 'audit-session-id'
       loop.registerSessionReverseIndex(auditSessionId, state.loopName)
       loopService.replaceSession(state.loopName, {
@@ -3161,14 +2932,12 @@ describe('stall handling terminates with stall timeout when configured cap is re
         phase: 'auditing',
       })
 
-      // Rotate back to coding (simulates post-audit rotation)
       const newCodingSessionId = 'new-coding-session-id'
       loop.restart(state.loopName, {
         newState: makeLoopState({ sessionId: newCodingSessionId, phase: 'coding' }),
         newSessionId: newCodingSessionId,
       })
 
-      // The retired audit session emits a provider-limit error
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -3177,17 +2946,17 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
-    test('child session provider-limit retry terminates the owning loop', async () => {
+    test('child session provider-limit retry event leaves the owning loop active and the lead fallback index unchanged', async () => {
       const { client, calls } = createFakeForgeClient()
       const parentLookup = new Map<string, string>()
       const { loop } = buildRuntime({
@@ -3199,11 +2968,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ sessionId: codingSessionId, phase: 'coding' })
       loop.start({ state })
 
-      // Register a child session whose parent is the coding session
       const childSessionId = 'child-session-id'
       parentLookup.set(childSessionId, codingSessionId)
 
-      // Child session emits a provider-limit retry status
       await loop.tick({
         type: 'session.status',
         properties: {
@@ -3212,14 +2979,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
     test('generic child session retry does not terminate', async () => {
@@ -3254,9 +3021,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(abortCalls.length).toBe(0)
     })
 
-    test('transient ancestry lookup rejection does not reject retry status handling and leaves loop running', async () => {
+    test('retry status events are handled without loop resolution and leave the loop running', async () => {
       const fake = createFakeForgeClient()
-      const { loop, logs } = buildRuntime({
+      const { loop } = buildRuntime({
         client: fake.client,
         getParentSessionId: async () => { throw new Error('transient ancestry failure') },
       })
@@ -3280,10 +3047,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       const abortCalls = fake.calls.filter(c => c.method === 'session.abort')
       expect(abortCalls.length).toBe(0)
-      expect(logs.some(l => l.level === 'error' && l.message.includes('ancestry lookup failed'))).toBe(true)
     })
 
-    test('persisted assistant error with usage-limit text terminates as provider_limit', async () => {
+    test('persisted assistant error with usage-limit text waits and stays active', async () => {
       const { client, calls } = createFakeForgeClient({
         session: {
           messages: async () => [
@@ -3306,7 +3072,6 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ phase: 'coding' })
       loopService.setState(state.loopName, state)
 
-      // Send busy then idle to trigger runCodingPhase
       await loop.tick({
         type: 'session.status',
         properties: { sessionID: state.sessionId, status: { type: 'busy' } },
@@ -3316,17 +3081,16 @@ describe('stall handling terminates with stall timeout when configured cap is re
         properties: { sessionID: state.sessionId, status: { type: 'idle' } },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
-    test('persisted assistant ProviderAuthError terminates as provider_limit', async () => {
+    test('persisted assistant ProviderAuthError waits and stays active', async () => {
       const { client } = createFakeForgeClient({
         session: {
           messages: async () => [
@@ -3358,14 +3122,13 @@ describe('stall handling terminates with stall timeout when configured cap is re
         properties: { sessionID: state.sessionId, status: { type: 'idle' } },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.terminationReason).toBeUndefined()
     })
 
-    test('persisted assistant error with 403 status terminates as provider_limit', async () => {
+    test('persisted assistant error with 403 status waits and stays active', async () => {
       const { client } = createFakeForgeClient({
         session: {
           messages: async () => [
@@ -3397,11 +3160,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
         properties: { sessionID: state.sessionId, status: { type: 'idle' } },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.terminationReason).toBeUndefined()
     })
 
     test('persisted assistant error with 429 does not terminate as provider_limit', async () => {
@@ -3535,8 +3297,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
     })
 
-    test('audit prompt send failure with no configured fallback terminates', async () => {
-      const { client } = createFakeForgeClient({
+    test('audit prompt send failure with no configured fallback waits instead of terminating', async () => {
+      const { client, calls } = createFakeForgeClient({
         session: {
           messages: async () => makeCodingIdleMessages(),
           promptAsync: async (params: any) => auditLimitPromptAsync(params),
@@ -3550,15 +3312,18 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       await driveAuditSend(loop, state)
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(0)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+
+      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
+      expect(auditorCalls).toHaveLength(1)
     })
 
-    test('two configured fallbacks where every send is limited re-dispatches twice then terminates', async () => {
+    test('two configured fallbacks where every send is limited re-dispatch twice, wrap to the first model and wait', async () => {
       const { client, calls } = createFakeForgeClient({
         session: {
           messages: async () => makeCodingIdleMessages(),
@@ -3573,19 +3338,18 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       await driveAuditSend(loop, state)
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(2)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
 
       const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
-      // initial (test/auditor) + resend #1 (fb/a) + resend #2 (fb/b)
       expect(auditorCalls.length).toBe(3)
     })
 
-    test('a real provider limit on a loop with empty state auditorFallbackModels terminates instead of using config fallbacks', async () => {
+    test('a real provider limit on a loop with empty state auditorFallbackModels waits instead of using config fallbacks or terminating', async () => {
       const { client, calls } = createFakeForgeClient({
         session: {
           messages: async () => makeCodingIdleMessages(),
@@ -3600,12 +3364,12 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       await driveAuditSend(loop, state)
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(0)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
 
       const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
       expect(auditorCalls).toHaveLength(1)
@@ -3649,8 +3413,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'explicit', modelID: 'fb' } })
     })
 
-    test('coding phase provider limit still terminates immediately and leaves auditorFallbackIndex at 0', async () => {
-      const { client } = createFakeForgeClient()
+    test('coding phase provider limit error advances the fallback chain and resends on the fallback model', async () => {
+      const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/auditor-2'] } })
 
       const state = makeLoopState({ phase: 'coding' })
@@ -3658,16 +3422,19 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(0)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('coding')
+      expect(afterState!.auditorFallbackIndex).toBe(1)
+      const leadPrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
+      expect(leadPrompts).toHaveLength(1)
+      expect(leadPrompts[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
+      expect((leadPrompts[0].params as any).parts?.[0]?.text).toContain('provider limit')
     })
 
     test('no loop_transitions row is written for a fallback advance', async () => {
@@ -3714,11 +3481,11 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // A provider-limit retry triggers the fallback, which aborts the session
+      // A provider-limit error triggers the fallback, which aborts the session
       // internally and re-dispatches on the fallback model.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
@@ -3783,11 +3550,6 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // Original prompt fails: retry + error (duplicate) → one advance to index 1.
-      await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
-      })
       await loop.tick({
         type: 'session.error',
         properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
@@ -3797,92 +3559,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(afterState!.active).toBe(true)
       expect(afterState!.auditorFallbackIndex).toBe(1)
 
-      // The fallback prompt begins its own lifecycle.
       await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
 
-      // A genuine limit from the fallback prompt must advance to the next entry.
-      await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
-      })
-
-      afterState = loopService.getActiveState(state.loopName)
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('auditing')
-      expect(afterState!.auditorFallbackIndex).toBe(2)
-
-      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
-      expect(auditorCalls).toHaveLength(2)
-      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'a' } })
-      expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'b' } })
-    })
-
-    test('single primary retry then fallback busy then a single fallback retry advances exactly once more', async () => {
-      const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a', 'fb/b'] } })
-
-      const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0 })
-      loopService.setState(state.loopName, state)
-      loopService.registerLoopSession(state.sessionId, state.loopName)
-
-      // The primary emits ONLY a single retry-limit signal (no error companion),
-      // so the companion coalescing budget stays at zero after the advance.
-      await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
-      })
-
-      let afterState = loopService.getActiveState(state.loopName)
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.auditorFallbackIndex).toBe(1)
-
-      // The fallback prompt begins its own lifecycle.
-      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
-
-      // A single fallback retry must NOT be absorbed as the primary's companion;
-      // it is a genuine failure of the replacement prompt and advances to #2.
-      await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
-      })
-
-      afterState = loopService.getActiveState(state.loopName)
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('auditing')
-      expect(afterState!.auditorFallbackIndex).toBe(2)
-
-      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
-      expect(auditorCalls).toHaveLength(2)
-      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'a' } })
-      expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'b' } })
-    })
-
-    test('primary retry then fallback busy then a replacement-only provider-limit error advances to the next fallback', async () => {
-      const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a', 'fb/b'] } })
-
-      const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0 })
-      loopService.setState(state.loopName, state)
-      loopService.registerLoopSession(state.sessionId, state.loopName)
-
-      // The primary emits a single retry-limit signal: advance 0→1 and
-      // re-dispatch on fb/a.
-      await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
-      })
-
-      let afterState = loopService.getActiveState(state.loopName)
-      expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('auditing')
-      expect(afterState!.auditorFallbackIndex).toBe(1)
-
-      // The replacement prompt begins its own lifecycle, closing the companion window.
-      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
-
-      // The replacement fails with ONLY a provider-limit session.error (no
-      // preceding retry). This is a genuine failure of the active replacement
-      // prompt and must NOT be absorbed as the primary's companion.
       await loop.tick({
         type: 'session.error',
         properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
@@ -3899,7 +3577,78 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'b' } })
     })
 
-    test('replacement-only provider-limit error with no remaining fallback exhausts the chain and terminates', async () => {
+    test('single primary error then fallback busy then a single fallback error advances exactly once more', async () => {
+      const { client, calls } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a', 'fb/b'] } })
+
+      const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0 })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      await loop.tick({
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+      })
+
+      let afterState = loopService.getActiveState(state.loopName)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex).toBe(1)
+
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
+
+      await loop.tick({
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+      })
+
+      afterState = loopService.getActiveState(state.loopName)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.auditorFallbackIndex).toBe(2)
+
+      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
+      expect(auditorCalls).toHaveLength(2)
+      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'a' } })
+      expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'b' } })
+    })
+
+    test('primary error then fallback busy then a replacement-only provider-limit error advances to the next fallback', async () => {
+      const { client, calls } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a', 'fb/b'] } })
+
+      const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0 })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      await loop.tick({
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+      })
+
+      let afterState = loopService.getActiveState(state.loopName)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.auditorFallbackIndex).toBe(1)
+
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
+
+      await loop.tick({
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+      })
+
+      afterState = loopService.getActiveState(state.loopName)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.auditorFallbackIndex).toBe(2)
+
+      const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
+      expect(auditorCalls).toHaveLength(2)
+      expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'a' } })
+      expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'b' } })
+    })
+
+    test('replacement-only provider-limit error with no remaining fallback wraps to the first model and waits instead of terminating', async () => {
       const { client, calls } = createFakeForgeClient()
       const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a'] } })
 
@@ -3907,31 +3656,26 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // The primary emits a single retry-limit signal: advance 0→1 and
-      // re-dispatch on fb/a.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
       expect(afterState!.active).toBe(true)
       expect(afterState!.auditorFallbackIndex).toBe(1)
 
-      // The replacement begins its lifecycle, then fails with only a
-      // provider-limit error — no remaining fallback, so the chain exhausts.
       await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
       await loop.tick({
         type: 'session.error',
         properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
-      const finalState = loopService.getAnyState(state.loopName)
+      const finalState = loopService.getActiveState(state.loopName)
       expect(finalState).not.toBeNull()
-      expect(finalState!.active).toBe(false)
-      expect(finalState!.status).toBe('errored')
-      expect(finalState!.terminationReason).toContain('provider_limit:')
-      expect(finalState!.auditorFallbackIndex).toBe(1)
+      expect(finalState!.active).toBe(true)
+      expect(finalState!.terminationReason).toBeUndefined()
+      expect(finalState!.auditorFallbackIndex ?? 0).toBe(0)
 
       const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
       expect(auditorCalls).toHaveLength(1)
@@ -3965,8 +3709,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       // handler holds the state lock, aborts the session (queuing an
       // AbortError), and sends the fallback prompt, held in-flight at sendGate.
       const retryP = loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       await sendStarted // fallback resend is in-flight; internalFallbackAborts is set
 
@@ -4017,11 +3761,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // The original failure emits a retry status and a duplicate error. The
-      // retry advances 0→1 and sends fallback #1, held in-flight at sendGate.
+      // The first error advances 0→1 and sends fallback #1, held in-flight at sendGate.
       const retryP = loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       await sendStarted // fallback #1 is in-flight; coalescedLimitSessions is set
 
@@ -4051,8 +3794,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       // A genuine limit from the replacement prompt still advances normally.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       afterState = loopService.getActiveState(state.loopName)
       expect(afterState!.active).toBe(true)
@@ -4078,16 +3821,16 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // The primary emits TWO retry-limit signals for the SAME failed prompt
+      // The primary emits TWO provider-limit errors for the SAME failed prompt
       // before the replacement (fb/a) begins its own lifecycle (no busy yet).
       // Both belong to the one failure and must advance the chain exactly once.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       const afterState = loopService.getActiveState(state.loopName)
@@ -4129,8 +3872,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       // Begin the fallback re-dispatch (held in-flight at sendGate, holding the
       // state lock). While it is held, the fast fallback emits busy then idle.
       const retryP = loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       await sendStarted // fallback resend is in-flight; idle-gate marker pending
 
@@ -4187,7 +3930,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
     })
 
-    test('persisted provider-limit in auditing assistant error with no fallback terminates', async () => {
+    test('persisted provider-limit in auditing assistant error with no fallback waits and stays active', async () => {
       const { client } = createFakeForgeClient({
         session: { messages: async () => persistedAuditLimitMessage() },
       })
@@ -4199,12 +3942,12 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'idle' } } })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(0)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
     })
 
     test('session.error ProviderAuthError on the current audit session re-dispatches on the fallback auditor model', async () => {
@@ -4231,7 +3974,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
     })
 
-    test('stale (non-current) audit session provider-limit error with a configured fallback terminates and leaves auditorFallbackIndex at 0', async () => {
+    test('stale (non-current) audit session provider-limit error with a configured fallback is ignored and keeps auditorFallbackIndex at 0', async () => {
       const { client } = createFakeForgeClient()
       const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/auditor-2'] } })
 
@@ -4239,26 +3982,22 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ sessionId: auditSessionId, phase: 'auditing' })
       loop.start({ state })
 
-      // Rotate to a new current audit session; the old one becomes stale.
       const newAuditSessionId = 'new-audit-session-id'
       loop.restart(state.loopName, {
         newState: makeLoopState({ sessionId: newAuditSessionId, phase: 'auditing' }),
         newSessionId: newAuditSessionId,
       })
 
-      // The retired audit session emits a provider-limit error. It is stale, so
-      // the choke point must decline to fall back and the loop must terminate.
       await loop.tick({
         type: 'session.error',
         properties: { sessionID: auditSessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-      expect(afterState!.auditorFallbackIndex).toBe(0)
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.terminationReason).toBeUndefined()
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
     })
 
     test('delayed old-prompt abort after busy is consumed; a limit after busy advances to the next entry', async () => {
@@ -4269,10 +4008,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // Original failure: retry advances 0→1 and re-dispatches on fb/a.
+      // Original failure: error advances 0→1 and re-dispatches on fb/a.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
@@ -4335,8 +4074,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       // #2) and #2 succeeds. Each resend issues an internal abort on the same
       // reused session, so two AbortErrors are outstanding.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
@@ -4359,13 +4098,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(afterState!.phase).toBe('auditing')
       expect(afterState!.auditorFallbackIndex).toBe(2)
 
-      // A third, genuine abort is no longer suppressed and rotates to coding.
       await loop.tick({ type: 'session.error', properties: { sessionID: state.sessionId, error: { name: 'AbortError' } } })
       afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
       expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('coding')
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.sessionId).not.toBe(state.sessionId)
       expect(afterState!.auditorFallbackIndex).toBe(2)
+      expect(loopTransitionsRepo.listForLoop(PROJECT_ID, state.loopName).some(r => r.eventType === 'audit-session-aborted' && r.toPhase === 'auditing')).toBe(true)
     })
 
     test('a rejected internal abort leaves no marker, so a later genuine abort follows normal audit failure recovery', async () => {
@@ -4383,11 +4123,11 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // The provider-limit retry triggers a fallback re-dispatch whose internal
+      // The provider-limit error triggers a fallback re-dispatch whose internal
       // abort REJECTS because the session is already idle.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
@@ -4403,11 +4143,13 @@ describe('stall handling terminates with stall timeout when configured cap is re
       afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
       expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('coding')
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.sessionId).not.toBe(state.sessionId)
 
       const auditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
-      expect(auditorCalls).toHaveLength(1)
+      expect(auditorCalls).toHaveLength(2)
       expect(auditorCalls[0].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
+      expect(auditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
     })
 
     test('a queued abort-generated idle during fallback settlement is suppressed once the replacement prompt is pending', async () => {
@@ -4478,11 +4220,11 @@ describe('stall handling terminates with stall timeout when configured cap is re
       loopService.setState(state.loopName, state)
       loopService.registerLoopSession(state.sessionId, state.loopName)
 
-      // The provider-limit retry triggers a fallback re-dispatch whose internal
+      // The provider-limit error triggers a fallback re-dispatch whose internal
       // abort emits only a `session.status: idle` (no AbortError).
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
       if (queuedIdle) await queuedIdle
 
@@ -4504,8 +4246,12 @@ describe('stall handling terminates with stall timeout when configured cap is re
       afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
       expect(afterState!.active).toBe(true)
-      expect(afterState!.phase).toBe('coding')
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.sessionId).not.toBe(state.sessionId)
       expect(afterState!.auditorFallbackIndex).toBe(1)
+      const restartedAuditorCalls = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'auditor-loop')
+      expect(restartedAuditorCalls).toHaveLength(2)
+      expect(restartedAuditorCalls[1].params).toMatchObject({ model: { providerID: 'fb', modelID: 'auditor-2' } })
     })
 
     test('a provider-limit fallback advance is reset to 0 by the next successful audit, restoring primary model and variant', async () => {
@@ -4534,8 +4280,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       // First audit: the primary hits a provider limit (advances 0→1) and
       // re-dispatches on the fallback.
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       let afterState = loopService.getActiveState(state.loopName)
@@ -4576,8 +4322,573 @@ describe('stall handling terminates with stall timeout when configured cap is re
     })
   })
 
+  describe('handleProviderRetry', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    function buildMinionRuntime(config: Partial<PluginConfig> = {}) {
+      const parentLookup = new Map<string, string>()
+      const { client, calls } = createFakeForgeClient()
+      const { loop } = buildRuntime({
+        client,
+        loopConfig: config,
+        getParentSessionId: async (sid: string) => parentLookup.get(sid) ?? null,
+      })
+      const state = makeLoopState({
+        sessionId: 'lead-session',
+        phase: 'coding',
+        executionFallbackModels: ['exec/fb'],
+        auditorFallbackModels: ['aud/fb'],
+        executionFallbackIndex: 0,
+        auditorFallbackIndex: 0,
+      })
+      loop.start({ state })
+      return { loop, calls, parentLookup, state }
+    }
+
+    test('a minion provider limit moves only the minion chain', async () => {
+      const { loop, parentLookup, state } = buildMinionRuntime()
+      parentLookup.set('minion-1', 'lead-session')
+
+      const result = await loop.handleProviderRetry({
+        sessionId: 'minion-1',
+        agent: 'minion',
+        model: { providerID: 'test', modelID: 'model' },
+        error: { name: 'provider.rate-limit', statusCode: 429, message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })
+
+      expect(result).toEqual({ model: { providerID: 'exec', modelID: 'fb' }, variant: undefined, delayMs: 0 })
+      const afterState = loopService.getActiveState(state.loopName)!
+      expect(afterState.executionFallbackIndex).toBe(1)
+      expect(afterState.auditorFallbackIndex).toBe(0)
+      expect(afterState.active).toBe(true)
+    })
+
+    test('a lead provider limit moves only the lead chain', async () => {
+      const { loop, state } = buildMinionRuntime()
+
+      const result = await loop.handleProviderRetry({
+        sessionId: 'lead-session',
+        agent: 'lead-loop',
+        model: { providerID: 'test', modelID: 'auditor' },
+        error: { message: 'Third-party apps now draw from your extra usage, not your plan limits.' },
+        willRetry: true,
+        attempt: 1,
+      })
+
+      expect(result).toEqual({ model: { providerID: 'aud', modelID: 'fb' }, variant: undefined, delayMs: 0 })
+      const afterState = loopService.getActiveState(state.loopName)!
+      expect(afterState.auditorFallbackIndex).toBe(1)
+      expect(afterState.executionFallbackIndex).toBe(0)
+    })
+
+    test('two minions on the same refused model advance the execution chain once', async () => {
+      const { loop, parentLookup, state } = buildMinionRuntime()
+      parentLookup.set('minion-1', 'lead-session')
+      parentLookup.set('minion-2', 'lead-session')
+
+      const input = {
+        agent: 'minion',
+        model: { providerID: 'test', modelID: 'model' },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      }
+      const [first, second] = await Promise.all([
+        loop.handleProviderRetry({ ...input, sessionId: 'minion-1' }),
+        loop.handleProviderRetry({ ...input, sessionId: 'minion-2' }),
+      ])
+
+      expect(first).toEqual({ model: { providerID: 'exec', modelID: 'fb' }, variant: undefined, delayMs: 0 })
+      expect(second).toEqual({ model: { providerID: 'exec', modelID: 'fb' }, variant: undefined, delayMs: 0 })
+      expect(loopService.getActiveState(state.loopName)!.executionFallbackIndex).toBe(1)
+    })
+
+    test('an exhausted chain waits, wraps to the first model, backs off and never ends the loop', async () => {
+      const parentLookup = new Map<string, string>()
+      const { client, calls } = createFakeForgeClient()
+      const { loop } = buildRuntime({
+        client,
+        loopConfig: { auditorFallbackModels: ['fb/a'] },
+        getParentSessionId: async (sid: string) => parentLookup.get(sid) ?? null,
+      })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0 })
+      loop.start({ state })
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      const call = (providerID: string, modelID: string) => loop.handleProviderRetry({
+        sessionId: state.sessionId,
+        agent: 'lead-loop',
+        model: { providerID, modelID },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })
+
+      expect(await call('test', 'auditor')).toEqual({ model: { providerID: 'fb', modelID: 'a' }, variant: undefined, delayMs: 0 })
+      expect(await call('fb', 'a')).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 60_000 })
+      vi.setSystemTime(Date.now() + 60_000)
+      expect(await call('test', 'auditor')).toEqual({ model: { providerID: 'fb', modelID: 'a' }, variant: undefined, delayMs: 0 })
+      expect(await call('fb', 'a')).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 120_000 })
+      vi.setSystemTime(Date.now() + 120_000)
+      expect(await call('test', 'auditor')).toEqual({ model: { providerID: 'fb', modelID: 'a' }, variant: undefined, delayMs: 0 })
+      expect(await call('fb', 'a')).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 240_000 })
+      vi.setSystemTime(Date.now() + 240_000)
+      expect(await call('test', 'auditor')).toEqual({ model: { providerID: 'fb', modelID: 'a' }, variant: undefined, delayMs: 0 })
+      expect(await call('fb', 'a')).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 300_000 })
+      vi.setSystemTime(Date.now() + 300_000)
+      expect(await call('test', 'auditor')).toEqual({ model: { providerID: 'fb', modelID: 'a' }, variant: undefined, delayMs: 0 })
+      expect(await call('fb', 'a')).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 300_000 })
+
+      const afterState = loopService.getActiveState(state.loopName)!
+      expect(afterState.active).toBe(true)
+      expect(afterState.terminationReason).toBeUndefined()
+      expect(calls.filter(c => c.method === 'session.abort')).toHaveLength(0)
+      expect(calls.filter(c => c.method === 'session.promptAsync')).toHaveLength(0)
+    })
+
+    test('an exhausted chain with a default first model wraps to the first named fallback', async () => {
+      const { client } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { executionModel: undefined, auditorModel: undefined, auditorFallbackModels: ['fb/a', 'fb/b'] } })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, executionModel: undefined, auditorModel: undefined })
+      loop.start({ state })
+      const refuse = async (providerID: string, modelID: string) => {
+        const result = await loop.handleProviderRetry({
+          sessionId: state.sessionId,
+          agent: 'lead-loop',
+          model: { providerID, modelID },
+          error: { message: 'You have reached your usage limit' },
+          willRetry: true,
+          attempt: 1,
+        })
+        return [result?.model?.modelID, result?.delayMs]
+      }
+
+      expect(await refuse('host', 'default')).toEqual(['a', 0])
+      expect(await refuse('fb', 'a')).toEqual(['b', 0])
+      expect(await refuse('fb', 'b')).toEqual(['a', 60_000])
+      vi.setSystemTime(Date.now() + 60_000)
+      expect(await refuse('fb', 'a')).toEqual(['b', 0])
+      expect(await refuse('fb', 'b')).toEqual(['a', 120_000])
+    })
+
+    test('a single-model chain keeps that model and waits', async () => {
+      const { client } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: [] } })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0 })
+      loop.start({ state })
+
+      const first = await loop.handleProviderRetry({
+        sessionId: state.sessionId,
+        agent: 'lead-loop',
+        model: { providerID: 'test', modelID: 'auditor' },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })
+      vi.setSystemTime(Date.now() + 60_000)
+      const second = await loop.handleProviderRetry({
+        sessionId: state.sessionId,
+        agent: 'lead-loop',
+        model: { providerID: 'test', modelID: 'auditor' },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })
+
+      expect(first).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 60_000 })
+      expect(second).toEqual({ model: { providerID: 'test', modelID: 'auditor' }, variant: undefined, delayMs: 120_000 })
+      expect(loopService.getActiveState(state.loopName)!.active).toBe(true)
+      expect(loopService.getActiveState(state.loopName)!.auditorFallbackIndex ?? 0).toBe(0)
+    })
+
+    test('minions refused together share one wait instead of doubling it', async () => {
+      const { client } = createFakeForgeClient()
+      const parents = new Map<string, string>()
+      const { loop } = buildRuntime({ client, getParentSessionId: async (sid: string) => parents.get(sid) ?? null, loopConfig: { executionFallbackModels: [], auditorFallbackModels: [] } })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, executionModel: 'exec/only' })
+      loop.start({ state })
+      const refuse = (sessionId: string) => {
+        parents.set(sessionId, state.sessionId)
+        return loop.handleProviderRetry({
+          sessionId,
+          agent: 'minion',
+          model: { providerID: 'exec', modelID: 'only' },
+          error: { name: 'provider.auth', message: 'disabled', statusCode: 403 },
+          willRetry: false,
+          attempt: 1,
+        })
+      }
+
+      expect(await refuse('minion-a')).toMatchObject({ delayMs: 60_000 })
+      vi.setSystemTime(Date.now() + 10_000)
+      expect(await refuse('minion-b')).toMatchObject({ delayMs: 50_000 })
+      vi.setSystemTime(Date.now() + 50_000)
+      expect(await refuse('minion-a')).toMatchObject({ delayMs: 120_000 })
+      expect(await refuse('minion-b')).toMatchObject({ delayMs: 120_000 })
+    })
+
+    test('a loop on the default session model waits instead of retrying immediately', async () => {
+      const { client } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { executionModel: undefined, auditorModel: undefined, auditorFallbackModels: [] } })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, executionModel: undefined, auditorModel: undefined })
+      loop.start({ state })
+      const refuse = () => loop.handleProviderRetry({
+        sessionId: state.sessionId,
+        agent: 'lead-loop',
+        model: { providerID: 'host', modelID: 'default' },
+        error: { name: 'provider.auth', message: 'invalid key', statusCode: 401 },
+        willRetry: false,
+        attempt: 1,
+      })
+
+      expect(await refuse()).toEqual({ model: undefined, variant: undefined, delayMs: 60_000 })
+      vi.setSystemTime(Date.now() + 60_000)
+      expect(await refuse()).toEqual({ model: undefined, variant: undefined, delayMs: 120_000 })
+      expect(loopService.getActiveState(state.loopName)!.active).toBe(true)
+    })
+
+    test('backoff and refusal state reset after a handoff', async () => {
+      const { client } = createFakeForgeClient()
+      const { loop } = buildRuntime({ client, loopConfig: { auditorFallbackModels: ['fb/a'] } })
+      const state = makeLoopState({ phase: 'auditing', totalSections: 0, auditCount: 0 })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      const retry = (sessionId: string, providerID: string, modelID: string) => loop.handleProviderRetry({
+        sessionId,
+        agent: 'auditor-loop',
+        model: { providerID, modelID },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })
+
+      await retry(state.sessionId, 'test', 'auditor')
+      expect(await retry(state.sessionId, 'fb', 'a')).toMatchObject({ delayMs: 60_000 })
+      vi.setSystemTime(Date.now() + 60_000)
+      await retry(state.sessionId, 'test', 'auditor')
+      expect(await retry(state.sessionId, 'fb', 'a')).toMatchObject({ delayMs: 120_000 })
+
+      reviewFindingsRepo.write({
+        projectId: PROJECT_ID,
+        loopName: state.loopName,
+        file: 'src/a.ts',
+        line: 1,
+        severity: 'bug',
+        description: 'blocks completion',
+      })
+      await recordAuditorHandoff(loop, state.sessionId)
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'busy' } } })
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'idle' } } })
+
+      const rotated = loopService.getActiveState(state.loopName)!
+      expect(rotated.phase).toBe('coding')
+      expect(rotated.sessionId).not.toBe(state.sessionId)
+      expect(rotated.auditorFallbackIndex ?? 0).toBe(0)
+
+      await retry(rotated.sessionId, 'test', 'auditor')
+      expect(await retry(rotated.sessionId, 'fb', 'a')).toMatchObject({ delayMs: 60_000 })
+    })
+
+    test('returns null for context overflow and invalid requests that should keep OpenCode behaviour', async () => {
+      const { loop, state } = buildMinionRuntime()
+
+      expect(await loop.handleProviderRetry({
+        sessionId: 'lead-session',
+        agent: 'lead-loop',
+        model: { providerID: 'test', modelID: 'auditor' },
+        error: { name: 'provider.error', message: 'context length exceeded' },
+        willRetry: false,
+        attempt: 5,
+      })).toBeNull()
+      expect(await loop.handleProviderRetry({
+        sessionId: 'lead-session',
+        agent: 'lead-loop',
+        model: { providerID: 'test', modelID: 'auditor' },
+        error: { name: 'provider.invalid-request', statusCode: 400, message: 'bad tool schema' },
+        willRetry: true,
+        attempt: 1,
+      })).toBeNull()
+      expect(loopService.getActiveState(state.loopName)!.auditorFallbackIndex ?? 0).toBe(0)
+    })
+
+    test('a provider retry moves only once when willRetry is false or attempt reaches three for provider.* errors', async () => {
+      const { loop, parentLookup, state } = buildMinionRuntime()
+      parentLookup.set('minion-1', 'lead-session')
+
+      expect(await loop.handleProviderRetry({
+        sessionId: 'minion-1',
+        agent: 'minion',
+        model: { providerID: 'test', modelID: 'model' },
+        error: { name: 'provider.transport' },
+        willRetry: true,
+        attempt: 2,
+      })).toBeNull()
+      expect(loopService.getActiveState(state.loopName)!.executionFallbackIndex).toBe(0)
+
+      const moved = await loop.handleProviderRetry({
+        sessionId: 'minion-1',
+        agent: 'minion',
+        model: { providerID: 'test', modelID: 'model' },
+        error: { name: 'provider.transport' },
+        willRetry: false,
+        attempt: 2,
+      })
+      expect(moved).toEqual({ model: { providerID: 'exec', modelID: 'fb' }, variant: undefined, delayMs: 0 })
+      expect(loopService.getActiveState(state.loopName)!.executionFallbackIndex).toBe(1)
+    })
+
+    test('an orphan or non-loop session returns null', async () => {
+      const { loop } = buildMinionRuntime()
+      expect(await loop.handleProviderRetry({
+        sessionId: 'unknown-session',
+        agent: 'minion',
+        model: { providerID: 'test', modelID: 'model' },
+        error: { message: 'You have reached your usage limit' },
+        willRetry: true,
+        attempt: 1,
+      })).toBeNull()
+    })
+  })
+
+  describe('non-limit error budgets', () => {
+    test('repeated persisted assistant errors stop immediate retries without ending the loop', async () => {
+      const { client } = createFakeForgeClient({
+        session: {
+          messages: async () => [
+            {
+              info: {
+                role: 'assistant',
+                finish: 'stop',
+                error: { name: 'ProviderError', data: { message: 'provider failed' } },
+              },
+              parts: [{ type: 'text', text: '' }],
+            },
+          ],
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      const state = makeLoopState({ phase: 'coding', errorCount: 2 })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession(state.sessionId, state.loopName)
+
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'idle' } } })
+      await loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'idle' } } })
+
+      const afterState = loopService.getActiveState(state.loopName)
+      expect(afterState).not.toBeNull()
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.errorCount).toBe(3)
+      expect(afterState!.terminationReason).toBeUndefined()
+    })
+
+    test('repeated review errors stop immediate retries without ending the loop', async () => {
+      const { client } = createFakeForgeClient({
+        session: {
+          messages: async () => [
+            {
+              info: {
+                role: 'assistant',
+                finish: 'stop',
+                error: { name: 'UnknownError', data: { message: 'auditor crashed' } },
+              },
+              parts: [{ type: 'text', text: '' }],
+            },
+          ],
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      const state = makeLoopState({ phase: 'auditing', sessionId: 'audit-1', totalSections: 0, auditCount: 0 })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession('audit-1', state.loopName)
+
+      for (let i = 0; i < 4; i++) {
+        await loop.tick({ type: 'session.status', properties: { sessionID: 'audit-1', status: { type: 'idle' } } })
+      }
+
+      const afterState = loopService.getActiveState(state.loopName)
+      expect(afterState).not.toBeNull()
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.phase).toBe('auditing')
+      expect(afterState!.terminationReason).toBeUndefined()
+    })
+
+    test('repeated prompt send errors stop immediate retries without ending the loop', async () => {
+      vi.useFakeTimers()
+      try {
+        const { client } = createFakeForgeClient({
+          session: {
+            messages: async () => [
+              { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'no handoff' }] },
+            ],
+            promptAsync: async () => {
+              throw new Error('network boom')
+            },
+          },
+        })
+        const { loop } = buildRuntime({ client })
+        const state = makeLoopState({ phase: 'coding', totalSections: 0 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession(state.sessionId, state.loopName)
+
+        const firstTick = loop.tick({ type: 'session.status', properties: { sessionID: state.sessionId, status: { type: 'idle' } } })
+        await vi.advanceTimersByTimeAsync(10_000)
+        await firstTick
+        await vi.advanceTimersByTimeAsync(60_000)
+
+        const afterState = loopService.getActiveState(state.loopName)
+        expect(afterState).not.toBeNull()
+        expect(afterState!.active).toBe(true)
+        expect(afterState!.terminationReason).toBeUndefined()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('a max-retry assistant error is not counted repeatedly while a minion is busy', async () => {
+      vi.useFakeTimers()
+      try {
+        let statuses: Record<string, { type?: string }> = { 'child-1': { type: 'busy' } }
+        const { client } = createFakeForgeClient({
+          session: {
+            status: async () => statuses,
+            messages: async () => [
+              {
+                info: {
+                  role: 'assistant',
+                  finish: 'stop',
+                  error: { name: 'ProviderError', data: { message: 'provider failed' } },
+                },
+                parts: [{ type: 'text', text: '' }],
+              },
+            ],
+          },
+        })
+        const { loop } = buildRuntime({
+          client,
+          getParentSessionId: async (sessionId) => (sessionId === 'child-1' ? 'coder-1' : null),
+        })
+        const state = makeLoopState({ phase: 'coding', sessionId: 'coder-1', errorCount: 2, totalSections: 0 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession('coder-1', state.loopName)
+
+        await loop.tick({ type: 'session.status', properties: { sessionID: 'coder-1', status: { type: 'idle' } } })
+        await loop.tick({ type: 'session.status', properties: { sessionID: 'coder-1', status: { type: 'idle' } } })
+        expect(loopService.getActiveState(state.loopName)!.errorCount).toBe(2)
+        expect(loopService.getActiveState(state.loopName)!.active).toBe(true)
+
+        statuses = {}
+        await vi.advanceTimersByTimeAsync(1700)
+
+        const afterState = loopService.getActiveState(state.loopName)
+        expect(afterState).not.toBeNull()
+        expect(afterState!.active).toBe(true)
+        expect(afterState!.errorCount).toBe(3)
+        expect(afterState!.terminationReason).toBeUndefined()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('recovery after a failed review creation retries the review', async () => {
+      vi.useFakeTimers()
+      try {
+        let createAttempts = 0
+        const { client } = createFakeForgeClient({
+          session: {
+            messages: async () => [
+              { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'done' }] },
+            ],
+            create: async () => {
+              createAttempts += 1
+              if (createAttempts <= 3) throw new Error('session create failed')
+              return { id: 'audit-recovered' }
+            },
+          },
+        })
+        const { loop } = buildRuntime({ client })
+        const state = makeLoopState({ phase: 'coding', sessionId: 'coder-1', totalSections: 0, auditCount: 0 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession('coder-1', state.loopName)
+        await recordCoderHandoff(loop, 'coder-1')
+
+        const firstIdle = loop.tick({ type: 'session.status', properties: { sessionID: 'coder-1', status: { type: 'idle' } } })
+        await vi.advanceTimersByTimeAsync(2000)
+        await firstIdle
+
+        const afterFailure = loopService.getActiveState(state.loopName)
+        expect(afterFailure).not.toBeNull()
+        expect(afterFailure!.active).toBe(true)
+        expect(afterFailure!.terminationReason).toBeUndefined()
+
+        await loop.tick({ type: 'session.status', properties: { sessionID: 'coder-1', status: { type: 'idle' } } })
+        const afterRecovery = loopService.getActiveState(state.loopName)
+        expect(afterRecovery).not.toBeNull()
+        expect(afterRecovery!.active).toBe(true)
+        expect(afterRecovery!.phase).toBe('auditing')
+        expect(afterRecovery!.sessionId).toBe('audit-recovered')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('pause clears a pending provider wait', async () => {
+      vi.useFakeTimers()
+      try {
+        const { client, calls } = createFakeForgeClient()
+        const { loop } = buildRuntime({ client })
+        const state = makeLoopState({ phase: 'coding', sessionId: 'coder-1', totalSections: 0 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession('coder-1', state.loopName)
+
+        await loop.tick({
+          type: 'session.error',
+          properties: { sessionID: 'coder-1', error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+        })
+
+        const outcome = await loop.pause(state.loopName)
+        expect(outcome.kind).toBe('paused')
+        await vi.advanceTimersByTimeAsync(70_000)
+        expect(calls.filter(c => c.method === 'session.promptAsync')).toHaveLength(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('cancel clears a pending provider wait', async () => {
+      vi.useFakeTimers()
+      try {
+        const { client, calls } = createFakeForgeClient()
+        const { loop } = buildRuntime({ client })
+        const state = makeLoopState({ phase: 'coding', sessionId: 'coder-1', totalSections: 0 })
+        loopService.setState(state.loopName, state)
+        loopService.registerLoopSession('coder-1', state.loopName)
+
+        await loop.tick({
+          type: 'session.error',
+          properties: { sessionID: 'coder-1', error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
+        })
+
+        await loop.cancel(state.loopName)
+        await vi.advanceTimersByTimeAsync(70_000)
+        expect(calls.filter(c => c.method === 'session.promptAsync')).toHaveLength(0)
+        expect(loopService.getAnyState(state.loopName)?.status).toBe('cancelled')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
   describe('child session error resolution via ancestor chain', () => {
-    test('child session session.error with provider limit terminates the owning loop', async () => {
+    test('child session session.error with provider limit leaves the owning loop active and the lead fallback index unchanged', async () => {
       const { client, calls } = createFakeForgeClient()
       const parentLookup = new Map<string, string>()
       const { loop } = buildRuntime({
@@ -4589,11 +4900,9 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const state = makeLoopState({ sessionId: codingSessionId, phase: 'coding' })
       loop.start({ state })
 
-      // Register a child session whose parent is the coding session
       const childSessionId = 'child-session-id'
       parentLookup.set(childSessionId, codingSessionId)
 
-      // Child session emits a provider-limit error
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -4602,14 +4911,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
+      expect(afterState!.active).toBe(true)
+      expect(afterState!.auditorFallbackIndex ?? 0).toBe(0)
+      expect(afterState!.terminationReason).toBeUndefined()
 
       const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(abortCalls.length).toBe(0)
     })
 
     test('child session session.error without provider limit does not terminate', async () => {
@@ -4675,17 +4984,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
   describe('reverse index lifecycle', () => {
     test('unregisterSessionReverseIndex removes session from reverse index', async () => {
-      const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client })
+      const { client } = createFakeForgeClient()
+      const { loop, logs } = buildRuntime({ client })
 
       const state = makeLoopState({ sessionId: 'session-1', phase: 'coding' })
       loop.start({ state })
 
-      // Register session-2 in reverse index (simulating a path that doesn't call start)
       loop.registerSessionReverseIndex('session-2', state.loopName)
 
-      // session-2 should resolve to the loop via reverse index
-      // (verified by emitting an error that should be handled)
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -4694,24 +5000,17 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      // The error should have terminated the loop because session-2 resolves via reverse index
-      const afterRegister = loopService.getAnyState(state.loopName)
+      const afterRegister = loopService.getActiveState(state.loopName)
       expect(afterRegister).not.toBeNull()
-      expect(afterRegister!.active).toBe(false)
-      expect(afterRegister!.terminationReason).toContain('provider_limit:')
+      expect(afterRegister!.active).toBe(true)
+      expect(logs.some(l => l.message.includes('ignoring provider limit error from non-current session session-2 for test-loop'))).toBe(true)
 
-      // Track abort calls before the unregister test
-      const abortCallsBefore = calls.filter(c => c.method === 'session.abort').length
-
-      // Restart the loop to test unregister
       const newState = makeLoopState({ sessionId: 'session-3', phase: 'coding' })
       loop.restart(state.loopName, { newState, newSessionId: 'session-3' })
 
-      // Register session-4 and then unregister it
       loop.registerSessionReverseIndex('session-4', state.loopName)
       loop.unregisterSessionReverseIndex('session-4')
 
-      // session-4 error should be ignored (not resolved to any loop)
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -4723,26 +5022,21 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const afterUnregister = loopService.getActiveState(state.loopName)
       expect(afterUnregister).not.toBeNull()
       expect(afterUnregister!.active).toBe(true)
-
-      // No new abort calls should have been made after the unregister test
-      const abortCallsAfter = calls.filter(c => c.method === 'session.abort').length
-      expect(abortCallsAfter).toBe(abortCallsBefore)
+      expect(logs.some(l => l.message.includes('session-4') && l.message.includes('ignoring provider limit error'))).toBe(false)
     })
 
     test('restart retains old session in reverse index', async () => {
-      const { client, calls } = createFakeForgeClient()
-      const { loop } = buildRuntime({ client })
+      const { client } = createFakeForgeClient()
+      const { loop, logs } = buildRuntime({ client })
 
       const originalSessionId = 'original-session-id'
       const state = makeLoopState({ sessionId: originalSessionId, phase: 'coding' })
       loop.start({ state })
 
-      // Restart with new session
       const newSessionId = 'new-session-id'
       const newState = makeLoopState({ sessionId: newSessionId, phase: 'coding' })
       loop.restart(state.loopName, { newState, newSessionId: newSessionId })
 
-      // Old session should still resolve via reverse index
       await loop.tick({
         type: 'session.error',
         properties: {
@@ -4751,14 +5045,10 @@ describe('stall handling terminates with stall timeout when configured cap is re
         },
       })
 
-      const afterState = loopService.getAnyState(state.loopName)
+      const afterState = loopService.getActiveState(state.loopName)
       expect(afterState).not.toBeNull()
-      expect(afterState!.active).toBe(false)
-      expect(afterState!.status).toBe('errored')
-      expect(afterState!.terminationReason).toContain('provider_limit:')
-
-      const abortCalls = calls.filter(c => c.method === 'session.abort')
-      expect(abortCalls.length).toBeGreaterThan(0)
+      expect(afterState!.active).toBe(true)
+      expect(logs.some(l => l.message.includes('ignoring provider limit error from non-current session original-session-id for test-loop'))).toBe(true)
     })
   })
 
@@ -4891,13 +5181,13 @@ describe('stall handling terminates with stall timeout when configured cap is re
         vi.useRealTimers()
       }
 
-      const codePrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop')
-      expect(codePrompts.length).toBe(1)
+      const leadPrompts = calls.filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
+      expect(leadPrompts.length).toBe(1)
     })
   })
 
   describe('handoff turn-end gates', () => {
-    function promptTexts(calls: RecordedCall[], sessionID: string, agent?: 'code-loop' | 'auditor-loop'): string[] {
+    function promptTexts(calls: RecordedCall[], sessionID: string, agent?: string): string[] {
       return calls
         .filter(c => c.method === 'session.promptAsync'
           && (c.params as any)?.sessionID === sessionID
@@ -4905,7 +5195,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
         .map(c => ((c.params as any)?.parts as Array<{ text?: string }> | undefined)?.[0]?.text ?? '')
     }
 
-    function handoffNudgeTexts(calls: RecordedCall[], sessionID: string, agent?: 'code-loop' | 'auditor-loop'): string[] {
+    function handoffNudgeTexts(calls: RecordedCall[], sessionID: string, agent?: string): string[] {
       return promptTexts(calls, sessionID, agent).filter(text => text.includes('You ended your turn without calling `loop-handoff`.'))
     }
 
@@ -4939,7 +5229,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: state.sessionId } })
 
-      expect(handoffNudgeTexts(calls, state.sessionId, 'code-loop')).toHaveLength(1)
+      expect(handoffNudgeTexts(calls, state.sessionId, 'lead-loop')).toHaveLength(1)
       expect(loopService.getActiveState(state.loopName)!.active).toBe(true)
     })
 
@@ -4962,56 +5252,6 @@ describe('stall handling terminates with stall timeout when configured cap is re
       await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: state.sessionId } })
 
       expect(loopService.getActiveState(state.loopName)!.phase).toBe('auditing')
-    })
-
-    test('a rotation that reuses the same coder session and iteration starts a fresh nudge budget of three', async () => {
-      const { client, calls } = createFakeForgeClient({
-        session: {
-          messages: async () => [
-            { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'turn reply' }] },
-          ],
-        },
-      })
-      const { loop } = buildRuntime({ client })
-
-      const state = makeLoopState({ phase: 'coding', sessionId: 'coder-1', totalSections: 0, iteration: 1, maxIterations: 5 })
-      loopService.setState(state.loopName, state)
-      loopService.registerLoopSession('coder-1', state.loopName)
-
-      const runTurn = async (sessionID: string): Promise<void> => {
-        await loop.tick({ type: 'session.status', properties: { status: { type: 'busy' }, sessionID } })
-        await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID } })
-      }
-
-      await runTurn('coder-1')
-      await runTurn('coder-1')
-      expect(handoffNudgeTexts(calls, 'coder-1', 'code-loop')).toHaveLength(2)
-
-      // Rotate to the auditor at the same iteration and hand the coder back as the
-      // standby, so the audit-failure recovery reuses that same session and iteration.
-      loopService.replaceSession(state.loopName, { newSessionId: 'audit-1', phase: 'auditing' })
-      loopService.registerLoopSession('audit-1', state.loopName)
-      loopService.setStandbySessionId(state.loopName, 'coder-1')
-
-      await loop.tick({
-        type: 'session.error',
-        properties: { sessionID: 'audit-1', error: { name: 'UnknownError', data: { message: 'auditor crashed' } } },
-      })
-
-      const rotated = loopService.getActiveState(state.loopName)!
-      expect(rotated.phase).toBe('coding')
-      expect(rotated.sessionId).toBe('coder-1')
-      expect(rotated.iteration).toBe(1)
-
-      for (let turn = 0; turn < 3; turn++) await runTurn('coder-1')
-      expect(loopService.getActiveState(state.loopName)!.phase).toBe('coding')
-      expect(handoffNudgeTexts(calls, 'coder-1', 'code-loop')).toHaveLength(5)
-
-      await runTurn('coder-1')
-
-      const finished = loopService.getAnyState(state.loopName)!
-      expect(finished.active).toBe(false)
-      expect(finished.terminationReason).toBe('handoff_missing')
     })
 
     test('a post-action turn whose last assistant message is unfinished gets the short nudge, not the full workflow prompt', async () => {
@@ -5039,7 +5279,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(afterState.phase).toBe('post_action')
     })
 
-    test('an audit session error discards a pending auditor handoff so the next coder handoff is not a replacement', async () => {
+    test('an audit session error discards a pending auditor handoff so the next auditor handoff is not a replacement', async () => {
       const { client } = createFakeForgeClient()
       const { loop } = buildRuntime({ client })
 
@@ -5058,17 +5298,17 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(handoffs).toHaveLength(1)
       expect(handoffs[0]).toMatchObject({ role: 'auditor', sessionId: state.sessionId, status: 'discarded' })
 
-      const coderSessionId = loopService.getActiveState(state.loopName)!.sessionId
-      expect(coderSessionId).not.toBe(state.sessionId)
+      const reviewSessionId = loopService.getActiveState(state.loopName)!.sessionId
+      expect(reviewSessionId).not.toBe(state.sessionId)
       const result = await loop.recordHandoff({
-        sessionId: coderSessionId,
+        sessionId: reviewSessionId,
         tool: LOOP_HANDOFF_TOOL_NAME,
-        args: {
-          changes: [{ summary: 'Fixed the auditor failure', reason: 'Restores green checks' }],
-          verification: [{ command: 'pnpm test', cwd: '.', outcome: 'pass', changedAfter: false }],
-        },
+        args: { notes: 'Fresh review handoff' },
       })
       expect(result).toEqual({ ok: true, replaced: false })
+      const updated = loopService.listHandoffs(state.loopName)
+      expect(updated).toHaveLength(2)
+      expect(updated[1]).toMatchObject({ role: 'auditor', sessionId: reviewSessionId, status: 'pending' })
     })
 
     test('an internal auditor resend for a provider limit discards the aborted turn handoff', async () => {
@@ -5082,65 +5322,14 @@ describe('stall handling terminates with stall timeout when configured cap is re
       await recordAuditorHandoff(loop, state.sessionId)
 
       await loop.tick({
-        type: 'session.status',
-        properties: { sessionID: state.sessionId, status: { type: 'retry', attempt: 2, message: 'You have reached your usage limit', next: 60000 } },
+        type: 'session.error',
+        properties: { sessionID: state.sessionId, error: { name: 'ProviderError', data: { message: 'You have reached your usage limit' } } },
       })
 
       const handoffs = loopService.listHandoffs(state.loopName)
       expect(handoffs).toHaveLength(1)
       expect(handoffs[0].status).toBe('discarded')
       expect(loopService.getActiveState(state.loopName)!.auditorFallbackIndex).toBe(1)
-    })
-
-    test('a clean section audit whose pending handoff has no summary is discarded and the auditor is nudged instead of completing the section', async () => {
-      const { client, calls } = createFakeForgeClient({
-        session: {
-          messages: async () => [
-            { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'Section reviewed.' }] },
-          ],
-        },
-      })
-      const { loop } = buildRuntime({ client })
-
-      const state = makeLoopState({ phase: 'auditing', totalSections: 1, currentSectionIndex: 0, auditCount: 0 })
-      loopService.setState(state.loopName, state)
-      loopService.registerLoopSession(state.sessionId, state.loopName)
-      sectionPlansRepo.bulkInsert({
-        projectId: PROJECT_ID,
-        loopName: state.loopName,
-        sections: [{ index: 0, title: 'Section one', content: 'Section one content' }],
-      })
-      loopService.startSection(state.loopName, 0)
-
-      reviewFindingsRepo.write({
-        projectId: PROJECT_ID,
-        loopName: state.loopName,
-        file: 'src/section.ts',
-        line: 3,
-        severity: 'bug',
-        description: 'Section bug',
-        sectionIndex: 0,
-      })
-      await recordAuditorHandoff(loop, state.sessionId)
-      // The auditor resolves its last blocking bug after recording the dirty handoff,
-      // leaving a clean section with a summary-less record behind.
-      reviewFindingsRepo.delete(PROJECT_ID, 'src/section.ts', 3)
-
-      await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: state.sessionId } })
-
-      const handoffs = loopService.listHandoffs(state.loopName)
-      expect(handoffs).toHaveLength(1)
-      expect(handoffs[0].status).toBe('discarded')
-
-      const afterState = loopService.getActiveState(state.loopName)!
-      expect(afterState.active).toBe(true)
-      expect(afterState.phase).toBe('auditing')
-      const section = loopService.getSectionPlan(afterState, 0)!
-      expect(section.status).not.toBe('completed')
-
-      const auditorPrompts = promptTexts(calls, state.sessionId, 'auditor-loop')
-      expect(auditorPrompts).toHaveLength(1)
-      expect(auditorPrompts[0]).toContain('You ended your turn without calling `loop-handoff`.')
     })
 
     test('a failed nudge retry is abandoned when the phase turned over before it fired', async () => {
@@ -5152,7 +5341,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
               { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'turn reply' }] },
             ],
             promptAsync: async (params: any) => {
-              if (params?.agent === 'code-loop') throw new Error('send failed')
+              if (params?.agent === 'lead-loop') throw new Error('send failed')
             },
           },
         })
@@ -5163,20 +5352,20 @@ describe('stall handling terminates with stall timeout when configured cap is re
         loopService.registerLoopSession('coder-1', state.loopName)
 
         await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: 'coder-1' } })
-        const attemptsAfterNudge = promptTexts(calls, 'coder-1', 'code-loop').length
+        const attemptsAfterNudge = promptTexts(calls, 'coder-1', 'lead-loop').length
         expect(attemptsAfterNudge).toBeGreaterThan(0)
 
         loopService.replaceSession(state.loopName, { newSessionId: 'audit-1', phase: 'auditing' })
         loopService.registerLoopSession('audit-1', state.loopName)
         await vi.advanceTimersByTimeAsync(2500)
 
-        expect(promptTexts(calls, 'coder-1', 'code-loop')).toHaveLength(attemptsAfterNudge)
+        expect(promptTexts(calls, 'coder-1', 'lead-loop')).toHaveLength(attemptsAfterNudge)
       } finally {
         vi.useRealTimers()
       }
     })
 
-    test('an errored audit defers while a child session is still busy', async () => {
+    test('an errored audit waits for a busy child session, then starts a fresh review session', async () => {
       vi.useFakeTimers()
       try {
         let statuses: Record<string, { type?: string }> = { 'child-1': { type: 'busy' } }
@@ -5211,13 +5400,79 @@ describe('stall handling terminates with stall timeout when configured cap is re
         statuses = {}
         await vi.advanceTimersByTimeAsync(1700)
 
-        const rotated = loopService.getActiveState(state.loopName)!
-        expect(rotated.phase).toBe('coding')
+        const restarted = loopService.getActiveState(state.loopName)!
+        expect(restarted.active).toBe(true)
+        expect(restarted.phase).toBe('auditing')
+        expect(restarted.sessionId).not.toBe('audit-1')
+        expect(restarted.errorCount).toBe(1)
         const rows = loopTransitionsRepo.listForLoop(PROJECT_ID, state.loopName)
-        expect(rows.some(row => row.eventType === 'audit-error' && row.fromPhase === 'auditing' && row.toPhase === 'coding')).toBe(true)
+        expect(rows.some(row => row.eventType === 'audit-error' && row.fromPhase === 'auditing' && row.toPhase === 'auditing')).toBe(true)
       } finally {
         vi.useRealTimers()
       }
+    })
+
+    test('handoff nudge count resets after real tool work', async () => {
+      const { client, calls } = createFakeForgeClient({
+        session: {
+          messages: async () => [
+            { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'no handoff' }] },
+          ],
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, sessionId: 'coder-1' })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession('coder-1', state.loopName)
+      const turn = async () => {
+        await loop.tick({ type: 'session.status', properties: { status: { type: 'busy' }, sessionID: 'coder-1' } })
+        await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: 'coder-1' } })
+      }
+
+      await turn()
+      await turn()
+      loop.recordActivity(state.loopName, 'tool-before:read')
+      await turn()
+      await turn()
+      await turn()
+
+      expect(handoffNudgeTexts(calls, 'coder-1', 'lead-loop')).toHaveLength(5)
+      expect(loopService.getActiveState(state.loopName)!.active).toBe(true)
+
+      await turn()
+      const finalState = loopService.getAnyState(state.loopName)!
+      expect(finalState.active).toBe(false)
+      expect(finalState.terminationReason).toBe('handoff_missing')
+    })
+
+    test('rejected handoff tool activity does not reset the handoff nudge count', async () => {
+      const { client, calls } = createFakeForgeClient({
+        session: {
+          messages: async () => [
+            { info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'no handoff' }] },
+          ],
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      const state = makeLoopState({ phase: 'coding', totalSections: 0, sessionId: 'coder-1' })
+      loopService.setState(state.loopName, state)
+      loopService.registerLoopSession('coder-1', state.loopName)
+      const turn = async () => {
+        await loop.tick({ type: 'session.status', properties: { status: { type: 'busy' }, sessionID: 'coder-1' } })
+        await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: 'coder-1' } })
+      }
+
+      await turn()
+      loop.recordActivity(state.loopName, 'tool-before:loop-handoff')
+      loop.recordActivity(state.loopName, 'tool-after:loop-handoff')
+      await turn()
+      await turn()
+      await turn()
+
+      expect(handoffNudgeTexts(calls, 'coder-1', 'lead-loop')).toHaveLength(3)
+      const finalState = loopService.getAnyState(state.loopName)!
+      expect(finalState.active).toBe(false)
+      expect(finalState.terminationReason).toBe('handoff_missing')
     })
   })
 
@@ -5256,7 +5511,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       return { exitCode: 0, stdout: '', stderr: '' }
     }
 
-    function seedSectionedAudit(loopName: string, sessionId: string, worktreeDir: string, phase: LoopState['phase'] = 'auditing'): void {
+    function seedSectionedAudit(loopName: string, sessionId: string, worktreeDir: string, phase: LoopState['phase'] = 'coding'): void {
       mkdirSync(join(worktreeDir, 'src'), { recursive: true })
       writeFileSync(join(worktreeDir, 'src/a.ts'), 'export const a = 1\n')
       writeFileSync(join(worktreeDir, 'src/b.ts'), 'export const b = 1\n')
@@ -5286,15 +5541,36 @@ describe('stall handling terminates with stall timeout when configured cap is re
       sectionPlansRepo.setStatus(PROJECT_ID, loopName, 0, 'in_progress')
     }
 
+    function seedPlainCoding(loopName: string, sessionId: string, worktreeDir: string): void {
+      mkdirSync(join(worktreeDir, 'src'), { recursive: true })
+      writeFileSync(join(worktreeDir, 'src/a.ts'), 'export const a = 1\n')
+      writeFileSync(join(worktreeDir, 'src/b.ts'), 'export const b = 1\n')
+      const state = makeLoopState({
+        loopName,
+        sessionId,
+        phase: 'coding',
+        totalSections: 0,
+        currentSectionIndex: 0,
+        auditCount: 0,
+        iteration: 1,
+        maxIterations: 5,
+        sandbox: true,
+        worktreeDir,
+        workspaceId: `ws-${loopName}`,
+      })
+      loopService.setState(loopName, state)
+      loopService.registerLoopSession(sessionId, loopName)
+    }
+
     function codePrompts(calls: RecordedCall[]): string[] {
       return calls
-        .filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop')
+        .filter(c => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop')
         .map(c => (c.params as any)?.parts?.[0]?.text ?? '')
     }
 
     function advanceToSectionTwo(loop: Loop, sessionId: string): Promise<void> {
       return (async () => {
-        await recordAuditorHandoff(loop, sessionId, { summary: { done: ['Did it'], deviations: [], followUps: [] } })
+        await recordCoderHandoff(loop, sessionId)
         await loop.tick({ type: 'session.status', properties: { status: { type: 'idle' }, sessionID: sessionId } })
       })()
     }
@@ -5466,7 +5742,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       const loopName = 'codegraph-attempt'
       const sessionId = 'codegraph-attempt-coder'
-      seedSectionedAudit(loopName, sessionId, worktreeDir, 'coding')
+      seedPlainCoding(loopName, sessionId, worktreeDir)
       writeFileSync(join(worktreeDir, 'src/a.ts'), 'export const a = 2\n')
 
       await recordCoderHandoff(loop, sessionId)
@@ -5474,8 +5750,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       await vi.waitFor(() => expect(loopService.getActiveState(loopName)!.phase).toBe('auditing'))
 
       expect(loopService.getActiveState(loopName)!.phase).toBe('auditing')
-      const attempt = loopAttemptsRepo.latest(PROJECT_ID, loopName, 'section:0')!
-      expect(attempt.codeGraph).toContain('# Code graph: audit attempt 1 (section:0)')
+      const attempt = loopAttemptsRepo.latest(PROJECT_ID, loopName, 'plan')!
+      expect(attempt.codeGraph).toContain('# Code graph: audit attempt 1 (plan)')
       expect(attempt.codeGraph).toContain('src/a.ts')
       expect(attempt.codeGraph).toContain('test/a.test.ts')
       expect(runnerInputs.find((entry) => entry.impact)?.impact).toEqual({
@@ -5488,8 +5764,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       const prompt = auditorPrompts(calls).at(-1) ?? ''
       expect(prompt).toContain('## Code graph')
-      expect(prompt).toContain('.forge/codegraph/audit-section-0-attempt-1.md')
-      expect(readFileSync(join(worktreeDir, '.forge/codegraph/audit-section-0-attempt-1.md'), 'utf8')).toBe(attempt.codeGraph)
+      expect(prompt).toContain('.forge/codegraph/audit-plan-attempt-1.md')
+      expect(readFileSync(join(worktreeDir, '.forge/codegraph/audit-plan-attempt-1.md'), 'utf8')).toBe(attempt.codeGraph)
     })
 
     test('a dirty audit sends a coder follow-up that still points at the report', async () => {
@@ -5504,7 +5780,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       const loopName = 'codegraph-attempt-dirty'
       const coderSessionId = 'codegraph-dirty-coder'
-      seedSectionedAudit(loopName, coderSessionId, worktreeDir, 'coding')
+      seedPlainCoding(loopName, coderSessionId, worktreeDir)
       writeFileSync(join(worktreeDir, 'src/a.ts'), 'export const a = 2\n')
 
       await recordCoderHandoff(loop, coderSessionId)
@@ -5529,7 +5805,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       expect(loopService.getActiveState(loopName)!.phase).toBe('coding')
       const prompt = codePrompts(calls).at(-1) ?? ''
       expect(prompt).toContain('## Code graph')
-      expect(prompt).toContain('.forge/codegraph/audit-section-0-attempt-1.md')
+      expect(prompt).toContain('.forge/codegraph/audit-plan-attempt-1.md')
     })
 
     test('a failing sandbox exec still rotates to audit without a pointer', async () => {
@@ -5546,7 +5822,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       const loopName = 'codegraph-attempt-failing'
       const sessionId = 'codegraph-attempt-fail-coder'
-      seedSectionedAudit(loopName, sessionId, worktreeDir, 'coding')
+      seedPlainCoding(loopName, sessionId, worktreeDir)
       writeFileSync(join(worktreeDir, 'src/a.ts'), 'export const a = 2\n')
 
       await recordCoderHandoff(loop, sessionId)
@@ -5554,7 +5830,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       await vi.waitFor(() => expect(loopService.getActiveState(loopName)!.phase).toBe('auditing'))
 
       expect(loopService.getActiveState(loopName)!.phase).toBe('auditing')
-      expect(loopAttemptsRepo.latest(PROJECT_ID, loopName, 'section:0')!.codeGraph).toBeNull()
+      expect(loopAttemptsRepo.latest(PROJECT_ID, loopName, 'plan')!.codeGraph).toBeNull()
       expect(auditorPrompts(calls).at(-1) ?? '').not.toContain('## Code graph')
     })
 
@@ -5590,7 +5866,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       const loopName = 'codegraph-cancel'
       const sessionId = 'codegraph-cancel-coder'
-      seedSectionedAudit(loopName, sessionId, worktreeDir, 'coding')
+      seedPlainCoding(loopName, sessionId, worktreeDir)
       writeFileSync(join(worktreeDir, 'src/a.ts'), 'export const a = 2\n')
 
       await recordCoderHandoff(loop, sessionId)
@@ -5603,7 +5879,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       gated.release()
       await vi.waitFor(() => expect(logs.some(entry => entry.message.includes('moved on during the snapshot'))).toBe(true))
       expect(auditorPrompts(calls)).toEqual([])
-      expect(loopAttemptsRepo.latest(PROJECT_ID, loopName, 'section:0')!.codeGraph).toBeNull()
+      expect(loopAttemptsRepo.latest(PROJECT_ID, loopName, 'plan')!.codeGraph).toBeNull()
     })
 
     test('an idle event during snapshot B is ignored, and the audit starts exactly once afterwards', async () => {
@@ -5615,7 +5891,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
 
       const loopName = 'codegraph-idle-gap'
       const sessionId = 'codegraph-idle-gap-coder'
-      seedSectionedAudit(loopName, sessionId, worktreeDir, 'coding')
+      seedPlainCoding(loopName, sessionId, worktreeDir)
       writeFileSync(join(worktreeDir, 'src/a.ts'), 'export const a = 2\n')
 
       await recordCoderHandoff(loop, sessionId)
@@ -5682,7 +5958,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       releaseHold()
     })
 
-    test('an idle event from the finished audit session during snapshot A is ignored', async () => {
+    test('an idle event from the finished lead session during snapshot A is ignored', async () => {
       const worktreeDir = mkdtempSync(join(tempDir, 'section-cg-gap-'))
       const { client, calls } = createFakeForgeClient({
         session: { messages: async () => [{ info: { role: 'assistant', finish: 'stop' }, parts: [{ type: 'text', text: 'clear' }] }] },
@@ -5691,14 +5967,15 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const { loop } = buildRuntime({ client, sandboxManager: gated.manager })
 
       const loopName = 'codegraph-section-gap'
-      const auditSessionId = 'codegraph-section-gap-audit'
-      seedSectionedAudit(loopName, auditSessionId, worktreeDir)
-      await advanceToSectionTwo(loop, auditSessionId)
+      const leadSessionId = 'codegraph-section-gap-lead'
+      seedSectionedAudit(loopName, leadSessionId, worktreeDir, 'coding')
+      await advanceToSectionTwo(loop, leadSessionId)
       await gated.started
       expect(loopService.getActiveState(loopName)!.phase).toBe('coding')
+      expect(loopService.getActiveState(loopName)!.currentSectionIndex).toBe(1)
       const promptsBefore = promptCount(calls)
 
-      await loop.tick(idleEvent(auditSessionId))
+      await loop.tick(idleEvent(leadSessionId))
       expect(promptCount(calls)).toBe(promptsBefore)
 
       gated.release()
@@ -5739,7 +6016,7 @@ describe('stall handling terminates with stall timeout when configured cap is re
       const attempt = attemptsRepo.record({
         projectId: PROJECT_ID,
         loopName,
-        scope: 'section:0',
+        scope: 'plan',
         sourceSessionId: sessionId,
         completionKey: 'stored-report',
         iteration: 1,
@@ -5773,8 +6050,8 @@ describe('stall handling terminates with stall timeout when configured cap is re
       service.setState(loopName, state)
       seedStoredReports(loopName, state.sessionId, worktreeDir, attemptsRepo)
 
-      expect(service.buildSectionInitialPrompt(state)).not.toContain('## Code graph')
-      expect(service.buildSectionAuditPrompt(state)).not.toContain('## Code graph')
+      expect(service.buildLeadPrompt(state)).not.toContain('## Code graph')
+      expect(service.buildReviewPrompt(state)).not.toContain('## Code graph')
     })
 
     test('stored reports are only pointed at for a sandboxed loop', () => {
@@ -5795,11 +6072,11 @@ describe('stall handling terminates with stall timeout when configured cap is re
       seedStoredReports(loopName, state.sessionId, worktreeDir, attemptsRepo)
 
       const sandboxed = { ...state, sandbox: true }
-      expect(service.buildSectionInitialPrompt(sandboxed)).toContain('.forge/codegraph/section-1.md')
-      expect(service.buildSectionAuditPrompt(sandboxed)).toContain('.forge/codegraph/audit-section-0-attempt-1.md')
+      expect(service.buildLeadPrompt(sandboxed)).toContain('.forge/codegraph/section-1.md')
+      expect(service.buildReviewPrompt(sandboxed)).toContain('.forge/codegraph/audit-plan-attempt-1.md')
 
-      expect(service.buildSectionInitialPrompt(state)).not.toContain('## Code graph')
-      expect(service.buildSectionAuditPrompt(state)).not.toContain('## Code graph')
+      expect(service.buildLeadPrompt(state)).not.toContain('## Code graph')
+      expect(service.buildReviewPrompt(state)).not.toContain('## Code graph')
     })
   })
 

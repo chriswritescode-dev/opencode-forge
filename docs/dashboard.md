@@ -39,16 +39,16 @@ The Plans section lists unexecuted session-scoped plans authored by `plan-write`
 
 ### Loop page
 
-`enter` on a loop opens its page. The header shows the status, name, current phase while the loop runs, duration, cost, iteration and section meters (the section meter's label and fill both use the 1-based section number), bug and warning counts, the execution and auditor models (the auditor appends its fallback index when it is non-zero), branch, sandbox on/off, audit and error counts, and any termination reason.
+`enter` on a loop opens its page. The header shows the status, name, current phase while the loop runs, duration, cost, iteration and section meters (the section meter's label and fill both use the 1-based section number), bug and warning counts, `minions <model>` and `lead <model>` (the lead appends its fallback index when it is non-zero), branch, sandbox on/off, audit and error counts, and any termination reason.
 
 The tabs are Overview, Timeline, Sections (only when the loop has sections), Findings, Plan (only when the loop has a plan), and Usage.
 
-- **Overview:** a phase bar and legend with each phase's duration and percentage, a plan-adjusted callout when the loop's plan was amended, the post-action report (falling back to the completion summary), and the last audit result.
+- **Overview:** a phase bar and legend with each phase's duration and percentage, a plan-adjusted callout when the loop's plan was amended, the post-action report (falling back to the completion summary), and the last review result (`lastAuditResult`).
 - **Timeline:** a text state-machine diagram of coding → auditing → post_action with per-edge traversal counts and the current phase highlighted while the loop runs, the phase bar and legend, the most recent transitions, and a merged timeline of transitions and plan amendments.
-- **Sections:** the section list with each section's status, an `adjusted` marker when the plan changed it, duration, and attempt count; `enter` expands its captured done/deviations/follow-ups and stored section plan.
-- **Findings:** the current findings grouped by section, with severity.
+- **Sections:** the section list with each section's status, an `adjusted` marker when the plan changed it, and duration; `enter` expands its captured done/deviations/follow-ups and stored section plan.
+- **Findings:** the current findings grouped by their section label, with severity.
 - **Plan:** the stored plan markdown and its amendments; `j`/`k` selects an amendment, `enter` loads and expands its before/after diff.
-- **Usage:** totals (cost, tokens, message count), then role-split bars, token-composition bars, and cost-by-model bars.
+- **Usage:** totals (cost, tokens, message count), then role-split bars (`lead`, `minions`, `reviewer`, `other`), token-composition bars, and cost-by-model bars.
 
 ## Key bindings
 

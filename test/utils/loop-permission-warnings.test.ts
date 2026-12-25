@@ -64,32 +64,30 @@ describe('emitLoopPermissionConfigWarnings', () => {
 })
 
 describe('emitLoopSessionReuseConfigWarnings', () => {
-  function badSessionReuseConfig(): PluginConfig {
-    return { loop: { sessionReuse: { coderContextPercent: 200 } } }
-  }
-
-  test('logs and surfaces warnings for a bad config on a root directory', () => {
+  test('logs and surfaces exactly one ignored warning for a configured sessionReuse on a root directory', () => {
     const { logged, onWarnings, logger } = makeSink()
-    emitLoopSessionReuseConfigWarnings(badSessionReuseConfig(), '/data', '/project', { logger, onWarnings })
+    emitLoopSessionReuseConfigWarnings({ loop: { sessionReuse: { coderContextPercent: 200 } } }, '/data', '/project', { logger, onWarnings })
 
     expect(onWarnings).toHaveBeenCalledTimes(1)
     const warnings = onWarnings.mock.calls[0][0]
-    expect(warnings.join(' ')).toContain('loop.sessionReuse.coderContextPercent is ignored')
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('loop.sessionReuse is ignored')
     expect(logged).toEqual(warnings)
   })
 
-  test('does not re-surface warnings for a forge worktree directory but still logs them', () => {
+  test('does not re-surface the ignored warning for a forge worktree directory but still logs it', () => {
     const { logged, onWarnings, logger } = makeSink()
-    emitLoopSessionReuseConfigWarnings(badSessionReuseConfig(), '/data', '/data/worktrees/my-loop', { logger, onWarnings })
+    emitLoopSessionReuseConfigWarnings({ loop: { sessionReuse: { coderContextPercent: 200 } } }, '/data', '/data/worktrees/my-loop', { logger, onWarnings })
 
     expect(onWarnings).not.toHaveBeenCalled()
-    expect(logged.length).toBe(1)
-    expect(logged[0]).toContain('loop.sessionReuse.coderContextPercent is ignored')
+    expect(logged).toHaveLength(1)
+    expect(logged[0]).toContain('loop.sessionReuse is ignored')
   })
 
-  test('does nothing when the session reuse config is valid', () => {
+  test('does nothing when sessionReuse is absent', () => {
     const { logged, onWarnings, logger } = makeSink()
-    emitLoopSessionReuseConfigWarnings({ loop: { sessionReuse: { coderContextPercent: 50 } } }, '/data', '/project', { logger, onWarnings })
+    emitLoopSessionReuseConfigWarnings({ loop: {} }, '/data', '/project', { logger, onWarnings })
+    emitLoopSessionReuseConfigWarnings(undefined, '/data', '/project', { logger, onWarnings })
 
     expect(onWarnings).not.toHaveBeenCalled()
     expect(logged).toEqual([])

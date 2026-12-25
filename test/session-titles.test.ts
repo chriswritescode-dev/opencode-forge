@@ -83,17 +83,13 @@ describe('session-titles', () => {
   })
 
   describe('formatAuditSessionTitle', () => {
-    test('formats with loop name and iteration (non-sectioned)', () => {
-      expect(formatAuditSessionTitle('test-loop', { iteration: 3, currentSectionIndex: 0, totalSections: 0 })).toBe('audit: test-loop #3')
-    })
-
-    test('formats with section context for sectioned loops', () => {
-      expect(formatAuditSessionTitle('test-loop', { iteration: 3, currentSectionIndex: 1, totalSections: 4 })).toBe('audit: test-loop 2/4 #3')
+    test('formats with loop name and iteration', () => {
+      expect(formatAuditSessionTitle('test-loop', 3)).toBe('audit: test-loop #3')
     })
 
     test('truncates long loop name', () => {
       const longLoopName = 'x'.repeat(80)
-      const result = formatAuditSessionTitle(longLoopName, { iteration: 1, currentSectionIndex: 0, totalSections: 0 })
+      const result = formatAuditSessionTitle(longLoopName, 1)
       expect(result.length).toBeLessThanOrEqual(MAX_SESSION_TITLE_LENGTH)
     })
   })

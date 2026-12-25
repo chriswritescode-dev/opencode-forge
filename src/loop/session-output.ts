@@ -1,7 +1,8 @@
 import { z } from 'zod'
 import type { ForgeClient } from '../client/port'
 import type { Logger } from '../types'
-import { normalizeTokens, summarizeAssistantUsage, type LoopUsageSummary, type UsageAttribution } from './token-usage'
+import { mergeUsageSummaries, normalizeTokens, type LoopUsageSummary, type UsageRole } from './token-usage'
+import { collectSessionTreeUsage } from './runtime-usage'
 
 const RECENT_MESSAGES_COUNT = 5
 
@@ -15,7 +16,8 @@ export interface LoopSessionOutput {
 
 export interface FetchSessionOutputOptions {
   fallbackModel?: string
-  role?: 'code' | 'auditor' | 'unknown'
+  childFallbackModel?: string
+  role?: UsageRole
 }
 
 const sessionSummarySchema = z.looseObject({
@@ -59,10 +61,15 @@ export async function fetchSessionOutput(
       }
     })
 
-    const attribution: UsageAttribution | undefined = options
-      ? { role: options.role ?? 'unknown', fallbackModel: options.fallbackModel }
-      : undefined
-    const usageSummary = summarizeAssistantUsage(messages, attribution)
+    const treeEntries = await collectSessionTreeUsage(client, {
+      sessionId,
+      directory,
+      role: options?.role ?? 'unknown',
+      fallbackModel: options?.fallbackModel,
+      childFallbackModel: options?.childFallbackModel,
+      logger,
+    })
+    const usageSummary = mergeUsageSummaries(...treeEntries.map((entry) => entry.summary))
 
     const session = await client.session.get({ sessionID: sessionId, directory })
     const parsedSummary = sessionSummarySchema.safeParse(session)

@@ -155,12 +155,14 @@ describe('createConfigHandler', () => {
       const codePermission = code.permission as Record<string, string>
 
       expect(Object.keys(codePermission).sort()).toEqual([
+        'loop-check',
         'plan-edit',
         'plan-write',
         'question',
         'review-delete',
         'review-write',
       ].sort())
+      expect(codePermission['loop-check']).toBe('deny')
 
       expect(codePermission['*']).toBeUndefined()
       expect(codePermission.external_directory).toBeUndefined()

@@ -191,7 +191,7 @@ describe('createLoopWatchdog', () => {
     watchdog.stop(loopName)
   })
 
-  it('terminates with provider_limit when retry snapshot has usage-limit message', async () => {
+  it('treats a provider-limit retry snapshot as waiting without terminating or recovering', async () => {
     const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
     const recoverCalls: unknown[] = []
     const terminateCalls: unknown[] = []
@@ -222,27 +222,22 @@ describe('createLoopWatchdog', () => {
     watchdog.start(loopName)
     await wait(60)
 
-    expect(terminateCalls.length).toBe(1)
-    expect(terminateCalls[0]).toEqual({
-      kind: 'provider_limit',
-      message: expect.stringContaining('usage limit'),
-    })
+    expect(terminateCalls.length).toBe(0)
     expect(recoverCalls.length).toBe(0)
+    expect(watchdog.getStallInfo(loopName)?.consecutiveStalls).toBe(0)
 
     watchdog.stop(loopName)
   })
 
-  it('terminates with fresh state (not stale snapshot) when usage limit detected', async () => {
-    // The active state is the fresh one at terminate time.
+  it('does not terminate a provider-limit retry when the active state snapshot changes', async () => {
     const newState = makeLoopState({ ...WATCHDOG_STATE_DEFAULTS, sessionId: 'new-session' })
     const terminateCalls: unknown[] = []
-    const terminateStates: unknown[] = []
 
     const { logger } = createCapturingLogger()
     const watchdog = createLoopWatchdog({
       loopService: {
         ...createMockLoopService({
-          getActiveState: () => newState, // Always returns the new state
+          getActiveState: () => newState,
         }),
       },
       client: createMockClient(async () => ({
@@ -252,10 +247,9 @@ describe('createLoopWatchdog', () => {
       nudge: vi.fn(),
       nudgeBackground: vi.fn(),
       recover: async () => {},
-      terminate: async (_ln, state, reason) => {
+      terminate: async (ln, _s, reason) => {
         terminateCalls.push(reason)
-        terminateStates.push(state)
-        watchdog.stop(loopName)
+        watchdog.stop(ln)
       },
     })
 
@@ -263,13 +257,8 @@ describe('createLoopWatchdog', () => {
     watchdog.start(loopName)
     await wait(60)
 
-    expect(terminateCalls.length).toBe(1)
-    expect(terminateCalls[0]).toEqual({
-      kind: 'provider_limit',
-      message: expect.stringContaining('usage limit'),
-    })
-    // The terminate callback should receive the fresh state, not the stale one
-    expect(terminateStates[0]).toBe(newState)
+    expect(terminateCalls.length).toBe(0)
+    expect(watchdog.getStallInfo(loopName)?.consecutiveStalls).toBe(0)
 
     watchdog.stop(loopName)
   })
@@ -356,7 +345,7 @@ describe('createLoopWatchdog', () => {
     watchdog.stop(loopName)
   })
 
-  it('records status API failures and recovers before stall timeout', async () => {
+  it('records status API failures and recovers only after the full busy timeout', async () => {
     const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
     const recoverCalls: unknown[] = []
     const terminateCalls: unknown[] = []
@@ -366,6 +355,8 @@ describe('createLoopWatchdog', () => {
       loopService: {
         ...createMockLoopService({
           getActiveState: () => stateRef.current,
+          getStallTimeoutMs: () => 10,
+          getBusyStallTimeoutMs: () => 15,
         }),
       },
       client: createMockClient(async () => {
@@ -386,21 +377,28 @@ describe('createLoopWatchdog', () => {
     })
 
     const loopName = 'test-loop'
-    watchdog.start(loopName)
-    await wait(70)
+    vi.useFakeTimers()
+    try {
+      watchdog.start(loopName)
+      await vi.advanceTimersByTimeAsync(12)
+      expect(recoverCalls.length).toBe(0)
+      expect(terminateCalls.length).toBe(0)
 
-    expect(recoverCalls.length).toBeGreaterThanOrEqual(2)
-    expect(terminateCalls.length).toBe(1)
-    expect(terminateCalls[0]).toEqual({ kind: 'stall_timeout' })
+      await vi.advanceTimersByTimeAsync(120)
+      expect(recoverCalls.length).toBeGreaterThanOrEqual(2)
+      expect(terminateCalls.length).toBe(1)
+      expect(terminateCalls[0]).toEqual({ kind: 'stall_timeout' })
 
-    const lastRecovery = recoverCalls[recoverCalls.length - 1] as { reason: string; error: unknown }
-    expect(lastRecovery.reason).toBe('status_error')
-    expect((lastRecovery.error as Error).message).toBe('status api down')
+      const lastRecovery = recoverCalls[recoverCalls.length - 1] as { reason: string; error: unknown }
+      expect(lastRecovery.reason).toBe('status_error')
+      expect((lastRecovery.error as Error).message).toBe('status api down')
 
-    const errorLogs = logs.filter((l) => l.level === 'error' && l.message.includes('failed to check session status after retries'))
-    expect(errorLogs.length).toBeGreaterThan(0)
-
-    watchdog.stop(loopName)
+      const errorLogs = logs.filter((l) => l.level === 'error' && l.message.includes('failed to check session status after retries'))
+      expect(errorLogs.length).toBeGreaterThan(0)
+    } finally {
+      watchdog.stop(loopName)
+      vi.useRealTimers()
+    }
   })
 
   it('records falsy status API failures', async () => {
@@ -413,6 +411,8 @@ describe('createLoopWatchdog', () => {
       loopService: {
         ...createMockLoopService({
           getActiveState: () => stateRef.current,
+          getStallTimeoutMs: () => 10,
+          getBusyStallTimeoutMs: () => 5,
         }),
       },
       client: createMockClient(async () => {
@@ -433,13 +433,16 @@ describe('createLoopWatchdog', () => {
     })
 
     const loopName = 'test-loop'
-    watchdog.start(loopName)
-    await wait(25)
-
-    expect(watchdog.getStallInfo(loopName)?.lastReason).toBe('status_error')
-    expect(typeof watchdog.getStallInfo(loopName)?.lastError).toBe('string')
-
-    watchdog.stop(loopName)
+    vi.useFakeTimers()
+    try {
+      watchdog.start(loopName)
+      await vi.advanceTimersByTimeAsync(12)
+      expect(watchdog.getStallInfo(loopName)?.lastReason).toBe('status_error')
+      expect(typeof watchdog.getStallInfo(loopName)?.lastError).toBe('string')
+    } finally {
+      watchdog.stop(loopName)
+      vi.useRealTimers()
+    }
   })
 
   it('recordActivity resets stall count and clears reason', async () => {
@@ -476,10 +479,9 @@ describe('createLoopWatchdog', () => {
     watchdog.stop(loopName)
   })
 
-  it('absorbs provider-limit retry in auditing when fallback returns true and resets activity', async () => {
+  it('treats a provider-limit retry in auditing as waiting without moving any fallback or ending the loop', async () => {
     const stateRef = { current: makeLoopState({ ...WATCHDOG_STATE_DEFAULTS, phase: 'auditing', sessionId: 'audit-session' }) }
     const terminateCalls: unknown[] = []
-    const fallbackCalls: unknown[] = []
 
     const { logger } = createCapturingLogger()
     const watchdog = createLoopWatchdog({
@@ -499,9 +501,79 @@ describe('createLoopWatchdog', () => {
         terminateCalls.push(reason)
         watchdog.stop(ln)
       },
-      handleAuditorProviderLimit: async (ln, reason) => {
-        fallbackCalls.push({ ln, reason })
-        return true
+    })
+
+    const loopName = 'test-loop'
+    watchdog.start(loopName)
+    await wait(60)
+
+    expect(terminateCalls.length).toBe(0)
+    expect(watchdog.getStallInfo(loopName)?.consecutiveStalls).toBe(0)
+    expect(stateRef.current.auditorFallbackIndex ?? 0).toBe(0)
+
+    watchdog.stop(loopName)
+  })
+
+  it('treats repeated provider-limit retries as waiting without counting a stall', async () => {
+    const stateRef = { current: makeLoopState({ ...WATCHDOG_STATE_DEFAULTS, phase: 'auditing', sessionId: 'audit-session' }) }
+    const terminateCalls: unknown[] = []
+    const recoverCalls: unknown[] = []
+
+    const { logger } = createCapturingLogger()
+    const watchdog = createLoopWatchdog({
+      loopService: {
+        ...createMockLoopService({
+          getActiveState: () => stateRef.current,
+          getStallTimeoutMs: () => 10,
+        }),
+      },
+      client: createMockClient(async () => ({
+        'audit-session': { type: 'retry', attempt: 2, message: 'usage limit reached' },
+      })),
+      logger,
+      nudge: vi.fn(),
+      nudgeBackground: vi.fn(),
+      recover: async (_ln, _s, ctx) => {
+        recoverCalls.push(ctx)
+      },
+      terminate: async (ln, _s, reason) => {
+        terminateCalls.push(reason)
+        watchdog.stop(ln)
+      },
+    })
+
+    const loopName = 'test-loop'
+    watchdog.start(loopName)
+    await wait(80)
+
+    expect(terminateCalls.length).toBe(0)
+    expect(recoverCalls.length).toBe(0)
+    expect(watchdog.getStallInfo(loopName)?.consecutiveStalls).toBe(0)
+
+    watchdog.stop(loopName)
+  })
+
+  it('treats a provider-limit retry with no fallback configured as waiting', async () => {
+    const stateRef = { current: makeLoopState({ ...WATCHDOG_STATE_DEFAULTS, phase: 'auditing', sessionId: 'audit-session' }) }
+    const terminateCalls: unknown[] = []
+
+    const { logger } = createCapturingLogger()
+    const watchdog = createLoopWatchdog({
+      loopService: {
+        ...createMockLoopService({
+          getActiveState: () => stateRef.current,
+        }),
+      },
+      client: createMockClient(async () => ({
+        'audit-session': { type: 'retry', attempt: 1, message: 'usage limit reached' },
+      })),
+      logger,
+      nudge: vi.fn(),
+      nudgeBackground: vi.fn(),
+      recover: async () => {},
+      terminate: async (ln, _s, reason) => {
+        terminateCalls.push(reason)
+        watchdog.stop(ln)
       },
     })
 
@@ -509,99 +581,15 @@ describe('createLoopWatchdog', () => {
     watchdog.start(loopName)
     await wait(60)
 
-    expect(fallbackCalls.length).toBeGreaterThanOrEqual(1)
-    expect((fallbackCalls[0] as { ln: string }).ln).toBe(loopName)
-    expect(String((fallbackCalls[0] as { reason: unknown }).reason)).toContain('usage limit')
     expect(terminateCalls.length).toBe(0)
     expect(watchdog.getStallInfo(loopName)?.consecutiveStalls).toBe(0)
 
     watchdog.stop(loopName)
   })
 
-  it('terminates with provider_limit in auditing when fallback returns false', async () => {
-    const stateRef = { current: makeLoopState({ ...WATCHDOG_STATE_DEFAULTS, phase: 'auditing', sessionId: 'audit-session' }) }
+  it('treats a provider-limit retry in a post-action phase as waiting instead of terminating', async () => {
+    const stateRef = { current: makeLoopState({ ...WATCHDOG_STATE_DEFAULTS, phase: 'post_action' }) }
     const terminateCalls: unknown[] = []
-    const fallbackCalls: unknown[] = []
-
-    const { logger } = createCapturingLogger()
-    const watchdog = createLoopWatchdog({
-      loopService: {
-        ...createMockLoopService({
-          getActiveState: () => stateRef.current,
-        }),
-      },
-      client: createMockClient(async () => ({
-        'audit-session': { type: 'retry', attempt: 1, message: 'usage limit reached' },
-      })),
-      logger,
-      nudge: vi.fn(),
-      nudgeBackground: vi.fn(),
-      recover: async () => {},
-      terminate: async (ln, _s, reason) => {
-        terminateCalls.push(reason)
-        watchdog.stop(ln)
-      },
-      handleAuditorProviderLimit: async (ln, reason) => {
-        fallbackCalls.push({ ln, reason })
-        return false
-      },
-    })
-
-    const loopName = 'test-loop'
-    watchdog.start(loopName)
-    await wait(60)
-
-    expect(fallbackCalls.length).toBe(1)
-    expect(terminateCalls.length).toBe(1)
-    expect(terminateCalls[0]).toEqual({
-      kind: 'provider_limit',
-      message: expect.stringContaining('usage limit'),
-    })
-
-    watchdog.stop(loopName)
-  })
-
-  it('terminates with provider_limit when fallback absent (backwards compatible)', async () => {
-    const stateRef = { current: makeLoopState({ ...WATCHDOG_STATE_DEFAULTS, phase: 'auditing', sessionId: 'audit-session' }) }
-    const terminateCalls: unknown[] = []
-
-    const { logger } = createCapturingLogger()
-    const watchdog = createLoopWatchdog({
-      loopService: {
-        ...createMockLoopService({
-          getActiveState: () => stateRef.current,
-        }),
-      },
-      client: createMockClient(async () => ({
-        'audit-session': { type: 'retry', attempt: 1, message: 'usage limit reached' },
-      })),
-      logger,
-      nudge: vi.fn(),
-      nudgeBackground: vi.fn(),
-      recover: async () => {},
-      terminate: async (ln, _s, reason) => {
-        terminateCalls.push(reason)
-        watchdog.stop(ln)
-      },
-    })
-
-    const loopName = 'test-loop'
-    watchdog.start(loopName)
-    await wait(60)
-
-    expect(terminateCalls.length).toBe(1)
-    expect(terminateCalls[0]).toEqual({
-      kind: 'provider_limit',
-      message: expect.stringContaining('usage limit'),
-    })
-
-    watchdog.stop(loopName)
-  })
-
-  it('does not absorb provider-limit retry in a non-auditor phase', async () => {
-    const stateRef = { current: makeLoopState({ ...WATCHDOG_STATE_DEFAULTS, phase: 'coding' }) }
-    const terminateCalls: unknown[] = []
-    let fallbackCalls = 0
 
     const { logger } = createCapturingLogger()
     const watchdog = createLoopWatchdog({
@@ -621,44 +609,40 @@ describe('createLoopWatchdog', () => {
         terminateCalls.push(reason)
         watchdog.stop(ln)
       },
-      handleAuditorProviderLimit: async () => {
-        fallbackCalls += 1
-        return true
-      },
     })
 
     const loopName = 'test-loop'
     watchdog.start(loopName)
     await wait(60)
 
-    expect(fallbackCalls).toBe(0)
-    expect(terminateCalls.length).toBe(1)
-    expect(terminateCalls[0]).toEqual({
-      kind: 'provider_limit',
-      message: expect.stringContaining('usage limit'),
-    })
+    expect(terminateCalls.length).toBe(0)
+    expect(watchdog.getStallInfo(loopName)?.consecutiveStalls).toBe(0)
 
     watchdog.stop(loopName)
   })
 
-  it('terminates when child session has provider-limit retry via resolveSessionLoopName', async () => {
+  it('treats a child provider-limit retry as waiting without aborting or ending the loop', async () => {
     const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
     const terminateCalls: unknown[] = []
+    const { client, calls } = createFakeForgeClient({
+      session: {
+        status: async () => ({
+          'coding-session': { type: 'busy', message: 'working' },
+          'child-session': { type: 'retry', attempt: 1, message: 'usage limit reached' },
+        }),
+      },
+    })
 
     const { logger } = createCapturingLogger()
     const watchdog = createLoopWatchdog({
       loopService: {
         ...createMockLoopService({
           getActiveState: () => stateRef.current,
-          // Main session resolves normally; child session does NOT resolve via DB
           resolveLoopName: (sid: string) =>
             sid === 'coding-session' ? 'test-loop' : null,
         }),
       },
-      client: createMockClient(async () => ({
-        'coding-session': { type: 'busy', message: 'working' },
-        'child-session': { type: 'retry', attempt: 1, message: 'usage limit reached' },
-      })),
+      client,
       logger,
       nudge: vi.fn(),
       nudgeBackground: vi.fn(),
@@ -667,7 +651,6 @@ describe('createLoopWatchdog', () => {
         terminateCalls.push(reason)
         watchdog.stop(ln)
       },
-      // Ancestor-aware resolver: child session's parent is the coding session
       resolveSessionLoopName: async (sid: string) => {
         if (sid === 'coding-session') return 'test-loop'
         if (sid === 'child-session') return 'test-loop'
@@ -679,11 +662,9 @@ describe('createLoopWatchdog', () => {
     watchdog.start(loopName)
     await wait(60)
 
-    expect(terminateCalls.length).toBe(1)
-    expect(terminateCalls[0]).toEqual({
-      kind: 'provider_limit',
-      message: expect.stringContaining('usage limit'),
-    })
+    expect(terminateCalls.length).toBe(0)
+    expect(calls.filter(c => c.method === 'session.abort')).toHaveLength(0)
+    expect(watchdog.getStallInfo(loopName)?.consecutiveStalls).toBe(0)
 
     watchdog.stop(loopName)
   })
@@ -1543,6 +1524,136 @@ describe('createLoopWatchdog', () => {
       expect(nudgeCalls.length).toBe(1)
       expect(nudgeCalls[0]).toMatchObject({ reason: 'busy_no_progress', status: 'busy' })
       expect(nudgeCalls[0]!.elapsedMs).toBeGreaterThanOrEqual(1000)
+    } finally {
+      watchdog.stop(loopName)
+      vi.useRealTimers()
+    }
+  })
+
+  it('never counts a status_error stall while a known loop session has an active tool call', async () => {
+    const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
+    const recoverCalls: unknown[] = []
+    const terminateCalls: unknown[] = []
+    const activeCalls: ActiveToolCall[] = [{ callId: 'call-1', tool: 'bash', startedAt: Date.now() }]
+
+    const { logger } = createCapturingLogger()
+    const watchdog = createLoopWatchdog({
+      loopService: {
+        ...createMockLoopService({
+          getActiveState: () => stateRef.current,
+          getStallTimeoutMs: () => 10,
+          getBusyStallTimeoutMs: () => 15,
+        }),
+      },
+      client: createMockClient(async () => {
+        throw new Error('status api down')
+      }),
+      logger,
+      statusRetryAttempts: 1,
+      statusRetryBackoffMs: 1,
+      nudge: vi.fn(),
+      nudgeBackground: vi.fn(),
+      recover: async (_ln, _s, ctx) => {
+        recoverCalls.push(ctx)
+      },
+      terminate: async (ln, _s, reason) => {
+        terminateCalls.push(reason)
+        watchdog.stop(ln)
+      },
+      getActiveToolCalls: (sessionId) => sessionId === 'coding-session' ? activeCalls : [],
+    })
+
+    const loopName = 'test-loop'
+    vi.useFakeTimers()
+    try {
+      watchdog.start(loopName)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(recoverCalls.length).toBe(0)
+      expect(terminateCalls.length).toBe(0)
+      expect(watchdog.getStallInfo(loopName)?.consecutiveStalls).toBe(0)
+    } finally {
+      watchdog.stop(loopName)
+      vi.useRealTimers()
+    }
+  })
+
+  it('resets consecutiveStalls when streamed session content arrives since the last stall', async () => {
+    const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
+    const recoverCalls: Array<{ stallCount: number; reason: string }> = []
+
+    const { logger } = createCapturingLogger()
+    const watchdog = createLoopWatchdog({
+      loopService: {
+        ...createMockLoopService({
+          getActiveState: () => stateRef.current,
+          getStallTimeoutMs: () => 10,
+          getBusyStallTimeoutMs: () => 0,
+        }),
+      },
+      client: createMockClient(async () => ({ 'coding-session': { type: 'idle' } })),
+      logger,
+      nudge: vi.fn(),
+      nudgeBackground: vi.fn(),
+      recover: async (_ln, _s, ctx) => {
+        recoverCalls.push({ stallCount: ctx.stallCount, reason: ctx.reason })
+      },
+      terminate: vi.fn(),
+    })
+
+    const loopName = 'test-loop'
+    vi.useFakeTimers()
+    try {
+      watchdog.start(loopName)
+      await vi.advanceTimersByTimeAsync(12)
+      expect(recoverCalls).toHaveLength(1)
+      expect(recoverCalls[0]!.stallCount).toBe(1)
+
+      watchdog.recordSessionContent('coding-session')
+      expect(watchdog.getStallInfo(loopName)?.consecutiveStalls).toBe(0)
+
+      await vi.advanceTimersByTimeAsync(12)
+      expect(recoverCalls).toHaveLength(2)
+      expect(recoverCalls[1]!.stallCount).toBe(1)
+    } finally {
+      watchdog.stop(loopName)
+      vi.useRealTimers()
+    }
+  })
+
+  it('still terminates with stall_timeout after genuine inactivity', async () => {
+    const stateRef = { current: makeLoopState(WATCHDOG_STATE_DEFAULTS) }
+    const recoverCalls: unknown[] = []
+    const terminateCalls: unknown[] = []
+
+    const { logger } = createCapturingLogger()
+    const watchdog = createLoopWatchdog({
+      loopService: {
+        ...createMockLoopService({
+          getActiveState: () => stateRef.current,
+          getStallTimeoutMs: () => 10,
+          getBusyStallTimeoutMs: () => 0,
+        }),
+      },
+      client: createMockClient(async () => ({ 'coding-session': { type: 'idle' } })),
+      logger,
+      nudge: vi.fn(),
+      nudgeBackground: vi.fn(),
+      recover: async (_ln, _s, ctx) => {
+        recoverCalls.push(ctx)
+      },
+      terminate: async (ln, _s, reason) => {
+        terminateCalls.push(reason)
+        watchdog.stop(ln)
+      },
+    })
+
+    const loopName = 'test-loop'
+    vi.useFakeTimers()
+    try {
+      watchdog.start(loopName)
+      await vi.advanceTimersByTimeAsync(80)
+      expect(recoverCalls.length).toBeGreaterThanOrEqual(2)
+      expect(terminateCalls).toEqual([{ kind: 'stall_timeout' }])
     } finally {
       watchdog.stop(loopName)
       vi.useRealTimers()

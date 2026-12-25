@@ -65,6 +65,7 @@ describe('FORGE_RPC', () => {
       'loopRestart',
       'loopPause',
       'loopResume',
+      'loopCancel',
       'hostSandboxState',
       'hostSandboxSet',
       'worktrees',
@@ -218,7 +219,7 @@ describe('FORGE_RPC', () => {
     expect(restartInput.required).toEqual(['loopName', 'auditorModel', 'auditorVariant'])
   })
 
-  test('loopPause and loopResume accept only a loop name and declare their outputs', () => {
+  test('loopPause, loopResume, and loopCancel accept only a loop name and declare their outputs', () => {
     const expectedInput = {
       type: 'object',
       properties: { loopName: { type: 'string', minLength: 1 } },
@@ -227,6 +228,7 @@ describe('FORGE_RPC', () => {
     }
     expect(FORGE_RPC.methods.loopPause.input).toEqual(expectedInput)
     expect(FORGE_RPC.methods.loopResume.input).toEqual(expectedInput)
+    expect(FORGE_RPC.methods.loopCancel.input).toEqual(expectedInput)
 
     expect(FORGE_RPC.methods.loopPause.output).toEqual({
       type: 'object',
@@ -249,12 +251,25 @@ describe('FORGE_RPC', () => {
       },
       additionalProperties: false,
     })
+    expect(FORGE_RPC.methods.loopCancel.output).toEqual({
+      type: 'object',
+      properties: {
+        loopName: { type: 'string' },
+        status: {
+          type: 'string',
+          enum: ['running', 'paused', 'completed', 'cancelled', 'errored', 'stalled', 'interrupted'],
+        },
+        changed: { type: 'boolean' },
+        error: { type: 'string' },
+      },
+      additionalProperties: false,
+    })
 
     expect(FORGE_RPC.methods.version.output.properties.capabilities).toEqual({
       type: 'array',
       items: { type: 'string' },
     })
-    expect(FORGE_RPC_CAPABILITIES).toEqual(['loopPause'])
+    expect(FORGE_RPC_CAPABILITIES).toEqual(['loopPause', 'loopCancel', 'modelFallback'])
   })
 
   test('hostSandboxSet overrides cannot carry secret definitions or a provider', () => {

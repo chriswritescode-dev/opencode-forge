@@ -58,6 +58,7 @@ export interface FakeV2Context {
   agents: RecordedAgent[]
   commands: RecordedCommand[]
   defaultAgent: { id: string | undefined }
+  models: Array<Record<string, any>>
   rpc: FakeV2Rpc
 }
 
@@ -74,6 +75,7 @@ export interface FakeV2ContextOptions {
   event?: Record<string, AnyMethod>
   provider?: Record<string, AnyMethod>
   model?: Record<string, AnyMethod>
+  models?: Array<Record<string, any>>
   skill?: Record<string, AnyMethod>
   tool?: Record<string, AnyMethod>
   agent?: Record<string, AnyMethod>
@@ -107,6 +109,7 @@ function makeSessionDefaults(directory: string): Record<string, AnyMethod> {
       ...session,
       id: input?.sessionID ?? session.id,
     }),
+    list: async () => ({ data: [], cursor: {} }),
     update: async () => {},
     switchAgent: async () => {},
     switchModel: async () => {},
@@ -150,8 +153,23 @@ const PROVIDER_DEFAULTS: Record<string, AnyMethod> = {
   list: async () => ({ location: { directory: DEFAULT_DIRECTORY }, data: [] }),
 }
 
-const MODEL_DEFAULTS: Record<string, AnyMethod> = {
-  list: async () => ({ location: { directory: DEFAULT_DIRECTORY }, data: [] }),
+function makeModelDefaults(models: Array<Record<string, any>>): Record<string, AnyMethod> {
+  return {
+    list: async () => ({ location: { directory: DEFAULT_DIRECTORY }, data: models }),
+    transform: async (callback: (editor: {
+      list: () => readonly Record<string, any>[]
+      update: (providerID: string, modelID: string, update: (model: Record<string, any>) => void) => void
+    }) => void) => {
+      callback({
+        list: () => models,
+        update: (providerID, modelID, update) => {
+          const model = models.find((entry) => entry.providerID === providerID && entry.id === modelID)
+          if (model) update(model)
+        },
+      })
+      return { dispose: async () => {} }
+    },
+  }
 }
 
 const SKILL_DEFAULTS: Record<string, AnyMethod> = {
@@ -320,6 +338,7 @@ export function createFakeV2Context(options: FakeV2ContextOptions = {}): FakeV2C
   }
   const agents: RecordedAgent[] = []
   const commands: RecordedCommand[] = []
+  const models = options.models ?? []
   const defaultAgent: { id: string | undefined } = { id: undefined }
   const rpc: FakeV2Rpc = { registrations: [], emitted: [], disposed: 0 }
   const directory = options.location?.directory ?? DEFAULT_DIRECTORY
@@ -341,7 +360,7 @@ export function createFakeV2Context(options: FakeV2ContextOptions = {}): FakeV2C
     permission: makeDomain('permission', PERMISSION_DEFAULTS, options.permission, calls, hooks),
     event: makeDomain('event', EVENT_DEFAULTS, options.event, calls, hooks),
     provider: makeDomain('provider', PROVIDER_DEFAULTS, options.provider, calls, hooks),
-    model: makeDomain('model', MODEL_DEFAULTS, options.model, calls, hooks),
+    model: makeDomain('model', makeModelDefaults(models), options.model, calls, hooks),
     skill: makeDomain('skill', SKILL_DEFAULTS, options.skill, calls, hooks),
     tool: makeDomain('tool', makeToolDefaults(tools, builtinTools), options.tool, calls, hooks),
     agent: makeDomain('agent', makeAgentDefaults(agents, defaultAgent), options.agent, calls, hooks),
@@ -352,5 +371,5 @@ export function createFakeV2Context(options: FakeV2ContextOptions = {}): FakeV2C
     rpc: makeDomain('rpc', makeRpcDefaults(rpc), options.rpc, calls, hooks),
   } as unknown as Plugin.Context
 
-  return { ctx, calls, hooks, tools, builtinTools, agents, commands, defaultAgent, rpc }
+  return { ctx, calls, hooks, tools, builtinTools, agents, commands, defaultAgent, models, rpc }
 }

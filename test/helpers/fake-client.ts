@@ -101,6 +101,11 @@ export function createFakeForgeClient(
         }),
         overrides?.session?.get,
       ),
+      children: makeMethod(
+        'session.children',
+        async (_p: Record<string, unknown>) => [],
+        overrides?.session?.children,
+      ),
       update: makeMethod(
         'session.update',
         async (_p: Record<string, unknown>) => {},

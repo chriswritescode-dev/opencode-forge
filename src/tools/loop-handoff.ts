@@ -1,7 +1,7 @@
 import { tool, type ToolCallContext } from './tool'
 import type { ToolContext } from './types'
 import { LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME, type LoopPhaseToolName } from '../constants/loop'
-import { auditorHandoffFields, coderHandoffFields, postActionCompleteFields, type HandoffArgs } from '../loop/handoff'
+import { coderHandoffFields, postActionCompleteFields, type HandoffArgs } from '../loop/handoff'
 
 export function createLoopHandoffTools(ctx: ToolContext) {
   async function record(toolName: LoopPhaseToolName, args: HandoffArgs, toolCtx: ToolCallContext): Promise<string> {
@@ -13,13 +13,13 @@ export function createLoopHandoffTools(ctx: ToolContext) {
 
   return {
     [LOOP_HANDOFF_TOOL_NAME]: tool({
-      description: 'Record the handoff for the current loop phase, then end your turn. In coding, pass the coder fields: changes, deviations, verification, and optional notes. In auditing, pass the auditor fields: optional summary (required only when the section is clean) and optional notes. Only the loop\'s current session may call this. After it succeeds, make no further changes.',
+      description: 'Record the handoff for the current loop phase, then end your turn. The lead passes changes, deviations, verification, followUps and optional notes. The final reviewer passes only optional notes: findings written with review-write decide the verdict. Only the loop\'s current session may call this. After it succeeds, make no further changes.',
       args: {
-        changes: coderHandoffFields.changes.optional().describe('Coder only: what changed and why. At least one entry.'),
-        deviations: coderHandoffFields.deviations.unwrap().optional().describe('Coder only: where the implementation deviated from the plan section and why.'),
-        verification: coderHandoffFields.verification.optional().describe('Coder only: every check you ran, its working directory, its outcome, and whether code changed afterwards. At least one entry.'),
-        summary: auditorHandoffFields.summary.optional().describe('Auditor only: the section summary (done, deviations, followUps). Required for a clean sectioned audit; forbidden while blocking bug findings remain open or for a non-sectioned loop.'),
-        notes: coderHandoffFields.notes.optional().describe('Optional notes (coder notes are forwarded to the auditor; auditor notes are recorded for the dashboard/log only, not forwarded to the coder).'),
+        changes: coderHandoffFields.changes.optional().describe('Lead only: what changed and why. At least one entry.'),
+        deviations: coderHandoffFields.deviations.unwrap().optional().describe('Lead only: where the implementation deviated from the plan and why.'),
+        verification: coderHandoffFields.verification.optional().describe('Lead only: every check and its outcome. `pass` is accepted only when loop-check recorded a passing run of the same command and cwd on the current code. List a check you did not run as not-run and explain it in deviations.'),
+        followUps: coderHandoffFields.followUps.unwrap().optional().describe('Lead only: work later sections or the final review must know about. Omit when there is none.'),
+        notes: coderHandoffFields.notes.optional().describe('Optional notes (lead notes are forwarded to the reviewer; reviewer notes are recorded for the dashboard/log only).'),
       },
       execute: (args, toolCtx) => record(LOOP_HANDOFF_TOOL_NAME, args, toolCtx),
     }),

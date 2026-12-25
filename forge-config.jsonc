@@ -37,9 +37,13 @@
   // Ordered auditor fallback models used when the current auditor model hits a provider
   // usage/auth limit mid-loop. Tried in order. Entries are a "provider/model" string, or
   // an object to pin a variant to that fallback; auditorVariant is NOT inherited, so a
-  // string entry runs with no variant. Empty/omitted means a limited auditor terminates
-  // the loop as before.
+  // string entry runs with no variant. When every model has refused, the loop
+  // waits 60 s, doubling to at most 5 minutes, and retries from the first model.
   // "auditorFallbackModels": ["provider/model-b", { "model": "provider/model-c", "variant": "high" }],
+
+  // Ordered fallback models for minions when their model hits a provider usage/auth limit
+  // mid-loop. When unset, minions use auditorFallbackModels.
+  // "executionFallbackModels": ["provider/model-b", { "model": "provider/model-c", "variant": "high" }],
 
   // Iterative development loop settings
   "loop": {
@@ -49,17 +53,11 @@
     "stallTimeoutMs": 60000,
     "maxConsecutiveStalls": 5,  // 0 = disabled; default 5
     "busyStallTimeoutMs": 900000,  // busy with no tool activity or streamed content → abort + continue; 0 = disabled
-    // Agents used for loop turns. "code-loop" is a hidden primary agent that implements directly
-    // instead of delegating to minion subagents; set "code" to use the interactive orchestrator.
-    // "executionAgent": "code-loop",
+    "modelInputLimit": 300000,  // input token limit for models inside loops, so OpenCode compacts earlier; 0 = keep each model's own limit
+    // Agents used for loop turns. "lead-loop" is a hidden primary agent that directs each section
+    // and delegates implementation to minion subagents; configured "code-loop" maps to "lead-loop".
+    // "executionAgent": "lead-loop",
     // "auditorAgent": "auditor-loop",
-    // Retain and resume the coder/audit session on a same-section retry. When a reused
-    // session's last turn reached this percent of the model's context window, it is compacted
-    // before its next turn. 0 disables reuse for that role.
-    "sessionReuse": {
-      "coderContextPercent": 50,
-      "auditorContextPercent": 50
-    },
     // Worktree loop completion logging (off by default)
     "worktreeLogging": {
       "enabled": false,

@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeEach, afterEach } from 'vitest'
+import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
@@ -7,14 +7,15 @@ import { createPlansRepo } from '../../src/storage/repos/plans-repo'
 import { createReviewFindingsRepo } from '../../src/storage/repos/review-findings-repo'
 import { createSectionPlansRepo } from '../../src/storage/repos/section-plans-repo'
 import { createLoopTransitionsRepo } from '../../src/storage/repos/loop-transitions-repo'
+import { createLoopSessionUsageRepo } from '../../src/storage/repos/loop-session-usage-repo'
 import { createLoopService } from '../../src/loop/service'
 import { createLoopEventHandler } from '../../src/hooks/loop'
-import { formatAuditHandoffResult } from '../../src/loop/handoff'
+import { formatReviewResult } from '../../src/loop/handoff'
 import type { PluginConfig } from '../../src/types'
 import { createFakeForgeClient } from '../helpers/fake-client'
 import { createTestDb } from '../helpers/test-db'
 import { createMockLogger } from '../helpers/logger'
-import { recordAuditorHandoff } from '../helpers/loop-handoff'
+import { recordAuditorHandoff, recordCoderHandoff } from '../helpers/loop-handoff'
 
 const mockLogger = createMockLogger()
 
@@ -27,12 +28,21 @@ const mockConfig: PluginConfig = {
   },
 }
 
-const CLEAN_AUDIT_SUMMARY = { done: ['completed section 1 cleanly'], deviations: [], followUps: [] }
-
 const assistantMessage = (text: string) => [
   {
     info: { role: 'assistant', finish: 'stop' },
     parts: [{ type: 'text' as const, text }],
+  },
+]
+
+const assistantMessageWithTokens = (input: number) => [
+  {
+    info: {
+      role: 'assistant',
+      finish: 'stop',
+      tokens: { input, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+    },
+    parts: [{ type: 'text' as const, text: 'done' }],
   },
 ]
 
@@ -45,6 +55,7 @@ describe('Loop Section Advancement', () => {
   let reviewFindingsRepo: ReturnType<typeof createReviewFindingsRepo>
   let sectionPlansRepo: ReturnType<typeof createSectionPlansRepo>
   let loopTransitionsRepo: ReturnType<typeof createLoopTransitionsRepo>
+  let loopSessionUsageRepo: ReturnType<typeof createLoopSessionUsageRepo>
   let tempDir: string
   const projectId = 'test-project'
 
@@ -58,6 +69,7 @@ describe('Loop Section Advancement', () => {
     reviewFindingsRepo = createReviewFindingsRepo(db)
     sectionPlansRepo = createSectionPlansRepo(db)
     loopTransitionsRepo = createLoopTransitionsRepo(db)
+    loopSessionUsageRepo = createLoopSessionUsageRepo(db)
     loopService = createLoopService(loopsRepo, plansRepo, reviewFindingsRepo, projectId, mockLogger, undefined, undefined, sectionPlansRepo, loopTransitionsRepo)
   })
 
@@ -121,11 +133,19 @@ describe('Loop Section Advancement', () => {
       return { git, commits }
     }
 
-    function buildHandler(gitService: import('../../src/utils/git-service').GitService) {
-      const { client: forgeClient } = createFakeForgeClient({
-        session: { messages: async () => assistantMessage('audit complete') },
+    function createHandler(
+      gitService: import('../../src/utils/git-service').GitService,
+      options: {
+        loopSessionUsageRepo?: ReturnType<typeof createLoopSessionUsageRepo>
+        messages?: (params: { sessionID?: string }) => Promise<unknown[]>
+      } = {},
+    ) {
+      const { client: forgeClient, calls } = createFakeForgeClient({
+        session: {
+          messages: options.messages ?? (async () => assistantMessage('audit complete')),
+        },
       })
-      return createLoopEventHandler(
+      const handler = createLoopEventHandler(
         loopsRepo,
         plansRepo,
         reviewFindingsRepo,
@@ -139,31 +159,36 @@ describe('Loop Section Advancement', () => {
         sectionPlansRepo,
         undefined,
         undefined,
-        undefined,
+        options.loopSessionUsageRepo,
         loopTransitionsRepo,
         undefined,
         undefined,
         gitService,
       )
+      return { handler, calls }
     }
 
-    async function advance(handler: ReturnType<typeof buildHandler>): Promise<void> {
+    function buildHandler(gitService: import('../../src/utils/git-service').GitService) {
+      return createHandler(gitService).handler
+    }
+
+    async function advance(handler: ReturnType<typeof buildHandler>, sessionId = 'sess-1'): Promise<void> {
       await handler.onEvent({
         event: {
           type: 'session.status',
-          properties: { status: { type: 'idle' }, sessionID: 'sess-1' },
+          properties: { status: { type: 'idle' }, sessionID: sessionId },
         },
       })
     }
 
-    test('a clean section advance commits a short-title checkpoint and stores its commit sha on the section row', async () => {
-      insertLoop({ phase: 'auditing', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
+    test('a section lead handoff commits a short-title checkpoint and stores its commit sha on the section row', async () => {
+      insertLoop({ phase: 'coding', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
       insertSectionPlan(0, 'Section 1', 'Content 1', 'in_progress')
       insertSectionPlan(1, 'Section 2', 'Content 2', 'pending')
 
       const { git, commits } = createFakeGitService()
       const handler = buildHandler(git)
-      await recordAuditorHandoff(handler.loop, 'sess-1', { summary: CLEAN_AUDIT_SUMMARY })
+      await recordCoderHandoff(handler.loop, 'sess-1')
       await advance(handler)
 
       expect(commits).toHaveLength(1)
@@ -175,13 +200,13 @@ describe('Loop Section Advancement', () => {
     })
 
     test('a plan-derived section title lands in the checkpoint subject', async () => {
-      insertLoop({ phase: 'auditing', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
+      insertLoop({ phase: 'coding', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
       insertSectionPlan(0, 'Remove the goal tools', 'Content 1', 'in_progress')
       insertSectionPlan(1, 'Section 2', 'Content 2', 'pending')
 
       const { git, commits } = createFakeGitService()
       const handler = buildHandler(git)
-      await recordAuditorHandoff(handler.loop, 'sess-1', { summary: CLEAN_AUDIT_SUMMARY })
+      await recordCoderHandoff(handler.loop, 'sess-1')
       await advance(handler)
 
       expect(commits).toHaveLength(1)
@@ -191,13 +216,13 @@ describe('Loop Section Advancement', () => {
     })
 
     test('a checkpoint subject longer than 72 characters caps at a word boundary', async () => {
-      insertLoop({ phase: 'auditing', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
+      insertLoop({ phase: 'coding', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
       insertSectionPlan(0, 'Update every module and document with a very long descriptive human readable title that keeps going', 'Content 1', 'in_progress')
       insertSectionPlan(1, 'Section 2', 'Content 2', 'pending')
 
       const { git, commits } = createFakeGitService()
       const handler = buildHandler(git)
-      await recordAuditorHandoff(handler.loop, 'sess-1', { summary: CLEAN_AUDIT_SUMMARY })
+      await recordCoderHandoff(handler.loop, 'sess-1')
       await advance(handler)
 
       expect(commits).toHaveLength(1)
@@ -208,19 +233,18 @@ describe('Loop Section Advancement', () => {
     })
 
     test('no checkpoint commit when the worktree has no pending changes, but the section sha is still stored', async () => {
-      insertLoop({ phase: 'auditing', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
+      insertLoop({ phase: 'coding', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
       insertSectionPlan(0, 'Section 1', 'Content 1', 'in_progress')
       insertSectionPlan(1, 'Section 2', 'Content 2', 'pending')
 
       const { git, commits } = createFakeGitService({ statusStdout: '' })
       const handler = buildHandler(git)
-      await recordAuditorHandoff(handler.loop, 'sess-1', { summary: CLEAN_AUDIT_SUMMARY })
+      await recordCoderHandoff(handler.loop, 'sess-1')
       await advance(handler)
 
       expect(commits).toHaveLength(0)
       expect(sectionPlansRepo.get(projectId, 'test-loop', 0)?.checkpointCommit).toBe(CHECKPOINT_SHA)
 
-      // The section still advanced — the checkpoint is bookkeeping, not a gate.
       const after = loopService.getActiveState('test-loop')!
       expect(after.currentSectionIndex).toBe(1)
 
@@ -228,14 +252,14 @@ describe('Loop Section Advancement', () => {
     })
 
     test('a failed checkpoint commit replaces a sha left by an earlier run with HEAD', async () => {
-      insertLoop({ phase: 'auditing', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
+      insertLoop({ phase: 'coding', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
       insertSectionPlan(0, 'Section 1', 'Content 1', 'in_progress')
       insertSectionPlan(1, 'Section 2', 'Content 2', 'pending')
       sectionPlansRepo.setCheckpointCommit(projectId, 'test-loop', 0, 'f'.repeat(40))
 
       const { git, commits } = createFakeGitService({ commitFails: true })
       const handler = buildHandler(git)
-      await recordAuditorHandoff(handler.loop, 'sess-1', { summary: CLEAN_AUDIT_SUMMARY })
+      await recordCoderHandoff(handler.loop, 'sess-1')
       await advance(handler)
 
       expect(commits).toHaveLength(1)
@@ -245,62 +269,90 @@ describe('Loop Section Advancement', () => {
       handler.clearAllRetryTimeouts()
     })
 
-    test('a clean auditor handoff with a summary completes the section with that summary and records the rendered handoff result', async () => {
-      insertLoop({ phase: 'auditing', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
+    test('a lead handoff completes the section with its rendered summary and a clean review records the rendered review result', async () => {
+      insertLoop({ phase: 'coding', current_section_index: 0, total_sections: 1, worktree_dir: tempDir })
+      insertSectionPlan(0, 'Section 1', 'Content 1', 'in_progress')
+
+      const { git } = createFakeGitService()
+      const handler = buildHandler(git)
+      await recordCoderHandoff(handler.loop, 'sess-1', {
+        changes: [{ summary: 'Implemented the section', reason: 'Satisfies the section acceptance criteria' }],
+        deviations: [{ planItem: 'Skipped the optional flag', actual: 'Left out', reason: 'Not required' }],
+        followUps: ['Add coverage in a later section'],
+      })
+      await advance(handler)
+
+      const section = loopService.getSectionPlan(loopService.getActiveState('test-loop')!, 0)!
+      expect(section.status).toBe('completed')
+      expect(section.summaryDone).toBe('- Implemented the section — Satisfies the section acceptance criteria')
+      expect(section.summaryDeviations).toBe('- Skipped the optional flag — Left out (Not required)')
+      expect(section.summaryFollowUps).toBe('- Add coverage in a later section')
+
+      const reviewState = loopService.getActiveState('test-loop')!
+      expect(reviewState.phase).toBe('auditing')
+      expect(reviewState.sessionId).not.toBe('sess-1')
+
+      const payload = { notes: 'Checked the section acceptance criteria.' }
+      await recordAuditorHandoff(handler.loop, reviewState.sessionId, payload)
+      await handler.onEvent({
+        event: {
+          type: 'session.status',
+          properties: { status: { type: 'busy' }, sessionID: reviewState.sessionId },
+        },
+      })
+      await advance(handler, reviewState.sessionId)
+
+      const after = loopService.getAnyState('test-loop')!
+      expect(after.lastAuditResult).toBe(formatReviewResult(payload, {
+        clean: true,
+        blockingBugs: 0,
+        warnings: 0,
+      }))
+
+      handler.clearAllRetryTimeouts()
+    })
+
+    test('a section advance deletes the previous lead session after rotation and captures its usage as lead', async () => {
+      insertLoop({ phase: 'coding', current_session_id: 'lead-1', current_section_index: 0, total_sections: 2, worktree_dir: tempDir })
       insertSectionPlan(0, 'Section 1', 'Content 1', 'in_progress')
       insertSectionPlan(1, 'Section 2', 'Content 2', 'pending')
 
       const { git } = createFakeGitService()
-      const handler = buildHandler(git)
-      const payload = {
-        summary: {
-          done: ['Implemented the section'],
-          deviations: ['Skipped the optional flag'],
-          followUps: ['Add coverage in a later section'],
-        },
-        notes: 'Checked the section acceptance criteria.',
-      }
-      await recordAuditorHandoff(handler.loop, 'sess-1', payload)
-
-      await handler.onEvent({
-        event: {
-          type: 'session.status',
-          properties: { status: { type: 'idle' }, sessionID: 'sess-1' },
-        },
+      const { handler, calls } = createHandler(git, {
+        loopSessionUsageRepo,
+        messages: async (params) => params.sessionID === 'lead-1'
+          ? assistantMessageWithTokens(100)
+          : assistantMessage('audit complete'),
       })
-
-      const section = loopService.getSectionPlan(loopService.getActiveState('test-loop')!, 0)!
-      expect(section.status).toBe('completed')
-      expect(section.summaryDone).toBe('- Implemented the section')
-      expect(section.summaryDeviations).toBe('- Skipped the optional flag')
-      expect(section.summaryFollowUps).toBe('- Add coverage in a later section')
+      await recordCoderHandoff(handler.loop, 'lead-1')
+      await advance(handler, 'lead-1')
 
       const after = loopService.getActiveState('test-loop')!
-      expect(after.lastAuditResult).toBe(formatAuditHandoffResult(payload, {
-        clean: true,
-        blockingBugs: 0,
-        sectionIndex: 0,
-      }))
+      expect(after.currentSectionIndex).toBe(1)
+      expect(after.sessionId).not.toBe('lead-1')
+
+      await vi.waitFor(() => {
+        const deleted = calls
+          .filter((call) => call.method === 'session.delete')
+          .map((call) => (call.params as { sessionID?: string }).sessionID)
+        expect(deleted).toContain('lead-1')
+        expect(deleted).not.toContain(after.sessionId)
+        expect(loopSessionUsageRepo.hasSession(projectId, 'test-loop', 'lead-1')).toBe(true)
+      })
+      const usageRow = loopSessionUsageRepo.listSessionUsage(projectId, 'test-loop').find((row) => row.sessionId === 'lead-1')
+      expect(usageRow?.role).toBe('lead')
+      expect(usageRow?.inputTokens).toBe(100)
 
       handler.clearAllRetryTimeouts()
     })
   })
 
   describe('Cross-cutting: persisted transition log', () => {
-    /**
-     * Drive the real runtime via createLoopEventHandler and assert that each
-     * phase change/termination lands a row in loop_transitions. These tests
-     * intentionally do NOT call loopService.recordTransition directly: a
-     * regression that strips runtime logging would fail them, not silently
-     * pass.
-     */
-    test('a clean section advance via the runtime records an auditor-handoff/advance-section row', async () => {
-      insertLoop({ phase: 'auditing', current_section_index: 0, total_sections: 2, iteration: 1, max_iterations: 5 })
+    test('a lead handoff section advance via the runtime records a coder-handoff/advance-section row', async () => {
+      insertLoop({ phase: 'coding', current_section_index: 0, total_sections: 2, iteration: 1, max_iterations: 5, worktree_dir: tempDir })
       insertSectionPlan(0, 'Section 1', 'Content 1', 'in_progress')
       insertSectionPlan(1, 'Section 2', 'Content 2', 'pending')
 
-      // Build a handler bound to the same DB so the runtime writes transition
-      // rows into the shared loop_transitions_repo.
       const { client: forgeClient } = createFakeForgeClient({
         session: { messages: async () => assistantMessage('audit complete') },
       })
@@ -322,10 +374,7 @@ describe('Loop Section Advancement', () => {
         loopTransitionsRepo,
       )
 
-      await recordAuditorHandoff(handler.loop, 'sess-1', { summary: CLEAN_AUDIT_SUMMARY })
-
-      // The persisted loops row's current_session_id is 'sess-1' (insertLoop
-      // default) so the idle event resolves to this loop via getBySessionId.
+      await recordCoderHandoff(handler.loop, 'sess-1')
       await handler.onEvent({
         event: {
           type: 'session.status',
@@ -335,16 +384,13 @@ describe('Loop Section Advancement', () => {
 
       const rows = loopTransitionsRepo.listForLoop(projectId, 'test-loop')
       expect(rows).toHaveLength(1)
-      expect(rows[0].eventType).toBe('auditor-handoff')
+      expect(rows[0].eventType).toBe('coder-handoff')
       expect(rows[0].transitionKind).toBe('advance-section')
-      expect(rows[0].fromPhase).toBe('auditing')
+      expect(rows[0].fromPhase).toBe('coding')
       expect(rows[0].toPhase).toBe('coding')
-      // recordTransitionEntry uses the pre-transition snapshot: iteration=1,
-      // currentSectionIndex=0 (the section that was just audited clean).
-      expect(rows[0].iteration).toBe(1)
-      expect(rows[0].sectionIndex).toBe(0)
+      expect(rows[0].iteration).toBe(2)
+      expect(rows[0].sectionIndex).toBe(1)
 
-      // The runtime actually advanced the persisted section pointer too.
       const after = loopService.getActiveState('test-loop')!
       expect(after.currentSectionIndex).toBe(1)
       expect(after.phase).toBe('coding')
@@ -353,11 +399,9 @@ describe('Loop Section Advancement', () => {
     })
 
     test('a runtime max-iterations termination records exactly one terminate row', async () => {
-      // iteration=1, maxIterations=1 → the very next iteration cap fires.
       insertLoop({ phase: 'auditing', current_section_index: 1, total_sections: 2, iteration: 1, max_iterations: 1 })
       insertSectionPlan(0, 'Section 1', 'Content 1', 'completed')
       insertSectionPlan(1, 'Section 2', 'Content 2', 'in_progress')
-      // An outstanding bug finding makes the audit genuinely dirty.
       reviewFindingsRepo.write({
         projectId,
         file: 'src/broken.ts',
@@ -368,9 +412,6 @@ describe('Loop Section Advancement', () => {
         sectionIndex: 1,
       })
 
-      // A dirty auditor handoff routes through the section-dirty branch, which
-      // calls nextIterationOrTerminate; the cap terminates the loop without
-      // first logging a rotate row.
       const { client: forgeClient, calls } = createFakeForgeClient({
         session: { messages: async () => assistantMessage('dirty audit: found issues') },
       })
@@ -407,20 +448,17 @@ describe('Loop Section Advancement', () => {
       expect(rows[0].eventType).toBe('max_iterations')
       expect(rows[0].fromPhase).toBe('auditing')
       expect(rows[0].toPhase).toBeNull()
-      // terminationStatusFor('max_iterations') falls through to 'errored'.
       expect(rows[0].status).toBe('errored')
       expect(rows[0].reason).toBe('max_iterations')
       expect(rows[0].iteration).toBe(1)
       expect(rows[0].sectionIndex).toBe(1)
 
-      // The loop is persisted as terminated.
       const after = loopService.getAnyState('test-loop')!
       expect(after.active).toBe(false)
       expect(after.terminationReason).toBe('max_iterations')
 
-      // A capped dirty audit sends no coder retry prompt and keeps the finding.
       const retryPrompts = calls.filter(
-        (c) => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop',
+        (c) => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop',
       )
       expect(retryPrompts.length).toBe(0)
       const retained = reviewFindingsRepo.listByLoopName(projectId, 'test-loop')

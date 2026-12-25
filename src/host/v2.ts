@@ -35,7 +35,8 @@ import {
   recordInboxEnqueued,
   recordInboxSettled,
 } from '../loop/idle-gate'
-import { registerForgeAgentsV2, registerForgeCommandsV2, resolveForgeConfigMaps } from './v2-config'
+import { registerForgeAgentsV2, registerForgeCommandsV2, registerLoopModelSettingsV2, resolveForgeConfigMaps } from './v2-config'
+import { isForgeWorktreeDir } from '../workspace/forge-naming'
 import { registerForgeHooksV2 } from './v2-hooks'
 import { registerForgeToolsV2 } from './v2-tools'
 import type { ForgeWorkspaceAdapter } from '../workspace/forge-adapter'
@@ -123,6 +124,7 @@ const executePlanRpcInputSchema = z.object({
   executionVariant: z.string().optional(),
   auditorVariant: z.string().optional(),
   auditorFallbackModels: z.array(auditorFallbackModelRpcSchema).optional(),
+  executionFallbackModels: z.array(auditorFallbackModelRpcSchema).optional(),
   executionAgent: z.string().optional(),
   auditorAgent: z.string().optional(),
   postActionAgent: z.string().optional(),
@@ -145,6 +147,7 @@ const loopRestartRpcInputSchema = z.object({
   auditorModel: z.string().min(1),
   auditorVariant: z.string(),
   auditorFallbackModels: z.array(auditorFallbackModelRpcSchema).optional(),
+  executionFallbackModels: z.array(auditorFallbackModelRpcSchema).optional(),
   executionModel: z.string().optional(),
   executionVariant: z.string().optional(),
   executionAgent: z.string().optional(),
@@ -254,6 +257,8 @@ export async function setupForgeV2(ctx: Plugin.Context): Promise<() => Promise<v
           active.tui.pauseLoop(input))),
         loopResume: rpcHandler(loopNameRpcInputSchema, async (input) => withCore((active) =>
           active.tui.resumeLoop(input))),
+        loopCancel: rpcHandler(loopNameRpcInputSchema, async (input) => withCore((active) =>
+          active.tui.cancelLoop(input))),
         hostSandboxState: jsonOutput(() => withCore((active) => active.tui.getHostSandboxState())),
         hostSandboxSet: rpcHandler(hostSandboxSetRpcInputSchema, async (input) => withCore((active) =>
           active.tui.requestHostSandbox(input))),
@@ -360,6 +365,9 @@ export async function setupForgeV2(ctx: Plugin.Context): Promise<() => Promise<v
     unregisterTools = await registerForgeToolsV2(ctx, coreTools)
     const cfg = await resolveForgeConfigMaps(applyConfig, ctx.options)
     await registerForgeAgentsV2(ctx, cfg.agent)
+    if (isForgeWorktreeDir(canonicalizePath(dataDir), canonicalizePath(directory))) {
+      await registerLoopModelSettingsV2(ctx, config.loop?.modelInputLimit)
+    }
     await registerForgeCommandsV2(ctx, cfg.command, {
       run: async (name, sessionID, rawArgs) => {
         const result = await withCore((active) => {

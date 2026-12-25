@@ -21,6 +21,11 @@ export type SessionGetParams = {
   workspace?: string
 }
 
+export type SessionChildrenParams = {
+  sessionID: string
+  directory?: string
+}
+
 export type SessionUpdateParams = {
   sessionID: string
   directory?: string
@@ -264,6 +269,7 @@ export interface ForgeClient {
   session: {
     create(params: SessionCreateParams): Promise<Session>
     get(params: SessionGetParams): Promise<Session>
+    children(params: SessionChildrenParams): Promise<Session[]>
     update(params: SessionUpdateParams): Promise<void>
     messages(params: SessionMessagesParams): Promise<SessionMessages>
     status(params?: SessionStatusParams): Promise<SessionStatus>

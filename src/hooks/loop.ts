@@ -15,6 +15,7 @@ import type { LoopSessionUsageRepo } from '../storage/repos/loop-session-usage-r
 import type { LoopTransitionsRepo } from '../storage/repos/loop-transitions-repo'
 import type { PlanAmendmentsRepo } from '../storage/repos/plan-amendments-repo'
 import type { LoopAttemptsRepo } from '../storage/repos/loop-attempts-repo'
+import type { LoopChecksRepo } from '../storage/repos/loop-checks-repo'
 import type { PendingTeardownRegistry } from '../workspace/pending-teardown'
 import type { GitService } from '../utils/git-service'
 
@@ -52,6 +53,7 @@ export function createLoopEventHandler(
   directory?: string,
   gitService?: GitService,
   loopAttemptsRepo?: LoopAttemptsRepo,
+  loopChecksRepo?: LoopChecksRepo,
 ): LoopEventHandler {
   const loop = createLoop({
     directory,
@@ -71,6 +73,7 @@ export function createLoopEventHandler(
     loopTransitionsRepo,
     planAmendmentsRepo,
     loopAttemptsRepo,
+    loopChecksRepo,
     gitService,
     onTerminated: async (state, reason) => {
       await performTerminationSideEffects(state, reason, state.sessionId, {

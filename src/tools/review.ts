@@ -2,8 +2,6 @@ import { tool } from './tool'
 import type { ToolContext } from './types'
 import { errorMessage } from '../utils/error-message'
 import { formatFindingDetails } from '../utils/review-format'
-import { auditScope, type LoopState } from '../loop/state'
-import { isFindingInSectionScope } from '../loop/section-scope'
 
 const z = tool.schema
 
@@ -19,13 +17,9 @@ export function createReviewTools(ctx: ToolContext) {
     return loopName
   }
 
-  function isSectionScopedPhase(state: LoopState): boolean {
-    return state.totalSections > 0 && (state.phase === 'auditing' || state.phase === 'coding')
-  }
-
   return {
     'review-write': tool({
-      description: 'Store a code review finding with file location, severity, and description. Automatically injects loopName and sectionIndex from the current loop section. Use crossSection: true to write a cross-section finding (sectionIndex null). Use sectionIndex to override the auto-injected value.',
+      description: 'Store a code review finding with file location, severity, and description. Automatically injects loopName and, while a lead is working on a section, sectionIndex from the current section (null in a whole-branch review). Use crossSection: true to write a cross-section finding (sectionIndex null). Use sectionIndex to override the auto-injected value.',
       args: {
         file: z.string().describe('The file path where the finding is located'),
         line: z.number().describe('The line number of the finding'),
@@ -33,7 +27,7 @@ export function createReviewTools(ctx: ToolContext) {
         description: z.string().describe('Clear description of the issue'),
         scenario: z.string().optional().describe('The specific conditions under which this issue manifests'),
         crossSection: z.boolean().optional().describe('Set true if the finding spans multiple sections. Defaults to false.'),
-        sectionIndex: z.number().optional().describe('Explicitly set section index. Defaults to current section in a sectioned loop.'),
+        sectionIndex: z.number().optional().describe('Optional section label. Defaults to the current section while a lead is working on one, otherwise null.'),
       },
       execute: async (args, toolCtx) => {
         const { reviewFindingsRepo, projectId, logger, loop } = ctx
@@ -41,7 +35,7 @@ export function createReviewTools(ctx: ToolContext) {
         let sectionIndex: number | null = null
         if (loopName) {
           const loopState = loop.service.getActiveState(loopName)
-          if (loopState && loopState.totalSections > 0) {
+          if (loopState && loopState.totalSections > 0 && loopState.phase !== 'auditing') {
             sectionIndex = loopState.currentSectionIndex
           }
         }
@@ -86,13 +80,12 @@ export function createReviewTools(ctx: ToolContext) {
     }),
 
     'review-read': tool({
-      description: 'Retrieve code review findings. No args lists findings for the current scope (in a sectioned loop: cross-section findings plus findings from the current section and the sections it depends on; every finding blocks on the last open section); outside a loop only non-loop findings are returned. Use loopName to target a specific loop (e.g. a completed loop you are reviewing from outside it), which returns all of that loop\'s findings across sections. Use file to filter by file path. Use pattern for regex search. Use crossSection: true to read only cross-section findings (sectionIndex null). Use allSections: true to list findings from all sections. With attempts: true, return the durable audit-attempt history as JSON {attempts, nextBeforeId} instead of findings — paginate with beforeId (positive integer cursor) and limit (1-100); file/pattern/crossSection filtering is rejected in that mode. Attempt scope follows the same scoping rules as findings: default current scope, explicit loopName or allSections: true returns all scopes.',
+      description: 'Retrieve code review findings. No args lists all findings of the current loop; outside a loop only non-loop findings are returned. Use loopName to target a specific loop (e.g. a completed loop you are reviewing from outside it). Use file to filter by file path. Use pattern for regex search. Use crossSection: true to read only cross-section findings (sectionIndex null). With attempts: true, return the durable review-attempt history of the loop as JSON {attempts, nextBeforeId} instead of findings — paginate with beforeId (positive integer cursor) and limit (1-100); file/pattern/crossSection filtering is rejected in that mode.',
       args: {
-        loopName: z.string().optional().describe('Target findings from a specific loop by name, overriding the session-resolved scope. Returns all of that loop\'s sections.'),
+        loopName: z.string().optional().describe('Target findings from a specific loop by name, overriding the session-resolved loop.'),
         file: z.string().optional().describe('Filter findings by file path'),
         pattern: z.string().optional().describe('Regex pattern to search across findings'),
-        crossSection: z.boolean().optional().describe('Return only cross-section findings (sectionIndex null) instead of the default scope.'),
-        allSections: z.boolean().optional().describe('Return all findings across all sections, ignoring current section scoping.'),
+        crossSection: z.boolean().optional().describe('Return only cross-section findings (sectionIndex null).'),
         attempts: z.boolean().optional().describe('Return the loop attempt history as JSON {attempts, nextBeforeId} instead of findings.'),
         beforeId: z.number().optional().describe('Pagination cursor for attempts mode: return attempts with id < beforeId. Must be a positive integer.'),
         limit: z.number().optional().describe('Max attempts to return in attempts mode (1-100).'),
@@ -113,15 +106,12 @@ export function createReviewTools(ctx: ToolContext) {
           const explicitLoop = trimmedLoop !== ''
           const loopName = explicitLoop ? trimmedLoop : await resolveLoopName(toolCtx)
           if (!loopName) return JSON.stringify({ attempts: [], nextBeforeId: null })
-          const state = loop.service.getAnyState(loopName)
-          if (!state) return JSON.stringify({ attempts: [], nextBeforeId: null })
-          const scope = explicitLoop || args.allSections ? undefined : auditScope(state)
           const limit = args.limit ?? ATTEMPT_PAGE_LIMIT_DEFAULT
-          const attempts = loop.service.getAttemptHistory(loopName, scope, limit, args.beforeId)
+          const attempts = loop.service.getAttemptHistory(loopName, undefined, limit, args.beforeId)
           const nextBeforeId = attempts.length === limit && attempts.length > 0
             ? Math.min(...attempts.map((a) => a.id))
             : null
-          logger.log(`review-read: attempts loop=${loopName} scope=${scope ?? 'all'} count=${String(attempts.length)} nextBeforeId=${String(nextBeforeId)}`)
+          logger.log(`review-read: attempts loop=${loopName} count=${String(attempts.length)} nextBeforeId=${String(nextBeforeId)}`)
           return JSON.stringify({
             attempts: attempts.map(({ codeGraph: _codeGraph, ...attempt }) => attempt),
             nextBeforeId,
@@ -135,17 +125,7 @@ export function createReviewTools(ctx: ToolContext) {
           : await resolveLoopName(toolCtx)
         let findings = reviewFindingsRepo.listByLoopName(projectId, loopName)
 
-        if (loopName && !explicitLoop && !args.allSections) {
-          const loopState = loop.service.getActiveState(loopName)
-          if (loopState && isSectionScopedPhase(loopState)) {
-            if (args.crossSection) {
-              findings = findings.filter((f) => f.sectionIndex === null)
-            } else {
-              const sectionScope = loop.service.getSectionScope(loopState)
-              findings = findings.filter((f) => isFindingInSectionScope(f, sectionScope))
-            }
-          }
-        } else if (explicitLoop && args.crossSection) {
+        if (args.crossSection) {
           findings = findings.filter((f) => f.sectionIndex === null)
         }
 
@@ -181,33 +161,29 @@ export function createReviewTools(ctx: ToolContext) {
     }),
 
     'review-delete': tool({
-      description: 'Delete a code review finding by file and line number. In a sectioned loop the default scope is the findings from the current section and the sections it depends on plus cross-section findings. Use crossSection=true to delete a cross-section finding.',
+      description: 'Delete a code review finding by file and line number. Without sectionIndex it deletes the matching finding in this loop whatever its section (preferring a finding with no section, then the highest section label). Use crossSection=true to delete a cross-section finding.',
       args: {
         file: z.string().describe('The file path of the finding to delete'),
         line: z.number().describe('The line number of the finding to delete'),
-        sectionIndex: z.number().optional().describe('Explicitly set section index. Defaults to current section in a sectioned loop.'),
+        sectionIndex: z.number().optional().describe('Optional section label. Omit to delete the matching finding whatever its section: one with no section first, otherwise the highest section label.'),
         crossSection: z.boolean().optional().describe('Set to true to delete cross-section findings (sectionIndex=null). Overrides sectionIndex.'),
       },
       execute: async (args, toolCtx) => {
-        const { reviewFindingsRepo, projectId, logger, loop } = ctx
+        const { reviewFindingsRepo, projectId, logger } = ctx
         const loopName = await resolveLoopName(toolCtx)
         let sectionIndex: number | null | undefined = args.sectionIndex
 
         if (args.crossSection === true) {
           sectionIndex = null
         } else if (sectionIndex === undefined && loopName) {
-          const loopState = loop.service.getActiveState(loopName)
-          if (loopState && isSectionScopedPhase(loopState)) {
-            const sectionScope = loop.service.getSectionScope(loopState)
-            const matches = reviewFindingsRepo
-              .listByLoopName(projectId, loopName)
-              .filter(f => f.file === args.file && f.line === args.line && isFindingInSectionScope(f, sectionScope))
-            const target =
-              matches.find(f => f.sectionIndex === loopState.currentSectionIndex) ??
-              matches.filter(f => f.sectionIndex !== null).sort((a, b) => (b.sectionIndex ?? 0) - (a.sectionIndex ?? 0))[0] ??
-              matches.find(f => f.sectionIndex === null)
-            sectionIndex = target ? target.sectionIndex : loopState.currentSectionIndex
-          }
+          const matches = reviewFindingsRepo
+            .listByLoopName(projectId, loopName)
+            .filter(f => f.file === args.file && f.line === args.line)
+          const target =
+            matches.find(f => f.sectionIndex === null) ??
+            matches.filter(f => f.sectionIndex !== null).sort((a, b) => (b.sectionIndex ?? 0) - (a.sectionIndex ?? 0))[0] ??
+            matches[0]
+          sectionIndex = target ? target.sectionIndex : undefined
         }
 
         const sectionLabel = sectionIndex === undefined ? 'any' : sectionIndex === null ? 'cross-section' : String(sectionIndex)

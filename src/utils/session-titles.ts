@@ -29,8 +29,8 @@ export function formatPlanSessionTitle(title: string): string {
   return truncateSessionTitle(title)
 }
 
-export function formatAuditSessionTitle(loopName: string, ctx: LoopTitleContext): string {
-  return truncateSessionTitle(`audit: ${loopName}${buildSuffix(ctx)}`)
+export function formatAuditSessionTitle(loopName: string, iteration: number): string {
+  return truncateSessionTitle(`audit: ${loopName} #${iteration}`)
 }
 
 export function formatPostActionSessionTitle(loopName: string): string {

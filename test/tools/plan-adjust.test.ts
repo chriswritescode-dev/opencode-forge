@@ -64,7 +64,7 @@ describe('plan-adjust tool', () => {
       iteration: 1,
       auditCount: 0,
       errorCount: 0,
-      phase: opts?.phase ?? 'auditing',
+      phase: opts?.phase ?? 'coding',
       executionModel: null,
       auditorModel: null,
       modelFailed: false,
@@ -158,30 +158,26 @@ describe('plan-adjust tool', () => {
       expect(result.error).toContain('Not in a loop session')
     })
 
-    test('returns error when phase is not auditing', async () => {
+    test('returns error when phase is not coding', async () => {
       insertLoop('test-loop', {
         currentSessionId: 'test-loop-session',
         totalSections: 3,
-        phase: 'coding',
+        phase: 'auditing',
       })
       const result = parseJson(await executePlanAdjust(
         { sections: [], rationale: 'removing dead sections' },
         'test-loop-session',
       ))
+      expect(result.error).toContain('only allowed while a lead is working on a section')
       expect(result.error).toContain('auditing')
     })
 
-    test('forwards sections and rationale to adjustRemainingSections via stub', async () => {
-      const forwarded: { name: string; args: { sections: unknown[]; rationale: string } }[] = []
+    test('forwards sections, rationale, and sessionId to adjustRemainingSections via stub', async () => {
+      const forwarded: { name: string; args: { sections: unknown[]; rationale: string; sessionId: string } }[] = []
       const stubService = {
         ...loopService,
-        resolveLoopName: (sessionId: string) => (sessionId === 'audit-sess-1' ? 'test-loop' : null),
-        getAnyState: (_name: string) => ({
-          active: true,
-          sessionId: 'audit-sess-1',
-          phase: 'auditing' as const,
-        } as any),
-        adjustRemainingSections: (name: string, args: { sections: unknown[]; rationale: string }) => {
+        resolveLoopName: (sessionId: string) => (sessionId === 'lead-sess-1' ? 'test-loop' : null),
+        adjustRemainingSections: (name: string, args: { sections: unknown[]; rationale: string; sessionId: string }) => {
           forwarded.push({ name, args })
           return Promise.resolve({ ok: true, totalSections: 2 })
         },
@@ -191,9 +187,9 @@ describe('plan-adjust tool', () => {
       const result = await tool.execute(
         {
           sections: [{ title: 'New A', content: 'X' }],
-          rationale: 'revised plan after audit',
+          rationale: 'revised plan while coding',
         },
-        makeToolContext('audit-sess-1'),
+        makeToolContext('lead-sess-1'),
       )
       const parsed = typeof result === 'string' ? JSON.parse(result) : JSON.parse((result as unknown as { output: string }).output)
 
@@ -202,48 +198,44 @@ describe('plan-adjust tool', () => {
       expect(forwarded).toHaveLength(1)
       expect(forwarded[0].name).toBe('test-loop')
       expect(forwarded[0].args.sections).toEqual([{ title: 'New A', content: 'X' }])
-      expect(forwarded[0].args.rationale).toBe('revised plan after audit')
+      expect(forwarded[0].args.rationale).toBe('revised plan while coding')
+      expect(forwarded[0].args.sessionId).toBe('lead-sess-1')
     })
 
     test('passes service error rejection through verbatim', async () => {
       const stubService = {
         ...loopService,
-        resolveLoopName: (sessionId: string) => (sessionId === 'audit-sess-2' ? 'test-loop' : null),
-        getAnyState: (_name: string) => ({
-          active: true,
-          sessionId: 'audit-sess-2',
-          phase: 'auditing' as const,
-        } as any),
-        adjustRemainingSections: (_name: string, _args: { sections: unknown[]; rationale: string }) =>
+        resolveLoopName: (sessionId: string) => (sessionId === 'lead-sess-2' ? 'test-loop' : null),
+        adjustRemainingSections: (_name: string, _args: { sections: unknown[]; rationale: string; sessionId: string }) =>
           Promise.resolve({ ok: false, error: 'plan objective is immutable; cannot remove verification step' }),
       }
 
       const tool = createPlanAdjustTool({ loop: { service: stubService } } as any)
       const result = await tool.execute(
         { sections: [{ title: 'Trimmed', content: 'Y' }], rationale: 'trim section' },
-        makeToolContext('audit-sess-2'),
+        makeToolContext('lead-sess-2'),
       )
       const parsed = typeof result === 'string' ? JSON.parse(result) : JSON.parse((result as unknown as { output: string }).output)
 
       expect(parsed.error).toBe('plan objective is immutable; cannot remove verification step')
     })
 
-    test('rejects when caller session != loop auditor session', async () => {
+    test('rejects when caller session != current lead session', async () => {
       insertLoop('test-loop', {
-        currentSessionId: 'correct-audit-session',
+        currentSessionId: 'correct-lead-session',
         totalSections: 3,
       })
 
       const stubService = {
         ...loopService,
         resolveLoopName: (sessionId: string) =>
-          (sessionId === 'wrong-audit-session' ? 'test-loop' : null),
+          (sessionId === 'wrong-lead-session' ? 'test-loop' : null),
       }
 
       const tool = createPlanAdjustTool({ loop: { service: stubService } } as any)
       const resultStr = await tool.execute(
         { sections: [{ title: 'Revised', content: 'Z' }], rationale: 'should be blocked' },
-        makeToolContext('wrong-audit-session'),
+        makeToolContext('wrong-lead-session'),
       )
       const result = typeof resultStr === 'string'
         ? JSON.parse(resultStr)
@@ -270,20 +262,21 @@ describe('plan-adjust tool', () => {
       expect(result.error).toContain('no changes specified')
     })
 
-    test('rejects editing an already-completed current section', async () => {
+    test('rejects a fix round once the current section is already completed', async () => {
       insertLoop('test-loop', { currentSessionId: 'test-loop-session', totalSections: 3, currentSectionIndex: 1 })
       seedSections('test-loop', [
         { title: 'S0', content: 'c0' },
         { title: 'S1', content: 'c1' },
         { title: 'S2', content: 'c2' },
       ])
+      loopService.startSection('test-loop', 1)
       loopService.completeSection('test-loop', 1, { done: 'x', deviations: null, followUps: null })
       const result = parseJson(await executePlanAdjust(
         { currentSection: { title: 'S1-new', content: 'c1-new' }, rationale: 'edit completed section' },
         'test-loop-session',
       ))
-      expect(result.error).toContain('in_progress')
-      expect(result.error).toContain('completed')
+      expect(result.error).toContain('every section is complete; the plan can no longer be adjusted')
+      expect(sectionPlansRepo.get(projectId, 'test-loop', 1)!.content).toBe('c1')
     })
 
     test('rejects editing a pending current section (status must be exactly in_progress)', async () => {
@@ -351,6 +344,12 @@ describe('plan-adjust tool', () => {
         currentSessionId: 'test-loop-session',
         totalSections: 3,
       })
+      seedSections('test-loop', [
+        { title: 'S0', content: 'c0' },
+        { title: 'S1', content: 'c1' },
+        { title: 'S2', content: 'c2' },
+      ])
+      loopService.startSection('test-loop', 0)
 
       const resultStr = await executePlanAdjust(
         {
@@ -358,6 +357,7 @@ describe('plan-adjust tool', () => {
             { title: 'Section A', content: 'Content A' },
             { title: 'Section B', content: 'Content B' },
           ],
+          confirmRemoveIds: ['section-2', 'section-3'],
           rationale: 'Removed redundant sections while preserving the master objective.',
         },
         'test-loop-session',
@@ -365,7 +365,8 @@ describe('plan-adjust tool', () => {
       const result = parseJson(resultStr)
       expect(result.ok).toBe(true)
       expect(result).toHaveProperty('total_sections')
-      expect(result.total_sections).toBeTypeOf('number')
+      expect(result.total_sections).toBe(3)
+      expect(sectionPlansRepo.list(projectId, 'test-loop')).toHaveLength(3)
     })
 
     test('empty sections array succeeds (removes entire pending suffix)', async () => {
@@ -373,13 +374,20 @@ describe('plan-adjust tool', () => {
         currentSessionId: 'test-loop-session',
         totalSections: 3,
       })
+      seedSections('test-loop', [
+        { title: 'S0', content: 'c0' },
+        { title: 'S1', content: 'c1' },
+        { title: 'S2', content: 'c2' },
+      ])
+      loopService.startSection('test-loop', 0)
       const resultStr = await executePlanAdjust(
-        { sections: [], rationale: 'removing all remaining sections' },
+        { sections: [], confirmRemoveIds: ['section-2', 'section-3'], rationale: 'removing all remaining sections' },
         'test-loop-session',
       )
       const result = parseJson(resultStr)
       expect(result.ok).toBe(true)
-      expect(result).toHaveProperty('total_sections')
+      expect(result.total_sections).toBe(1)
+      expect(sectionPlansRepo.list(projectId, 'test-loop')).toHaveLength(1)
     })
 
     test('edits the current section in place, preserving its progress and total', async () => {
@@ -390,7 +398,7 @@ describe('plan-adjust tool', () => {
         { title: 'S2', content: 'c2' },
       ])
       loopService.startSection('test-loop', 1)
-      loopService.incrementSectionAttempts('test-loop', 1)
+      const startedAt = sectionPlansRepo.get(projectId, 'test-loop', 1)!.startedAt
 
       const result = parseJson(await executePlanAdjust(
         { currentSection: { title: 'S1-new', content: 'c1-new' }, rationale: 'unforeseen outcome: current section must be rescoped' },
@@ -403,7 +411,7 @@ describe('plan-adjust tool', () => {
       expect(cur.title).toBe('S1-new')
       expect(cur.content).toBe('c1-new')
       expect(cur.status).toBe('in_progress')
-      expect(cur.attempts).toBe(1)
+      expect(cur.startedAt).toBe(startedAt)
 
       expect(sectionPlansRepo.get(projectId, 'test-loop', 0)!.content).toBe('c0')
       expect(sectionPlansRepo.get(projectId, 'test-loop', 2)!.content).toBe('c2')

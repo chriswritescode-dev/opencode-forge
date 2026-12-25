@@ -1,4 +1,40 @@
+import { dirname } from 'path'
 import type { SandboxRuntime } from './msb'
+import type { CommandResult } from './process'
+
+const TEXT_FILE_CHUNK_LENGTH = 64 * 1024
+
+export async function writeSandboxTextFile(
+  exec: (command: string, timeoutMs: number) => Promise<CommandResult>,
+  relPath: string,
+  text: string,
+  opts: { append?: boolean; timeoutMs: number },
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    const encoded = Buffer.from(text, 'utf8').toString('base64')
+    const path = quoteShellArg(relPath)
+    const deadline = Date.now() + opts.timeoutMs
+    for (let offset = 0; offset === 0 || offset < encoded.length; offset += TEXT_FILE_CHUNK_LENGTH) {
+      const remainingMs = deadline - Date.now()
+      if (remainingMs <= 0) {
+        return { ok: false, reason: `exceeded ${opts.timeoutMs} ms` }
+      }
+      const chunk = quoteShellArg(encoded.slice(offset, offset + TEXT_FILE_CHUNK_LENGTH))
+      const redirect = offset === 0 && !opts.append ? '>' : '>>'
+      const command =
+        offset === 0
+          ? `mkdir -p ${quoteShellArg(dirname(relPath))} && printf %s ${chunk} | base64 -d ${redirect} ${path}`
+          : `printf %s ${chunk} | base64 -d >> ${path}`
+      const result = await exec(command, remainingMs)
+      if (result.exitCode !== 0) {
+        return { ok: false, reason: result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}` }
+      }
+    }
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) }
+  }
+}
 
 interface SandboxExecutionDeps {
   runtime: SandboxRuntime

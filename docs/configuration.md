@@ -10,18 +10,19 @@ See also: [Tools](tools.md), [Agents and Slash Commands](agents-and-commands.md)
 |---|---:|---|
 | `dataDir` | `""` | Data directory for `forge.db` and worktrees. Empty resolves to the platform data dir. It does not relocate the default log path, which is always derived from the platform data dir; set `logging.file` to move logs. |
 | `completedLoopTtlMs` | `604800000` | TTL for ended loops (completed, cancelled, errored, stalled, interrupted) before the cleanup sweep. |
-| `executionModel` | `""` | Fallback model override for plan execution sessions, and the default model of the bundled `minion` subagent when `agents.minion.model` is unset (OpenCode's default model when both are unset). Format: `provider/model`. |
-| `auditorModel` | `""` | Fallback model override for auditor sessions. Format: `provider/model`. |
-| `executionVariant` | `""` | Default reasoning/thinking variant for the execution model (e.g. `high`, `max`). |
-| `auditorVariant` | `""` | Default reasoning/thinking variant for the auditor model. Independent — does not inherit `executionVariant`. |
-| `auditorFallbackModels` | `[]` | Ordered fallback auditor models tried when the current auditor model hits a provider usage/auth limit mid-loop. Entries are either a `provider/model` string or `{ "model": "provider/model", "variant": "high" }` to pin a variant to that fallback; the primary `auditorVariant` is never inherited, so a string entry runs with no variant. Applies only to `auditing`. The fallback index resets to `0` after any successful audit (so the preferred model and its variant are retried on the next audit) and on loop restart. Empty/omitted means a limited auditor terminates the loop. |
+| `executionModel` | `""` | Model for `minion` subagents in a loop and for plans run outside a loop (`new-session`, `execute-here`), and the default model of the bundled `minion` subagent when `agents.minion.model` is unset (OpenCode's default model when both are unset). A loop's per-loop execution model overrides it for that loop's minions. Format: `provider/model`. |
+| `auditorModel` | `""` | Model for loop lead sessions and the whole-branch review; falls back to `executionModel` when unset. Format: `provider/model`. |
+| `executionVariant` | `""` | Default reasoning/thinking variant for the execution model (e.g. `high`, `max`) — minions in a loop and plans run outside a loop. |
+| `auditorVariant` | `""` | Default reasoning/thinking variant for the auditor model — leads and the whole-branch reviewer. Independent — does not inherit `executionVariant`. |
+| `auditorFallbackModels` | `[]` | Ordered fallback models tried when the current lead or reviewer model refuses a request (usage/quota/auth limit or another provider refusal). Entries are either a `provider/model` string or `{ "model": "provider/model", "variant": "high" }` to pin a variant to that fallback; the primary `auditorVariant` is never inherited, so a string entry runs with no variant. Applies to lead sessions (`coding`), review sessions (`auditing`), and post-action after its configured model. When every model has refused, the loop waits 60 s, doubling to at most 5 minutes, and restarts from the first model; a provider refusal never ends the loop or stops a session. The fallback index and wait backoff reset after a successful lead or review handoff and on loop restart. |
+| `executionFallbackModels` | unset | Ordered fallback models tried when a minion's model refuses a request; a child minion's limit moves only its execution chain and never the lead's auditor chain. When unset, minions use `auditorFallbackModels`. Entries accept the same `provider/model` string or `{ "model": "provider/model", "variant": "high" }` object; the primary `executionVariant` is never inherited by a string entry. The fallback index and wait backoff reset with the auditor chain on a handoff and on loop restart. |
 | `agents` | unset | Per-agent overrides keyed by Forge agent display name. See [Agents](#agents). |
 | `autoApprove` | unset | Deny rules applied while per-session auto-approve is on. See [Auto-Approve](#auto-approve). |
 | `codeGraph` | unset | `codegraph` installation in the sandbox template and its loop integration. See [Code Graph](#code-graph). |
 
 ## Agents
 
-`agents.<name>` overrides a Forge-built agent when plugin config is applied. Keys are Forge agent display names — `code`, `code-loop`, `architect`, `auditor`, `auditor-loop`, and `minion`. Unknown names are ignored, and invalid field values are dropped.
+`agents.<name>` overrides a Forge-built agent when plugin config is applied. Keys are Forge agent display names — `code`, `code-loop`, `lead-loop`, `architect`, `auditor`, `auditor-loop`, and `minion`. Unknown names are ignored, and invalid field values are dropped.
 
 | Field | Description |
 |---|---|
@@ -37,7 +38,7 @@ See also: [Tools](tools.md), [Agents and Slash Commands](agents-and-commands.md)
 
 Overriding `model` without `variant` clears any variant the agent inherited from its default model; set `variant` alongside `model` to pin one, or `variant: ""` to clear it explicitly. `variant: ""` with no `model` keeps the default model and removes its variant.
 
-`agents.minion.model` and `agents.minion.variant` take precedence over `executionModel` and `executionVariant`. Setting `agents.minion.model` never inherits `executionVariant` unless you also set `agents.minion.variant`, and `agents.minion.model: ""` leaves `minion` unpinned. When `agents.minion.model` is omitted, `minion` falls back to `executionModel` / `executionVariant`, or OpenCode's default model when `executionModel` is unset.
+In a loop, Forge launches new minions on the loop's execution model and variant (or `config.executionModel` / `config.executionVariant`), including a choice made for that loop, overriding the agent default. Outside a loop, `agents.minion.model` and `agents.minion.variant` take precedence over `executionModel` and `executionVariant`. Setting `agents.minion.model` never inherits `executionVariant` unless you also set `agents.minion.variant`, and `agents.minion.model: ""` leaves `minion` unpinned. When `agents.minion.model` is omitted, `minion` falls back to `executionModel` / `executionVariant`, or OpenCode's default model when `executionModel` is unset.
 
 ```jsonc
 "agents": {
@@ -81,9 +82,9 @@ Default log path: `~/.local/share/opencode/forge/logs/forge.log` or `$XDG_DATA_H
 
 While the integration is on, sandboxed loops index their worktree with the sandbox's `codegraph` and write snapshot reports to `.forge/codegraph/` from inside the sandbox, so the loop agents can see the structural impact of their edits. A sandbox without `codegraph` (`codeGraph.install: false`, or a template built before codegraph was added) skips the snapshots. Non-sandboxed loops never take them.
 
-The index lives on the sandbox cache disk, never in the repository. The worktree only gets a `.codegraph` symlink to it, which Forge does not add to any git ignore file: Forge's section checkpoint and teardown commits unstage it, and audit snapshots leave it out, so it never enters loop history or the pushed branch. `git status` in a loop worktree lists it as untracked. A `.codegraph` the repository tracks itself is committed and audited like any other path, and the loop takes no snapshots because it cannot place its link there.
+The index lives on the sandbox cache disk, never in the repository. The worktree only gets a `.codegraph` symlink to it, which Forge does not add to any git ignore file: Forge's section checkpoint and teardown commits unstage it, and review snapshots leave it out, so it never enters loop history or the pushed branch. `git status` in a loop worktree lists it as untracked. A `.codegraph` the repository tracks itself is committed and reviewed like any other path, and the loop takes no snapshots because it cannot place its link there.
 
-Loop, audit, and post-action sessions also deny every `codegraph_*` tool, which is how OpenCode names the tools of an MCP server called `codegraph`. A host-side MCP server cannot read a loop's index, which lives on the sandbox cache disk, so loop agents query it with the `codegraph` CLI in `bash` instead. The deny is removed from the model's tool list, not just refused at call time, and subagents inherit it. Other sessions, such as planning, keep the MCP tools. An MCP server registered under a different name is not matched; deny it with [`loop.permissions`](#loop-permissions).
+Loop and review sessions also deny every `codegraph_*` tool, which is how OpenCode names the tools of an MCP server called `codegraph`. A host-side MCP server cannot read a loop's index, which lives on the sandbox cache disk, so loop agents query it with the `codegraph` CLI in `bash` instead. The deny is removed from the model's tool list, not just refused at call time, and subagents inherit it. Other sessions, such as planning, keep the MCP tools. An MCP server registered under a different name is not matched; deny it with [`loop.permissions`](#loop-permissions).
 
 ```jsonc
 "codeGraph": {
@@ -100,34 +101,20 @@ Loop, audit, and post-action sessions also deny every `codegraph_*` tool, which 
 | `loop.defaultMaxIterations` | `15` | Default max iterations. `0` means unlimited. The TUI execution dialog can override this per loop. |
 | `loop.cleanupWorktree` | `false` | Auto-remove worktree on cancel. |
 | `loop.stallTimeoutMs` | `60000` | Stall watchdog timeout in milliseconds. |
-| `loop.maxConsecutiveStalls` | `5` | Consecutive stalls before terminating with `stall_timeout`. `0` disables stall termination. |
-| `loop.busyStallTimeoutMs` | `900000` | How long a session may stay busy with no sign of progress before the watchdog aborts the wedged message and sends a continue prompt. Both tool activity and streamed content (including reasoning/thinking deltas) count as progress, in the loop session or any of its subagent sessions, so a long thinking stretch is not mistaken for a wedged stream. `0` disables nudging. |
-| `loop.executionAgent` | `"code-loop"` | Agent used for loop coding turns. `code-loop` is hidden and implements directly; set `"code"` to use the interactive orchestrator that delegates to `minion` subagents. Any Forge or user-defined agent name works. |
-| `loop.auditorAgent` | `"auditor-loop"` | Agent used for loop audit turns. Any Forge or user-defined agent name works. |
-| `loop.sessionReuse.coderContextPercent` | `50` | Compact the retained coder session before its next turn on a same-section retry once its last assistant turn reached this percentage of the model's context window. `0` disables coder reuse. |
-| `loop.sessionReuse.auditorContextPercent` | `50` | Same for the retained audit session. `0` disables auditor reuse. |
+| `loop.maxConsecutiveStalls` | `5` | Consecutive stalls before terminating with `stall_timeout`. `0` disables stall termination. Streamed session content since the last stall resets the consecutive stall counter; `busy` alone does not. |
+| `loop.busyStallTimeoutMs` | `900000` | How long a session may stay busy with no sign of progress before the watchdog aborts the wedged message and sends a continue prompt. Both tool activity and streamed content (including reasoning/thinking deltas) count as progress, in the loop session or any of its subagent sessions, so a long thinking stretch is not mistaken for a wedged stream. It also bounds how long a failed session-status lookup can wait before counting a stall: a status error never counts while a known loop session has an active tool call or while activity/content is newer than this timeout. Provider refusals never end the loop or stop a session; exhausted model chains wait 60 s doubling to at most 5 minutes before retrying from the first model. `0` disables busy nudging and makes status lookup failures log-only. |
+| `loop.modelInputLimit` | `300000` | Input token limit applied to every model inside loop worktrees, so OpenCode's automatic compaction runs earlier (close to this limit, minus OpenCode's `compaction.buffer`). It only lowers limits: models with a smaller limit keep their own. `0` keeps every model's own limit. Sessions outside loops are unaffected. |
+| `loop.executionAgent` | `"lead-loop"` | Agent that leads each loop section and fix round. Defaults to the hidden `lead-loop` agent; a stored or configured `code-loop` is treated as the default `lead-loop`. Any other Forge or user-defined agent name works. |
+| `loop.auditorAgent` | `"auditor-loop"` | Agent used for the whole-branch review session. Any Forge or user-defined agent name works. |
 | `loop.allowExternalDirectories` | unset | Host directories bind-mounted read-only into sandboxed loops, so in-container `bash`/`glob`/`grep` and host `read` see the same tree. Entries must be absolute or start with `~`/`~/...`, which expand to the current user's home directory. In a sandbox the mounts are the file-tool boundary, so these are the external directories a loop can read; loops without a sandbox already have host access. |
-| `loop.permissions` | unset | Per-tool `deny` overrides for loop, audit, and post-action sessions. See [Loop Permissions](#loop-permissions). |
+| `loop.permissions` | unset | Per-tool `deny` overrides for loop sessions. See [Loop Permissions](#loop-permissions). |
 | `loop.worktreeOpencodeConfig` | unset | Inline [opencode config](https://opencode.ai/config.json) written as `opencode.jsonc` into each freshly created loop worktree. Enables per-loop customization (MCP servers, model overrides, etc.). Skip-if-exists — never overwrites a committed `opencode.json`/`opencode.jsonc`. The written file is git-excluded to keep it out of loop commits. |
 
-The TUI execution and restart dialogs override `loop.executionAgent` and `loop.auditorAgent` per run (`Execution agent`, `Auditor agent`), and `FORGE_RPC` carries the same values through `executePlan`, `loopRestart`, `loopDefaults`, `loops`, and `loopDetail`. A per-run value is stored on the loop and takes precedence over the configured one.
-
-### Loop Session Reuse
-
-On a same-section retry, the loop resumes the retained coder or audit session instead of rotating to a fresh one. `loop.sessionReuse` bounds that reuse by the model's context window: when the session's last assistant turn (input plus cache read/write) used at least the role's percentage of `limit.context` for the model that produced it, the loop compacts the session through the host before its next turn — the compaction is queued first, so the follow-up prompt lands in the same session with its history collapsed into the summary. Coder and auditor thresholds are independent, and `0` disables reuse for that role. When the model's context window is unknown — no model recorded on the message, the host cannot resolve it, or the model reports no positive `limit.context` — the session is reused without compaction. When the compaction cannot be enqueued, the loop falls back to a fresh session with the full prompt.
-
-```jsonc
-"loop": {
-  "sessionReuse": {
-    "coderContextPercent": 50,
-    "auditorContextPercent": 50
-  }
-}
-```
+The TUI execution and restart dialogs override `loop.executionAgent` and `loop.auditorAgent` per run (`Execution agent`, `Auditor agent`), and `FORGE_RPC` carries the same values through `executePlan`, `loopRestart`, `loopDefaults`, `loops`, and `loopDetail`. A per-run value is stored on the loop and takes precedence over the configured one. A leftover `loop.sessionReuse` key is ignored with one warning.
 
 ### Loop Permissions
 
-`loop.permissions` lets you deny individual tool permissions for loop, audit, and post-action sessions without editing the structural ruleset. It is optional; when unset, sessions use Forge's defaults.
+`loop.permissions` lets you deny individual tool permissions for loop sessions without editing the structural ruleset. It is optional; when unset, sessions use Forge's defaults.
 
 ```jsonc
 "loop": {
@@ -141,7 +128,7 @@ Only `deny` entries are supported. Each entry is a tool name (pattern `*`) or an
 
 Configured rules are layered into the ruleset in this order:
 
-1. Blanket allow-all (worktree/audit isolation).
+1. Blanket allow-all (worktree isolation).
 2. Configured `deny` rules.
 3. Forge structural denies.
 
@@ -149,11 +136,11 @@ Because configured rules sit between the blanket allow and Forge's structural de
 
 Loops never ask about external directories: the blanket allow covers `external_directory`, so an unattended loop cannot wait on an approval. In a sandboxed loop the sandbox mounts are the boundary instead — file tools are refused outside them (see [Sandbox → File-Tool Boundary](sandbox.md#file-tool-boundary)). A loop with `sandbox.enabled: false` has full host file access.
 
-**Forge-managed permissions are rejected** (ignored with a warning at plugin load, surfaced in the log and a one-time TUI toast). These include `*`, `external_directory`, and the structural denies: `plan-write`, `plan-edit`, `execute-plan`, `question`, `loop-cancel`, `loop-status`, `loop-handoff`, `loop-complete`, `review-write`, `review-delete`, `edit`, and `write`. An unattended loop that can call `question` would hang forever; allowing `plan-write`/`review-write` would corrupt the plan-of-record and audit channels; and `execute-plan`/`loop-*` would let a loop recurse into itself or manage other loops.
+**Forge-managed permissions are rejected** (ignored with a warning at plugin load, surfaced in the log and a one-time TUI toast). These include `*`, `external_directory`, and the structural denies: `plan-write`, `plan-edit`, `execute-plan`, `question`, `loop-cancel`, `loop-status`, `loop-handoff`, `loop-complete`, `review-write`, `review-delete`, `edit`, and `write`. An unattended loop that can call `question` would hang forever; allowing `plan-write`/`review-write` would corrupt the plan-of-record and review channels; and `execute-plan`/`loop-*` would let a loop recurse into itself or manage other loops.
 
-**Blanket denies of Forge-required permissions are rejected too**: `review-read`, `plan-read`, `section-read`, `plan-adjust`, `bash`, and `read` may not be denied outright. A loop that cannot read its findings, section plan, or plan-of-record — or cannot run `bash` or `read` at all — cannot do its job and would silently burn iterations to `maxIterations` with nothing pointing at the config. Only the blanket form (a bare tool name, or pattern `*`) is rejected; a scoped deny such as `{ "permission": "bash", "pattern": "git push *" }` is honoured.
+**Blanket denies of Forge-required permissions are rejected too**: `review-read`, `plan-read`, `section-read`, `plan-adjust`, `loop-check`, `bash`, and `read` may not be denied outright. A loop that cannot read its findings, section plan, or plan-of-record — or cannot run `bash` or `read` at all — cannot do its job and would silently burn iterations to `maxIterations` with nothing pointing at the config. Only the blanket form (a bare tool name, or pattern `*`) is rejected; a scoped deny such as `{ "permission": "bash", "pattern": "git push *" }` is honoured.
 
-The block applies to loop, audit, and post-action sessions.
+The block applies to loop sessions.
 
 ### Worktree Logging
 
@@ -164,7 +151,7 @@ The block applies to loop, audit, and post-action sessions.
 
 ### Post-Action
 
-`loop.postAction` configures an optional post-completion action phase. It runs inside the worktree after a clean audit (the clean section audit that completes a sectioned loop, `audit-clear` for non-sectioned plan loops) and before teardown. See [Post-Completion Action Phase](loop-system.md#post-completion-action-phase) for completion confirmation.
+`loop.postAction` configures an optional post-completion action phase. It runs inside the worktree after a clean whole-branch review and before teardown. See [Post-Completion Action Phase](loop-system.md#post-completion-action-phase) for completion confirmation.
 
 The phase is enabled only when `enabled === true` and at least one of `skill` or `prompt` is configured.
 
@@ -173,8 +160,8 @@ The phase is enabled only when `enabled === true` and at least one of `skill` or
 | `loop.postAction.enabled` | `false` | Enable the post-action phase. |
 | `loop.postAction.skill` | unset | Skill name to load with the Skill tool. |
 | `loop.postAction.prompt` | unset | Extra instruction text, or standalone prompt when no skill is set. |
-| `loop.postAction.model` | unset | Optional model override. Defaults to the auditor model chain, which carries the auditor's variant. |
-| `loop.postAction.variant` | unset | Reasoning/thinking variant for `loop.postAction.model`. It is used only with an explicitly configured post-action model and is never inherited across different models; when the phase falls back to the auditor model chain, that chain uses the auditor's own variant and this value is ignored. |
+| `loop.postAction.model` | unset | Optional model override. Defaults to the lead/reviewer model chain, which carries its variant. |
+| `loop.postAction.variant` | unset | Reasoning/thinking variant for `loop.postAction.model`. It is used only with an explicitly configured post-action model and is never inherited across different models; when the phase falls back to the lead/reviewer model chain, that chain uses its own variant and this value is ignored. |
 | `loop.postAction.agent` | `"code-loop"` | Agent used for the post-action turn. Any Forge or user-defined agent name works. |
 
 Example:

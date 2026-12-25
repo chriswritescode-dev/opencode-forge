@@ -1,7 +1,8 @@
 import { describe, test, expect, vi } from 'vitest'
 import { buildAgents } from '../../src/agents'
 import { createConfigHandler } from '../../src/config'
-import { registerForgeAgentsV2, registerForgeCommandsV2, resolveForgeConfigMaps } from '../../src/host/v2-config'
+import { registerForgeAgentsV2, registerForgeCommandsV2, registerLoopModelSettingsV2, resolveForgeConfigMaps } from '../../src/host/v2-config'
+import { DEFAULT_LOOP_MODEL_INPUT_LIMIT } from '../../src/constants/loop'
 import { createFakeV2Context, type RecordedCommand } from '../helpers/fake-v2-context'
 
 function configMaps() {
@@ -591,6 +592,108 @@ describe('registerForgeCommandsV2', () => {
 
     expect(calls.some((call) => call.method === 'session.prompt')).toBe(false)
     expect(calls.some((call) => call.method === 'session.switchAgent')).toBe(false)
+  })
+
+  test('registerLoopModelSettingsV2 caps large models and leaves small, zero-limit, and cached models alone', async () => {
+    const fake = createFakeV2Context({
+      models: [
+        { providerID: 'prov', id: 'large', limit: { context: 1_000_000, output: 32_000 }, cost: [] },
+        { providerID: 'prov', id: 'small', limit: { context: 200_000, output: 16_000 }, cost: [] },
+        { providerID: 'prov', id: 'zero', limit: { context: 0, input: 0, output: 0 }, cost: [] },
+        { providerID: 'prov', id: 'small-input', limit: { context: 1_000_000, input: 128_000, output: 16_000 }, cost: [] },
+      ],
+    })
+
+    await registerLoopModelSettingsV2(fake.ctx)
+
+    const limits = Object.fromEntries(fake.models.map((model) => [model.id, model.limit.input]))
+    expect(limits).toEqual({
+      large: DEFAULT_LOOP_MODEL_INPUT_LIMIT,
+      small: undefined,
+      zero: 0,
+      'small-input': 128_000,
+    })
+  })
+
+  test('registerLoopModelSettingsV2 uses a configured input limit and leaves limits alone at 0', async () => {
+    for (const [limit, expected] of [[150_000, 150_000], [0, undefined]] as const) {
+      const fake = createFakeV2Context({
+        models: [{ providerID: 'prov', id: 'large', limit: { context: 1_000_000, output: 32_000 }, cost: [] }],
+      })
+
+      await registerLoopModelSettingsV2(fake.ctx, limit)
+
+      expect(fake.models[0].limit.input).toBe(expected)
+    }
+  })
+
+  test('registerLoopModelSettingsV2 enables cache warming only for models with a cached-read price', async () => {
+    const cachedPrice = { input: 3, output: 15, cache: { read: 0.3, write: 3.75 } }
+    const zeroPrice = { input: 0, output: 0, cache: { read: 0, write: 0 } }
+    const fake = createFakeV2Context({
+      models: [
+        { providerID: 'prov', id: 'cached', limit: { context: 200_000, output: 16_000 }, cost: [cachedPrice] },
+        { providerID: 'prov', id: 'free', limit: { context: 200_000, output: 16_000 }, cost: [zeroPrice] },
+        {
+          providerID: 'prov',
+          id: 'explicit-off',
+          limit: { context: 200_000, output: 16_000 },
+          cost: [cachedPrice],
+          settings: { cache: { warming: false } },
+        },
+        {
+          providerID: 'prov',
+          id: 'with-ttl',
+          limit: { context: 200_000, output: 16_000 },
+          cost: [cachedPrice],
+          settings: { cache: { ttl: '5m' } },
+        },
+      ],
+    })
+
+    await registerLoopModelSettingsV2(fake.ctx)
+
+    const settings = Object.fromEntries(fake.models.map((model) => [model.id, model.settings]))
+    expect(settings).toEqual({
+      cached: { cache: { warming: true } },
+      free: undefined,
+      'explicit-off': { cache: { warming: false } },
+      'with-ttl': { cache: { ttl: '5m', warming: true } },
+    })
+    expect(fake.models.map((model) => model.limit.input)).toEqual([undefined, undefined, undefined, undefined])
+  })
+
+  test('registerLoopModelSettingsV2 applies both settings with one update per model', async () => {
+    const models = [
+      {
+        providerID: 'prov',
+        id: 'both',
+        limit: { context: 1_000_000, output: 16_000 },
+        cost: [{ input: 3, output: 15, cache: { read: 0.3, write: 3.75 } }],
+      },
+    ]
+    const updates: Array<[string, string]> = []
+    const ctx = {
+      model: {
+        transform: async (callback: (editor: any) => void) => {
+          callback({
+            list: () => models,
+            update: (providerID: string, modelID: string, apply: (draft: any) => void) => {
+              updates.push([providerID, modelID])
+              const model = models.find((entry) => entry.providerID === providerID && entry.id === modelID)
+              if (model) apply(model)
+            },
+          })
+          return { dispose: async () => {} }
+        },
+      },
+    } as unknown as Parameters<typeof registerLoopModelSettingsV2>[0]
+
+    await registerLoopModelSettingsV2(ctx)
+
+    expect(updates).toEqual([['prov', 'both']])
+    expect(models[0].limit).toMatchObject({ input: DEFAULT_LOOP_MODEL_INPUT_LIMIT })
+    expect((models[0] as { settings?: unknown }).settings).toEqual({ cache: { warming: true } })
   })
 
   test('a throwing runner posts a synthetic failure rather than rejecting', async () => {

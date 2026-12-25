@@ -200,29 +200,27 @@ describe('Loop', () => {
     })
   })
 
-  describe('buildAuditPrompt', () => {
-    test('contains plan completeness check instructions', () => {
-      const state = {
-        active: true,
+  describe('buildReviewPrompt', () => {
+    test('renders the whole-branch review criteria and loop-handoff instruction', () => {
+      const state = makeLoopState({
         sessionId: 'test-session',
         loopName: 'test-loop',
         worktreeDir: '/tmp/test',
         worktreeBranch: 'test-branch',
         iteration: 1,
         maxIterations: 10,
-        startedAt: new Date().toISOString(),
-        phase: 'coding' as const,
+      })
 
-        errorCount: 0,
-        auditCount: 0,
-      }
+      const prompt = loop.service.buildReviewPrompt(state)
 
-      const prompt = loop.service.buildAuditPrompt(state as any)
-
-      expect(prompt).toContain('Plan completeness check:')
-      expect(prompt).toContain('severity: "bug"')
-      expect(prompt).toContain('For every plan phase, verify it is fully implemented')
-      expect(prompt).toContain('Outstanding `bug` findings block loop termination')
+      expect(prompt).toContain('[Loop review of the whole branch | iteration 1/10] (branch: test-branch)')
+      expect(prompt).toContain("Review scope: every commit since this branch's merge-base with its base branch, plus all uncommitted and untracked changes.")
+      expect(prompt).toContain('## Plan\nPlan not found in plan store.')
+      expect(prompt).toContain('## What to decide')
+      expect(prompt).toContain('- Is every acceptance criterion met in the code as it stands now?')
+      expect(prompt).toContain('Write a `severity: "bug"` finding for each defect or unmet criterion.')
+      expect(prompt).toContain('Bug findings send the branch back to a lead; no bug findings completes the loop. Warnings never block.')
+      expect(prompt).toContain('When every finding is stored, call `loop-handoff` with only optional `notes`, then end your turn.')
     })
   })
 
@@ -232,8 +230,8 @@ describe('Loop', () => {
     })
   })
 
-  describe('buildContinuationPrompt regression', () => {
-    test('includes outstanding findings in continuation prompt', () => {
+  describe('buildLeadPrompt findings and notice', () => {
+    test('includes outstanding findings in the fix-round lead prompt', () => {
       const reviewFindingsRepo = createReviewFindingsRepo(db)
       reviewFindingsRepo.write({
         projectId,
@@ -245,58 +243,46 @@ describe('Loop', () => {
         loopName: 'test-loop',
       })
 
-      const state = {
-        active: true,
+      const state = makeLoopState({
         sessionId: 'test-session',
         loopName: 'test-loop',
         worktreeDir: '/tmp/test',
         worktreeBranch: 'test-branch',
         iteration: 1,
         maxIterations: 10,
-        startedAt: new Date().toISOString(),
-        prompt: 'Initial prompt',
-        phase: 'coding' as const,
+      })
 
-        errorCount: 0,
-        auditCount: 0,
-      }
+      const prompt = loop.service.buildLeadPrompt(state)
 
-      const prompt = loop.service.buildContinuationPrompt(state as any)
-
-      expect(prompt).toContain('## Outstanding review findings (1)')
-      expect(prompt).toContain('`test.ts:1` (bug)')
-      expect(prompt).toContain('Description: Test bug')
-      expect(prompt).toContain('Scenario: test')
+      expect(prompt).toContain('[Loop fix round | iteration 1/10]')
+      expect(prompt).toContain('## Open review findings (1)')
+      expect(prompt).toContain('- `test.ts:1` (bug)')
+      expect(prompt).toContain('  - Description: Test bug')
+      expect(prompt).toContain('  - Scenario: test')
     })
 
-    test('does not echo the original plan/prompt back into continuation', () => {
-      const state = {
-        active: true,
+    test('renders the notice and iteration label under the lead prompt header', () => {
+      const state = makeLoopState({
         sessionId: 'test-session',
         loopName: 'test-loop',
         worktreeDir: '/tmp/test',
         worktreeBranch: 'no-findings-branch',
         iteration: 2,
         maxIterations: 10,
-        startedAt: new Date().toISOString(),
-        prompt: 'ORIGINAL_PLAN_BODY_SHOULD_NOT_APPEAR',
-        phase: 'coding' as const,
-        errorCount: 0,
         auditCount: 1,
-      }
+      })
 
       const notice = 'Auditor session could not run this iteration.'
-      const prompt = loop.service.buildContinuationPrompt(state as any, notice)
+      const prompt = loop.service.buildLeadPrompt(state, notice)
 
-      expect(prompt).not.toContain('ORIGINAL_PLAN_BODY_SHOULD_NOT_APPEAR')
+      expect(prompt).toContain('[Loop plan | iteration 2/10]')
       expect(prompt).toContain('## Loop notice')
       expect(prompt).toContain(notice)
-      expect(prompt).toContain('Loop iteration 2')
     })
   })
 
   describe('bumpFindingRecurrence', () => {
-    test('escalates recurrence in the coder and auditor prompts after the threshold', () => {
+    test('escalates recurrence in the lead and review prompts after the threshold', () => {
       const reviewFindingsRepo = createReviewFindingsRepo(db)
       reviewFindingsRepo.write({
         projectId, file: 'src/bug.ts', line: 10, severity: 'bug', description: 'Bug', scenario: 'test', loopName: 'test-loop',
@@ -309,173 +295,66 @@ describe('Loop', () => {
         sessionId: 's1', worktreeDir: '/tmp/test', projectDir: '/tmp/test', iteration: 3, auditCount: 2,
       })
 
-      // First bump → count=1, resolved through the repository.
       loop.service.bumpFindingRecurrence('test-loop', findings)
-      const prompt1 = loop.service.buildContinuationPrompt({ ...state, iteration: 1 })
-      expect(prompt1).not.toContain('Recurring blocking findings')
-      expect(prompt1).not.toContain('revisit the causal hypothesis')
-      expect(prompt1).not.toContain('Recurring findings — re-evaluate')
+      const leadPrompt1 = loop.service.buildLeadPrompt({ ...state, iteration: 1 })
+      expect(leadPrompt1).not.toContain('## Findings that keep coming back')
+      expect(leadPrompt1).toContain('- `src/bug.ts:10` (bug)')
+      const reviewPrompt1 = loop.service.buildReviewPrompt({ ...state, iteration: 1, phase: 'auditing' })
+      expect(reviewPrompt1).not.toContain('## Findings that keep coming back')
+      expect(reviewPrompt1).not.toContain('src/bug.ts:10')
 
-      // Second bump → count=2, with explicit findings input.
       loop.service.bumpFindingRecurrence('test-loop', findings)
-      const prompt2 = loop.service.buildContinuationPrompt({ ...state, iteration: 2 }, undefined, findings)
-      expect(prompt2).not.toContain('Recurring blocking findings')
+      const leadPrompt2 = loop.service.buildLeadPrompt({ ...state, iteration: 2 })
+      expect(leadPrompt2).not.toContain('## Findings that keep coming back')
 
-      // Third bump → count=3 (threshold reached) in both input paths.
       loop.service.bumpFindingRecurrence('test-loop', findings)
-      for (const prompt of [
-        loop.service.buildContinuationPrompt(state),
-        loop.service.buildContinuationPrompt(state, undefined, findings),
-      ]) {
-        expect(prompt).toContain('Recurring blocking findings')
-        expect(prompt).toContain('src/bug.ts:10')
-        expect(prompt).toContain('recurred 3×')
-        expect(prompt).toContain('revisit the causal hypothesis')
-        expect(prompt).toContain('reproducer or counterexample')
-        expect(prompt).toContain('Do not repeat the previous patch')
-      }
-
-      // Also surfaces in the auditor prompt.
-      const auditPrompt = loop.service.buildAuditPrompt({ ...state, phase: 'auditing' })
-      expect(auditPrompt).toContain('Recurring findings — re-evaluate')
-      expect(auditPrompt).toContain('src/bug.ts:10')
-      expect(auditPrompt).toContain('`src/bug.ts:10` (3×)')
-      expect(auditPrompt).toContain('Recurring Findings policy')
+      const leadPrompt3 = loop.service.buildLeadPrompt(state)
+      expect(leadPrompt3).toContain('## Findings that keep coming back')
+      expect(leadPrompt3).toContain('- `src/bug.ts:10` (3×)')
+      expect(leadPrompt3).toContain('Do not repeat the same fix.')
+      const reviewPrompt3 = loop.service.buildReviewPrompt({ ...state, phase: 'auditing' })
+      expect(reviewPrompt3).toContain('## Findings that keep coming back')
+      expect(reviewPrompt3).toContain('Re-evaluate each one under the "Recurring findings" rules of your instructions.')
+      expect(reviewPrompt3).toContain('- `src/bug.ts:10` (3×)')
     })
 
     test('resets recurrence count when finding disappears', () => {
       const reviewFindingsRepo = createReviewFindingsRepo(db)
 
-      // Add a finding
       reviewFindingsRepo.write({
         projectId, file: 'src/bug.ts', line: 10, severity: 'bug', description: 'Bug', scenario: 'test', loopName: 'test-loop-2',
       })
 
       const findings1 = loop.service.getOutstandingFindings('test-loop-2', 'bug')
-      loop.service.bumpFindingRecurrence('test-loop-2', findings1) // count=1
-      loop.service.bumpFindingRecurrence('test-loop-2', findings1) // count=2
+      loop.service.bumpFindingRecurrence('test-loop-2', findings1)
+      loop.service.bumpFindingRecurrence('test-loop-2', findings1)
 
-      // Now resolve the finding (remove it)
       reviewFindingsRepo.delete(projectId, 'src/bug.ts', 10, { loopName: 'test-loop-2' })
 
       const findings2 = loop.service.getOutstandingFindings('test-loop-2', 'bug')
       expect(findings2.length).toBe(0)
 
-      // Bump with empty list — should reset
       loop.service.bumpFindingRecurrence('test-loop-2', findings2)
 
-      // Re-add the same finding
       reviewFindingsRepo.write({
         projectId, file: 'src/bug.ts', line: 10, severity: 'bug', description: 'Bug', scenario: 'test', loopName: 'test-loop-2',
       })
 
       const findings3 = loop.service.getOutstandingFindings('test-loop-2', 'bug')
-      loop.service.bumpFindingRecurrence('test-loop-2', findings3) // should start at 1 again
+      loop.service.bumpFindingRecurrence('test-loop-2', findings3)
 
-      const prompt = loop.service.buildContinuationPrompt({
-        active: true, sessionId: 's1', loopName: 'test-loop-2', worktreeDir: '/tmp/test',
-        projectDir: '/tmp/test', iteration: 4, maxIterations: 5,
-        startedAt: new Date().toISOString(), phase: 'coding', errorCount: 0, auditCount: 0,
-        currentSectionIndex: 0, totalSections: 0,
-      } as any)
-      // Count=1, below threshold — no escalation
-      expect(prompt).not.toContain('Recurring blocking findings')
-    })
-  })
-
-  describe('resetSectionRecurrence', () => {
-    test('resets recurrence for the specified section; other sections unaffected', () => {
-      const reviewFindingsRepo = createReviewFindingsRepo(db)
-
-      // Add findings for both sections so they can coexist in the recurrence map
-      reviewFindingsRepo.write({
-        projectId, file: 'src/section0.ts', line: 1, severity: 'bug', description: 'Bug section 0', scenario: 'test', loopName: 'reset-test', sectionIndex: 0,
+      const state = makeLoopState({
+        sessionId: 's1', loopName: 'test-loop-2', worktreeDir: '/tmp/test', projectDir: '/tmp/test',
+        iteration: 4, maxIterations: 5,
       })
-      reviewFindingsRepo.write({
-        projectId, file: 'src/section1.ts', line: 2, severity: 'bug', description: 'Bug section 1', scenario: 'test', loopName: 'reset-test', sectionIndex: 1,
-      })
-
-      const allBugs = loop.service.getOutstandingFindings('reset-test', 'bug')
-
-      // Bump all bugs together → both keys coexist in the map at count=2
-      loop.service.bumpFindingRecurrence('reset-test', allBugs) // s0:1, s1:1
-      loop.service.bumpFindingRecurrence('reset-test', allBugs) // s0:2, s1:2
-
-      // Reset section 0 — should only remove s0 keys, leaving s1:2
-      loop.service.resetSectionRecurrence('reset-test', 0)
-
-      // Bump ALL bugs again: s0 starts fresh (0+1=1), s1 continues (2+1=3)
-      loop.service.bumpFindingRecurrence('reset-test', allBugs)
-
-      // Check escalation via audit prompt: only s1 (count=3) should surface
-      const prompt = loop.service.buildAuditPrompt({
-        active: true, sessionId: 's1', loopName: 'reset-test', worktreeDir: '/tmp/test',
-        projectDir: '/tmp/test', iteration: 3, maxIterations: 5,
-        startedAt: new Date().toISOString(), phase: 'auditing', errorCount: 0, auditCount: 0,
-        currentSectionIndex: 0, totalSections: 0,
-      } as any)
-      expect(prompt).toContain('Recurring findings — re-evaluate')
-      expect(prompt).toContain('`src/section1.ts:2` (3×)')
-      // Auditor prompts no longer inline unelevated findings — the persisted
-      // findings are the only channel, so the count=1 s0 finding must not
-      // surface in the audit prompt at all, escalated or listed.
-      expect(prompt).not.toContain('src/section0.ts:1')
-
-      // Verify the continuation prompt also shows only section1 escalated
-      const contPrompt = loop.service.buildContinuationPrompt({
-        active: true, sessionId: 's1', loopName: 'reset-test', worktreeDir: '/tmp/test',
-        projectDir: '/tmp/test', iteration: 3, maxIterations: 5,
-        startedAt: new Date().toISOString(), phase: 'coding', errorCount: 0, auditCount: 0,
-        currentSectionIndex: 0, totalSections: 0,
-      } as any)
-      expect(contPrompt).toContain('Recurring blocking findings')
-      expect(contPrompt).toContain('`src/section1.ts:2` (recurred 3×)')
-      // s0 stays below threshold: it appears only as an inlined finding,
-      // never in the recurrence escalation format.
-      expect(contPrompt).toContain('`src/section0.ts:1` (bug)')
-      expect(contPrompt).not.toContain('- `src/section0.ts:1` (recurred')
-    })
-
-    test('finding re-emerges with fresh count after section reset', () => {
-      const reviewFindingsRepo = createReviewFindingsRepo(db)
-
-      reviewFindingsRepo.write({
-        projectId, file: 'src/bug.ts', line: 10, severity: 'bug', description: 'Bug', scenario: 'test', loopName: 'reset-fresh', sectionIndex: 0,
-      })
-
-      const findings = loop.service.getOutstandingFindings('reset-fresh', 'bug')
-
-      // Build up recurrence to count 2
-      loop.service.bumpFindingRecurrence('reset-fresh', findings) // count=1
-      loop.service.bumpFindingRecurrence('reset-fresh', findings) // count=2
-
-      // Reset section 0 (clean audit)
-      loop.service.resetSectionRecurrence('reset-fresh', 0)
-
-      // Bump again — should start at 1, not 3
-      loop.service.bumpFindingRecurrence('reset-fresh', findings) // count=1 (fresh)
-
-      const prompt = loop.service.buildContinuationPrompt({
-        active: true, sessionId: 's1', loopName: 'reset-fresh', worktreeDir: '/tmp/test',
-        projectDir: '/tmp/test', iteration: 3, maxIterations: 5,
-        startedAt: new Date().toISOString(), phase: 'coding', errorCount: 0, auditCount: 0,
-        currentSectionIndex: 0, totalSections: 0,
-      } as any)
-      // Count=1 is below threshold, so no escalation
-      expect(prompt).not.toContain('Recurring blocking findings')
-    })
-
-    test('resetting nonexistent section does not throw', () => {
-      expect(() => loop.service.resetSectionRecurrence('nonexistent-loop', 0)).not.toThrow()
-    })
-
-    test('resetting section with no recurrence data does not throw', () => {
-      expect(() => loop.service.resetSectionRecurrence('clean-loop', 0)).not.toThrow()
+      const prompt = loop.service.buildLeadPrompt(state)
+      expect(prompt).toContain('## Open review findings (1)')
+      expect(prompt).not.toContain('## Findings that keep coming back')
     })
   })
 
   describe('setCoderDecisions', () => {
-    test('set and clear coder decisions via audit prompt', () => {
+    test('set and clear the last lead report shown by the review prompt', () => {
       const loopsRepo = createLoopsRepo(db)
       const plansRepo = createPlansRepo(db)
       const reviewFindingsRepo = createReviewFindingsRepo(db)
@@ -490,16 +369,14 @@ describe('Loop', () => {
         projectDir: '/tmp/test',
       })
 
-      // Set coder decisions
       service.setCoderDecisions('test-loop-cd', '### Decisions\n- Chose X')
-      const promptWith = service.buildAuditPrompt(state)
-      expect(promptWith).toContain('Coder decisions & verification notes')
+      const promptWith = service.buildReviewPrompt(state)
+      expect(promptWith).toContain('## Report of the last lead session')
       expect(promptWith).toContain('Chose X')
 
-      // Clear coder decisions
       service.setCoderDecisions('test-loop-cd', null)
-      const promptWithout = service.buildAuditPrompt(state)
-      expect(promptWithout).not.toContain('Coder decisions & verification notes')
+      const promptWithout = service.buildReviewPrompt(state)
+      expect(promptWithout).not.toContain('## Report of the last lead session')
     })
 
     test('empty string clears coder decisions', () => {
@@ -520,8 +397,8 @@ describe('Loop', () => {
         projectDir: '/tmp/test',
       })
 
-      const prompt = service.buildAuditPrompt(state)
-      expect(prompt).not.toContain('Coder decisions & verification notes')
+      const prompt = service.buildReviewPrompt(state)
+      expect(prompt).not.toContain('## Report of the last lead session')
     })
   })
 
@@ -539,7 +416,7 @@ describe('Loop', () => {
         iteration: 1,
         audit_count: 0,
         error_count: 0,
-        phase: 'auditing',
+        phase: 'coding',
         started_at: Date.now(),
         current_section_index: 1,
         total_sections: 4,
@@ -595,7 +472,7 @@ describe('Loop', () => {
         ],
         confirmRemoveIds: ['section-3', 'section-4'],
         rationale: 'auditor revised remaining work after dirty audit',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result).toEqual({ ok: true, totalSections: 4 })
@@ -639,7 +516,7 @@ describe('Loop', () => {
       const result = await service.adjustRemainingSections('adj-loop', {
         sections: [{ title: 'X', content: 'x' }],
         rationale: 'should be rejected',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(false)
@@ -649,8 +526,8 @@ describe('Loop', () => {
       expect(planAmendmentsRepo.listForLoop('test-project', 'adj-loop')).toHaveLength(0)
     })
 
-    test('rejects when phase is not auditing', async () => {
-      insertLoop({ phase: 'coding' })
+    test('rejects when phase is not coding', async () => {
+      insertLoop({ phase: 'auditing' })
       insertSectionPlan(0, 'Phase 0', 'c0', 'completed')
       insertSectionPlan(1, 'Phase 1', 'c1', 'in_progress')
       insertSectionPlan(2, 'Phase 2', 'c2', 'pending')
@@ -660,18 +537,20 @@ describe('Loop', () => {
       const result = await service.adjustRemainingSections('adj-loop', {
         sections: [{ title: 'X', content: 'x' }],
         rationale: 'should be rejected',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(false)
       if (!result.ok) {
-        expect(result.error).toMatch(/auditing/)
+        expect(result.error).toMatch(/lead is working on a section/)
+        expect(result.error).toMatch(/current phase: auditing/)
       }
       expect(planAmendmentsRepo.listForLoop('test-project', 'adj-loop')).toHaveLength(0)
     })
 
     test('rejects when resulting total would exceed 24', async () => {
       insertLoop({ current_section_index: 1, total_sections: 4 })
+      insertSectionPlan(1, 'Phase 1', 'c1', 'in_progress')
       // 23 pending rows from index 2..24 inclusive → fromIndex=2, with 23 new sections → newTotal=25 > 24.
       for (let i = 2; i <= 24; i++) insertSectionPlan(i, `Old ${i}`, `c${i}`, 'pending')
 
@@ -682,7 +561,7 @@ describe('Loop', () => {
       const result = await service.adjustRemainingSections('adj-loop', {
         sections: newSections,
         rationale: 'should be rejected',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(false)
@@ -703,7 +582,7 @@ describe('Loop', () => {
       const result = await service.adjustRemainingSections('adj-loop', {
         sections: [{ title: 'X', content: 'x' }],
         rationale: '',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(false)
@@ -713,7 +592,7 @@ describe('Loop', () => {
       expect(planAmendmentsRepo.listForLoop('test-project', 'adj-loop')).toHaveLength(0)
     })
 
-    test('rejects when auditorSessionId is missing or blank', async () => {
+    test('rejects when sessionId is missing or blank', async () => {
       insertLoop()
       insertSectionPlan(0, 'Phase 0', 'c0', 'completed')
       insertSectionPlan(1, 'Phase 1', 'c1', 'in_progress')
@@ -721,15 +600,15 @@ describe('Loop', () => {
 
       const { service, sectionPlansRepo, planAmendmentsRepo, loopsRepo } = buildService()
 
-      for (const auditorSessionId of [undefined, '', '   ']) {
+      for (const sessionId of [undefined, '', '   ']) {
         const result = await service.adjustRemainingSections('adj-loop', {
           sections: [{ title: 'X', content: 'x' }],
           rationale: 'should be rejected',
-          auditorSessionId,
+          sessionId,
         } as any)
         expect(result.ok).toBe(false)
         if (!result.ok) {
-          expect(result.error).toMatch(/auditorSessionId/i)
+          expect(result.error).toMatch(/sessionId/i)
         }
       }
 
@@ -738,7 +617,7 @@ describe('Loop', () => {
       expect(planAmendmentsRepo.listForLoop('test-project', 'adj-loop')).toHaveLength(0)
     })
 
-    test('rejects when auditorSessionId does not match the loop session', async () => {
+    test('rejects when sessionId does not match the loop session', async () => {
       insertLoop()
       insertSectionPlan(0, 'Phase 0', 'c0', 'completed')
       insertSectionPlan(1, 'Phase 1', 'c1', 'in_progress')
@@ -749,7 +628,7 @@ describe('Loop', () => {
       const result = await service.adjustRemainingSections('adj-loop', {
         sections: [{ title: 'X', content: 'x' }],
         rationale: 'should be rejected',
-        auditorSessionId: 'stale-auditor-session',
+        sessionId: 'stale-session',
       })
 
       expect(result.ok).toBe(false)
@@ -768,11 +647,11 @@ describe('Loop', () => {
       const { service, sectionPlansRepo, planAmendmentsRepo } = buildService()
 
       const blankCases: Parameters<typeof service.adjustRemainingSections>[1][] = [
-        { sections: [{ title: '   ', content: 'x' }], rationale: 'blank section title', auditorSessionId: 'sess-adj' },
-        { sections: [{ title: 'X', content: '' }], rationale: 'blank section content', auditorSessionId: 'sess-adj' },
-        { sections: [{ title: 'X', content: 'x' }, { title: 'Y', content: '   ' }], rationale: 'blank second entry content', auditorSessionId: 'sess-adj' },
-        { currentSection: { title: '', content: 'x' }, rationale: 'blank current title', auditorSessionId: 'sess-adj' },
-        { currentSection: { title: 'T', content: '   ' }, rationale: 'blank current content', auditorSessionId: 'sess-adj' },
+        { sections: [{ title: '   ', content: 'x' }], rationale: 'blank section title', sessionId: 'sess-adj' },
+        { sections: [{ title: 'X', content: '' }], rationale: 'blank section content', sessionId: 'sess-adj' },
+        { sections: [{ title: 'X', content: 'x' }, { title: 'Y', content: '   ' }], rationale: 'blank second entry content', sessionId: 'sess-adj' },
+        { currentSection: { title: '', content: 'x' }, rationale: 'blank current title', sessionId: 'sess-adj' },
+        { currentSection: { title: 'T', content: '   ' }, rationale: 'blank current content', sessionId: 'sess-adj' },
       ]
       for (const args of blankCases) {
         const result = await service.adjustRemainingSections('adj-loop', args)
@@ -797,7 +676,7 @@ describe('Loop', () => {
       const result = await service.adjustRemainingSections('adj-loop', {
         currentSection: { title: 'Phase 1 v2', content: 'c1 v2' },
         rationale: 'should be rejected',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(false)
@@ -825,7 +704,7 @@ describe('Loop', () => {
         sections: [{ title: 'New Phase 3', content: 'new c3' }],
         confirmRemoveIds: ['section-3', 'section-4'],
         rationale: 'mixed rejection should leave no partial writes',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(false)
@@ -854,7 +733,7 @@ describe('Loop', () => {
         sections: [{ title: 'New 2', content: 'new c2' }],
         confirmRemoveIds: ['section-3'],
         rationale: 'amend',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(true)
@@ -880,7 +759,7 @@ describe('Loop', () => {
       const result = await service.adjustRemainingSections('adj-loop', {
         sections: [{ title: 'New 2', content: 'new c2' }],
         rationale: 'amend',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(false)
@@ -916,7 +795,7 @@ describe('Loop', () => {
         ],
         confirmRemoveIds: ['section-3', 'section-4'],
         rationale: 'amend with injected failure',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(false)
@@ -953,7 +832,7 @@ describe('Loop', () => {
         ],
         confirmRemoveIds: ['section-3', 'section-4'],
         rationale: 'amend with injected amendment failure',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(false)
@@ -985,7 +864,7 @@ describe('Loop', () => {
         ],
         confirmRemoveIds: ['section-3', 'section-4'],
         rationale: 'first amendment',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
       expect(r1).toEqual({ ok: true, totalSections: 4 })
       expect(planAmendmentsRepo.listForLoop('test-project', 'adj-loop')).toHaveLength(1)
@@ -996,7 +875,7 @@ describe('Loop', () => {
         sections: [{ title: 'R2 Only', content: 'r2 c2' }],
         confirmRemoveIds: ['section-5', 'section-6'],
         rationale: 'second amendment',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
       expect(r2).toEqual({ ok: true, totalSections: 3 })
       expect(loopsRepo.get('test-project', 'adj-loop')?.totalSections).toBe(3)
@@ -1030,7 +909,7 @@ describe('Loop', () => {
         sections: [],
         confirmRemoveIds: ['section-3', 'section-4'],
         rationale: 'auditor cancelled remaining work',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result).toEqual({ ok: true, totalSections: 2 })
@@ -1072,7 +951,7 @@ describe('Loop', () => {
           { title: 'Appended B', content: 'b content' },
         ],
         rationale: 'auditor discovered additional work after the final section',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result).toEqual({ ok: true, totalSections: 6 })
@@ -1116,7 +995,7 @@ describe('Loop', () => {
         ],
         confirmRemoveIds: ['section-3', 'section-4'],
         rationale: 'concurrent-safe snapshot',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result.ok).toBe(true)
@@ -1146,7 +1025,7 @@ describe('Loop', () => {
       const rejected = await service.adjustRemainingSections('adj-loop', {
         sections: [{ title: 'Only', content: 'only' }],
         rationale: 'drop without confirmation',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(rejected.ok).toBe(false)
@@ -1163,7 +1042,7 @@ describe('Loop', () => {
         sections: [{ title: 'Only', content: 'only' }],
         confirmRemoveIds: ['section-3', 'section-4'],
         rationale: 'drop with confirmation',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
       expect(confirmed).toEqual({ ok: true, totalSections: 3 })
       expect(planAmendmentsRepo.listForLoop('test-project', 'adj-loop')).toHaveLength(1)
@@ -1185,7 +1064,7 @@ describe('Loop', () => {
       const result = await service.adjustRemainingSections('adj-loop', {
         patchSections: [{ id: 'section-3', title: 'Phase 2 revised', content: 'c2 revised' }],
         rationale: 'tighten the pending section in place',
-        auditorSessionId: 'sess-adj',
+        sessionId: 'sess-adj',
       })
 
       expect(result).toEqual({ ok: true, totalSections: 4 })
@@ -1294,7 +1173,7 @@ describe('Loop', () => {
         projectId: 'p', loopName: 'adj', status: 'running', currentSessionId: 's1',
         worktreeDir: '/w', worktree: false, worktreeBranch: null, projectDir: '/p',
         maxIterations: 10, iteration: 1, auditCount: 0, errorCount: 0,
-        phase: 'auditing', executionModel: null, auditorModel: null,
+        phase: 'coding', executionModel: null, auditorModel: null,
         modelFailed: false, sandbox: false, sandboxContainer: null,
         startedAt: Date.now(), completedAt: null, terminationReason: null,
         completionSummary: null, workspaceId: null, hostSessionId: null,
@@ -1312,13 +1191,13 @@ describe('Loop', () => {
         sections: [{ title: 'A', content: 'a' }],
         confirmRemoveIds: ['section-2'],
         rationale: 'caller A',
-        auditorSessionId: 's1',
+        sessionId: 's1',
       })
       const p2 = service.adjustRemainingSections('adj', {
         sections: [{ title: 'B', content: 'b' }],
         confirmRemoveIds: ['section-3'],
         rationale: 'caller B',
-        auditorSessionId: 's1',
+        sessionId: 's1',
       })
       const [r1, r2] = await Promise.all([p1, p2])
 
@@ -1340,11 +1219,9 @@ describe('Loop', () => {
       testDb.cleanup()
     })
 
-    test('adjacent: adjustRemainingSections rejects when loop falls out of auditing phase', async () => {
-      // Simulates the scenario: a suffix-deletion reduces totalSections which
-      // causes setCurrentSectionIndex to clamp, but the loop stays in auditing.
-      // A subsequent adjustment still validates against the (now-authoritative)
-      // phase and totalSections.
+    test('adjacent: adjustRemainingSections rejects when loop falls out of coding phase', async () => {
+      // A subsequent adjustment validates against the now-authoritative phase
+      // after the loop has moved on to review.
       const testDb = createTestDb()
       const dbLocal = testDb.db
       const loopsRepo = createLoopsRepo(dbLocal)
@@ -1364,7 +1241,7 @@ describe('Loop', () => {
         projectId: 'p', loopName: 'adj2', status: 'running', currentSessionId: 's1',
         worktreeDir: '/w', worktree: false, worktreeBranch: null, projectDir: '/p',
         maxIterations: 10, iteration: 1, auditCount: 0, errorCount: 0,
-        phase: 'auditing', executionModel: null, auditorModel: null,
+        phase: 'coding', executionModel: null, auditorModel: null,
         modelFailed: false, sandbox: false, sandboxContainer: null,
         startedAt: Date.now(), completedAt: null, terminationReason: null,
         completionSummary: null, workspaceId: null, hostSessionId: null,
@@ -1380,21 +1257,21 @@ describe('Loop', () => {
         sections: [{ title: 'N1', content: 'n1' }],
         confirmRemoveIds: ['section-2', 'section-3'],
         rationale: 'replace',
-        auditorSessionId: 's1',
+        sessionId: 's1',
       })
       expect(result.ok).toBe(true)
 
-      // Now advance the loop to 'coding' (simulates the ticker moving on).
-      loopsRepo.updatePhase('p', 'adj2', 'coding')
+      // Now advance the loop to 'auditing' (simulates the ticker moving on).
+      loopsRepo.updatePhase('p', 'adj2', 'auditing')
 
       result = await service.adjustRemainingSections('adj2', {
         sections: [{ title: 'N1', content: 'n1' }],
         rationale: 'should fail',
-        auditorSessionId: 's1',
+        sessionId: 's1',
       })
       expect(result.ok).toBe(false)
       if (!result.ok) {
-        expect(result.error).toMatch(/auditing/)
+        expect(result.error).toMatch(/current phase: auditing/)
       }
 
       testDb.cleanup()

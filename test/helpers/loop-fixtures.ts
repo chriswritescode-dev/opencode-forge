@@ -65,6 +65,8 @@ export function createMockLoopsRepo(overrides?: Partial<LoopsRepo>): LoopsRepo {
     resetError: vi.fn(),
     advanceAuditorFallbackIndex: vi.fn(),
     resetAuditorFallbackIndex: vi.fn(),
+    advanceExecutionFallbackIndex: vi.fn(),
+    resetExecutionFallbackIndex: vi.fn(),
     setCurrentSessionId: vi.fn(),
     setStandbySessionId: vi.fn(),
     setWorkspaceId: vi.fn(),
@@ -207,6 +209,7 @@ export function buildExecutionDeps(
   const delegatingService = loopOverrides?.service ?? loopService
   const loop = {
     service: loopService,
+    inspect: (name: string) => delegatingService.getAnyState(name),
     listActive: () => delegatingService.listActive(),
     listRecent: () => delegatingService.listRecent(),
     findMatchByName: (name: string) => delegatingService.findMatchByName(name),

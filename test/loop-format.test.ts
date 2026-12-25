@@ -363,17 +363,19 @@ describe('aggregateToUsageSummary', () => {
     }
   }
 
-  test('derives perRole from byRole in code, auditor, unknown order', () => {
+  test('derives perRole from byRole in lead, code, auditor, unknown order', () => {
     const agg = makeAggregate({
       byRole: {
         unknown: { cost: 0.005, inputTokens: 500, outputTokens: 250, reasoningTokens: 50, cacheReadTokens: 10, cacheWriteTokens: 20, messageCount: 1 },
         auditor: { cost: 0.01, inputTokens: 1000, outputTokens: 500, reasoningTokens: 100, cacheReadTokens: 20, cacheWriteTokens: 40, messageCount: 2 },
         code: { cost: 0.04, inputTokens: 4000, outputTokens: 2000, reasoningTokens: 400, cacheReadTokens: 80, cacheWriteTokens: 160, messageCount: 8 },
+        lead: { cost: 0.02, inputTokens: 2000, outputTokens: 1000, reasoningTokens: 200, cacheReadTokens: 40, cacheWriteTokens: 80, messageCount: 4 },
       },
     })
 
     const summary = aggregateToUsageSummary(agg)
-    expect(summary.perRole?.map(r => r.role)).toEqual(['code', 'auditor', 'unknown'])
+    expect(summary.perRole?.map(r => r.role)).toEqual(['lead', 'code', 'auditor', 'unknown'])
+    expect(summary.perRole?.find(r => r.role === 'lead')?.cost).toBe(0.02)
     const code = summary.perRole?.find(r => r.role === 'code')!
     expect(code.cost).toBe(0.04)
     expect(code.messageCount).toBe(8)

@@ -4,14 +4,14 @@ import { createPlansRepo } from '../../src/storage/repos/plans-repo'
 import { createReviewFindingsRepo } from '../../src/storage/repos/review-findings-repo'
 import { createSectionPlansRepo } from '../../src/storage/repos/section-plans-repo'
 import { createLoopService } from '../../src/loop/service'
-import { formatAuditHandoffResult } from '../../src/loop/handoff'
+import { formatReviewResult } from '../../src/loop/handoff'
 import type { PluginConfig } from '../../src/types'
 import { createLoopEventHandler } from '../../src/hooks/loop'
 import { createFakeForgeClient } from '../helpers/fake-client'
 import { createTestDb } from '../helpers/test-db'
 import { createCapturingLogger, createMockLogger } from '../helpers/logger'
 import { makeLoopState } from '../helpers/loop-fixtures'
-import { recordAuditorHandoff } from '../helpers/loop-handoff'
+import { recordAuditorHandoff, recordCoderHandoff } from '../helpers/loop-handoff'
 
 const mockLogger = createMockLogger()
 
@@ -64,20 +64,39 @@ describe('Loop Section Audit Retry', () => {
     },
   }
 
+  function seedCompletedSections(loopName: string) {
+    sectionPlansRepo.bulkInsert({
+      projectId: PROJECT_ID,
+      loopName,
+      sections: [
+        { index: 0, title: 'Section A', content: 'Content A' },
+        { index: 1, title: 'Section B', content: 'Content B' },
+      ],
+    })
+    sectionPlansRepo.setStatus(PROJECT_ID, loopName, 0, 'completed')
+    sectionPlansRepo.setStatus(PROJECT_ID, loopName, 1, 'completed')
+  }
+
+  async function settle(handler: ReturnType<typeof createLoopEventHandler>, sessionId: string) {
+    await handler.onEvent({
+      event: {
+        type: 'session.status',
+        properties: { sessionID: sessionId, status: { type: 'busy' } },
+      },
+    })
+    await handler.onEvent({
+      event: {
+        type: 'session.status',
+        properties: { sessionID: sessionId, status: { type: 'idle' } },
+      },
+    })
+  }
+
   describe('dirty audit behavior', () => {
-    test('dirty audit via idle event increments attempts and does not advance section', async () => {
+    test('dirty review via idle event records the rendered result, increments iteration and audit count, and starts a fresh lead fix session on the finding', async () => {
       const state = makeLoopState({ ...SECTION_AUDIT_RETRY_STATE_DEFAULTS, currentSectionIndex: 0, totalSections: 2, phase: 'auditing' })
       loopService.setState(state.loopName, state)
-
-      sectionPlansRepo.bulkInsert({
-        projectId: PROJECT_ID,
-        loopName: state.loopName,
-        sections: [
-          { index: 0, title: 'Section A', content: 'Content A' },
-          { index: 1, title: 'Section B', content: 'Content B' },
-        ],
-      })
-      loopService.startSection(state.loopName, 0)
+      seedCompletedSections(state.loopName)
       reviewFindingsRepo.write({
         projectId: PROJECT_ID,
         file: 'src/broken.ts',
@@ -89,7 +108,6 @@ describe('Loop Section Audit Retry', () => {
       })
 
       const { logger } = createCapturingLogger()
-
       const { client: forgeClient } = createFakeForgeClient({
         session: {
           messages: async () => [{ info: { role: 'assistant' }, parts: [{ type: 'text' as const, text: 'dirty audit: found issues' }] }],
@@ -99,49 +117,36 @@ describe('Loop Section Audit Retry', () => {
 
       const handler = createLoopEventHandler(loopsRepo, plansRepo, reviewFindingsRepo, PROJECT_ID, forgeClient, logger, getConfig, undefined, undefined, undefined, sectionPlansRepo)
       await recordAuditorHandoff(handler.loop, state.sessionId)
+      await settle(handler, state.sessionId)
 
-      await handler.onEvent({
-        event: {
-          type: 'session.status',
-          properties: {
-            sessionID: state.sessionId,
-            status: { type: 'idle' },
-          },
-        },
-      })
-
-      const plan = loopService.getSectionPlan(state, 0)!
-      expect(plan.attempts).toBe(1)
+      expect(loopService.getSectionPlan(state, 0)!.attempts).toBe(0)
 
       const after = loopService.getActiveState(state.loopName)!
+      expect(after.phase).toBe('coding')
+      expect(after.iteration).toBe(2)
+      expect(after.auditCount).toBe(1)
       expect(after.currentSectionIndex).toBe(0)
-
-      const hasContinuationPrompt = (forgeClient.session.promptAsync as any).mock.calls.some(
-        (call: any) => call[0]?.parts?.some((p: any) => typeof p.text === 'string' && p.text.includes('continuation'))
-      )
-      expect(hasContinuationPrompt).toBe(true)
-
-      const afterAuditResult = loopService.getActiveState(state.loopName)!
-      expect(afterAuditResult.lastAuditResult).toBe(formatAuditHandoffResult({}, {
+      expect(after.sessionId).not.toBe(state.sessionId)
+      expect(after.lastAuditResult).toBe(formatReviewResult({}, {
         clean: false,
         blockingBugs: 1,
-        sectionIndex: 0,
+        warnings: 0,
       }))
+
+      const leadPrompts = (forgeClient.session.promptAsync as any).mock.calls.filter(
+        (call: any) => call[0]?.agent === 'lead-loop',
+      )
+      expect(leadPrompts).toHaveLength(1)
+      expect(leadPrompts[0][0].sessionID).toBe(after.sessionId)
+      const leadPromptText = leadPrompts[0][0].parts.map((part: any) => part.text ?? '').join('\n')
+      expect(leadPromptText).toContain('[Loop fix round | iteration 2/5]')
+      expect(leadPromptText).toContain('Found an issue')
     })
 
-    test('two dirty audits via idle events keep loop on section 0 with attempts === 2', async () => {
-      const state = makeLoopState({ ...SECTION_AUDIT_RETRY_STATE_DEFAULTS, currentSectionIndex: 0, totalSections: 2, phase: 'auditing' })
+    test('two dirty reviews each increment the iteration and start a fresh lead fix session', async () => {
+      const state = makeLoopState({ ...SECTION_AUDIT_RETRY_STATE_DEFAULTS, loopName: 'double-dirty', currentSectionIndex: 0, totalSections: 2, phase: 'auditing' })
       loopService.setState(state.loopName, state)
-
-      sectionPlansRepo.bulkInsert({
-        projectId: PROJECT_ID,
-        loopName: state.loopName,
-        sections: [
-          { index: 0, title: 'Section A', content: 'Content A' },
-          { index: 1, title: 'Section B', content: 'Content B' },
-        ],
-      })
-      loopService.startSection(state.loopName, 0)
+      seedCompletedSections(state.loopName)
       reviewFindingsRepo.write({
         projectId: PROJECT_ID,
         file: 'src/broken.ts',
@@ -152,38 +157,42 @@ describe('Loop Section Audit Retry', () => {
         sectionIndex: 0,
       })
 
-      sectionPlansRepo.incrementAttempts(PROJECT_ID, state.loopName, 0)
-      const planBefore = loopService.getSectionPlan(state, 0)!
-      expect(planBefore.attempts).toBe(1)
-
       const { logger } = createCapturingLogger()
-
       const { client: forgeClient } = createFakeForgeClient({
         session: {
-          messages: async () => [{ info: { role: 'assistant' }, parts: [{ type: 'text' as const, text: 'second dirty audit' }] }],
+          messages: async () => [{ info: { role: 'assistant' }, parts: [{ type: 'text' as const, text: 'dirty audit' }] }],
         },
       })
       const getConfig = () => mockConfig as PluginConfig
 
       const handler = createLoopEventHandler(loopsRepo, plansRepo, reviewFindingsRepo, PROJECT_ID, forgeClient, logger, getConfig, undefined, undefined, undefined, sectionPlansRepo)
       await recordAuditorHandoff(handler.loop, state.sessionId)
+      await settle(handler, state.sessionId)
 
-      await handler.onEvent({
-        event: {
-          type: 'session.status',
-          properties: {
-            sessionID: state.sessionId,
-            status: { type: 'idle' },
-          },
-        },
-      })
+      const afterFirst = loopService.getActiveState(state.loopName)!
+      expect(afterFirst.phase).toBe('coding')
+      expect(afterFirst.iteration).toBe(2)
+      expect(afterFirst.auditCount).toBe(1)
+      expect(afterFirst.sessionId).not.toBe(state.sessionId)
 
-      const planAfterSecond = loopService.getSectionPlan(state, 0)!
-      expect(planAfterSecond.attempts).toBe(2)
+      await recordCoderHandoff(handler.loop, afterFirst.sessionId)
+      await settle(handler, afterFirst.sessionId)
 
-      const after = loopService.getActiveState(state.loopName)!
-      expect(after.currentSectionIndex).toBe(0)
-      expect(after.totalSections).toBe(2)
+      const secondReview = loopService.getActiveState(state.loopName)!
+      expect(secondReview.phase).toBe('auditing')
+      expect(secondReview.iteration).toBe(2)
+      expect(secondReview.sessionId).not.toBe(afterFirst.sessionId)
+
+      await recordAuditorHandoff(handler.loop, secondReview.sessionId)
+      await settle(handler, secondReview.sessionId)
+
+      const afterSecond = loopService.getActiveState(state.loopName)!
+      expect(afterSecond.phase).toBe('coding')
+      expect(afterSecond.iteration).toBe(3)
+      expect(afterSecond.auditCount).toBe(2)
+      expect(afterSecond.sessionId).not.toBe(secondReview.sessionId)
+      expect(afterSecond.sessionId).not.toBe(afterFirst.sessionId)
+      expect(afterSecond.currentSectionIndex).toBe(0)
     })
   })
 
@@ -289,8 +298,8 @@ describe('Loop Section Audit Retry', () => {
   })
 
   describe('clean audit after dirty', () => {
-    test('clean audit via idle event completes section 0, advances to section 1, and prior summary appears in next section prompt', async () => {
-      const state = makeLoopState({ ...SECTION_AUDIT_RETRY_STATE_DEFAULTS, currentSectionIndex: 0, totalSections: 2, phase: 'auditing' })
+    test('a lead handoff with a summary completes section 0, advances to section 1, and the completed summary appears in the next lead prompt', async () => {
+      const state = makeLoopState({ ...SECTION_AUDIT_RETRY_STATE_DEFAULTS, currentSectionIndex: 0, totalSections: 2, phase: 'coding' })
       loopService.setState(state.loopName, state)
 
       sectionPlansRepo.bulkInsert({
@@ -304,52 +313,46 @@ describe('Loop Section Audit Retry', () => {
       loopService.startSection(state.loopName, 0)
 
       const { logger } = createCapturingLogger()
-
       const { client: forgeClient } = createFakeForgeClient({
         session: {
-          messages: async () => [{ info: { role: 'assistant' }, parts: [{ type: 'text' as const, text: 'Audit complete.' }] }],
+          messages: async () => [{ info: { role: 'assistant' }, parts: [{ type: 'text' as const, text: 'work done' }] }],
         },
       })
       const getConfig = () => mockConfig as PluginConfig
 
       const handler = createLoopEventHandler(loopsRepo, plansRepo, reviewFindingsRepo, PROJECT_ID, forgeClient, logger, getConfig, undefined, undefined, undefined, sectionPlansRepo)
-      await recordAuditorHandoff(handler.loop, state.sessionId, {
-        summary: {
-          done: ['Implemented feature X'],
-          deviations: [],
-          followUps: ['Handled in section 2'],
-        },
+      await recordCoderHandoff(handler.loop, state.sessionId, {
+        changes: [{ summary: 'Implemented feature X', reason: 'Satisfies the section acceptance criteria' }],
+        followUps: ['Handled in section 2'],
       })
-
-      await handler.onEvent({
-        event: {
-          type: 'session.status',
-          properties: {
-            sessionID: state.sessionId,
-            status: { type: 'idle' },
-          },
-        },
-      })
+      await settle(handler, state.sessionId)
 
       const plan = loopService.getSectionPlan(state, 0)!
       expect(plan.status).toBe('completed')
       expect(plan.summaryDone).toContain('Implemented feature X')
+      expect(plan.summaryFollowUps).toContain('Handled in section 2')
 
       const after = loopService.getActiveState(state.loopName)!
+      expect(after.phase).toBe('coding')
       expect(after.currentSectionIndex).toBe(1)
+      expect(after.sessionId).not.toBe(state.sessionId)
 
-      const hasPriorSectionSummary = (forgeClient.session.promptAsync as any).mock.calls.some(
-        (call: any) => call[0]?.parts?.some((p: any) => typeof p.text === 'string' && p.text.includes('Implemented feature X'))
+      const leadPrompts = (forgeClient.session.promptAsync as any).mock.calls.filter(
+        (call: any) => call[0]?.agent === 'lead-loop',
       )
-      expect(hasPriorSectionSummary).toBe(true)
+      const nextPromptText = leadPrompts[leadPrompts.length - 1][0].parts.map((part: any) => part.text ?? '').join('\n')
+      expect(nextPromptText).toContain('## Finished sections')
+      expect(nextPromptText).toContain('Implemented feature X')
+      expect(nextPromptText).toContain('Handled in section 2')
+      expect(nextPromptText).toContain('Content B')
     })
 
-    test('rotated session title reflects new section index and iteration after clean audit advance', async () => {
+    test('lead handoff rotation title reflects the new section index and iteration', async () => {
       const state = makeLoopState({
         ...SECTION_AUDIT_RETRY_STATE_DEFAULTS,
         currentSectionIndex: 3,
         totalSections: 12,
-        phase: 'auditing',
+        phase: 'coding',
         iteration: 12,
         maxIterations: 50,
       })
@@ -370,11 +373,10 @@ describe('Loop Section Audit Retry', () => {
       loopService.startSection(state.loopName, 3)
 
       const { logger } = createCapturingLogger()
-
       const createTitleCalls: string[] = []
       const { client: forgeClient } = createFakeForgeClient({
         session: {
-          messages: async () => [{ info: { role: 'assistant' }, parts: [{ type: 'text' as const, text: 'Audit complete.' }] }],
+          messages: async () => [{ info: { role: 'assistant' }, parts: [{ type: 'text' as const, text: 'work done' }] }],
           create: async (opts: any) => {
             if (opts?.title) createTitleCalls.push(opts.title)
             return { id: `rotated-sess-${createTitleCalls.length}` }
@@ -384,19 +386,8 @@ describe('Loop Section Audit Retry', () => {
       const getConfig = () => mockConfig as PluginConfig
 
       const handler = createLoopEventHandler(loopsRepo, plansRepo, reviewFindingsRepo, PROJECT_ID, forgeClient, logger, getConfig, undefined, undefined, undefined, sectionPlansRepo)
-      await recordAuditorHandoff(handler.loop, state.sessionId, {
-        summary: { done: ['Implemented section 4'], deviations: [], followUps: [] },
-      })
-
-      await handler.onEvent({
-        event: {
-          type: 'session.status',
-          properties: {
-            sessionID: state.sessionId,
-            status: { type: 'idle' },
-          },
-        },
-      })
+      await recordCoderHandoff(handler.loop, state.sessionId)
+      await settle(handler, state.sessionId)
 
       const after = loopService.getActiveState(state.loopName)!
       expect(after.currentSectionIndex).toBe(4)
@@ -412,19 +403,10 @@ describe('Loop Section Audit Retry', () => {
   })
 
   describe('retry prompt iteration reporting', () => {
-    test('dirty section retry prompt reports the next persisted iteration (N+1)', async () => {
+    test('dirty review fix prompt reports the next persisted iteration (N+1)', async () => {
       const state = makeLoopState({ ...SECTION_AUDIT_RETRY_STATE_DEFAULTS, loopName: 'retry-iteration-loop', sessionId: 'retry-iteration-session', currentSectionIndex: 0, totalSections: 2, phase: 'auditing', iteration: 39, maxIterations: 50 })
       loopService.setState(state.loopName, state)
-
-      sectionPlansRepo.bulkInsert({
-        projectId: PROJECT_ID,
-        loopName: state.loopName,
-        sections: [
-          { index: 0, title: 'Section A', content: 'Content A' },
-          { index: 1, title: 'Section B', content: 'Content B' },
-        ],
-      })
-      loopService.startSection(state.loopName, 0)
+      seedCompletedSections(state.loopName)
       reviewFindingsRepo.write({
         projectId: PROJECT_ID,
         file: 'src/broken.ts',
@@ -436,7 +418,6 @@ describe('Loop Section Audit Retry', () => {
       })
 
       const { logger } = createCapturingLogger()
-
       const { client: forgeClient, calls } = createFakeForgeClient({
         session: {
           messages: async () => [{ info: { role: 'assistant' }, parts: [{ type: 'text' as const, text: 'dirty audit: found issues' }] }],
@@ -446,46 +427,30 @@ describe('Loop Section Audit Retry', () => {
 
       const handler = createLoopEventHandler(loopsRepo, plansRepo, reviewFindingsRepo, PROJECT_ID, forgeClient, logger, getConfig, undefined, undefined, undefined, sectionPlansRepo)
       await recordAuditorHandoff(handler.loop, state.sessionId)
-
-      await handler.onEvent({
-        event: {
-          type: 'session.status',
-          properties: {
-            sessionID: state.sessionId,
-            status: { type: 'idle' },
-          },
-        },
-      })
+      await settle(handler, state.sessionId)
 
       const after = loopService.getActiveState(state.loopName)!
       expect(after.phase).toBe('coding')
       expect(after.iteration).toBe(40)
 
-      const retryPrompts = calls.filter(
-        (c) => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop',
+      const fixPrompts = calls.filter(
+        (c) => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop',
       )
-      expect(retryPrompts.length).toBeGreaterThan(0)
-      const retryPromptText = (retryPrompts[retryPrompts.length - 1].params as any)?.parts?.[0]?.text ?? ''
-      const headerMatch = /^\[Loop section 1\/2 -- iteration (\d+)\/(\d+) \(continuation\)\]/m.exec(retryPromptText)
+      expect(fixPrompts.length).toBeGreaterThan(0)
+      const fixPrompt = fixPrompts[fixPrompts.length - 1].params as any
+      expect(fixPrompt.sessionID).toBe(after.sessionId)
+      const fixPromptText = fixPrompt.parts.map((part: any) => part.text ?? '').join('\n')
+      const headerMatch = /^\[Loop fix round \| iteration (\d+)\/(\d+)\]/m.exec(fixPromptText)
       expect(headerMatch).not.toBeNull()
       expect(Number(headerMatch![1])).toBe(40)
       expect(Number(headerMatch![1])).toBe(after.iteration)
       expect(Number(headerMatch![2])).toBe(50)
     })
 
-    test('dirty section retry at N=max-1 sends the final permitted iteration', async () => {
+    test('dirty review fix prompt at N=max-1 sends the final permitted iteration', async () => {
       const state = makeLoopState({ ...SECTION_AUDIT_RETRY_STATE_DEFAULTS, loopName: 'retry-cap-edge-loop', sessionId: 'retry-cap-edge-session', currentSectionIndex: 0, totalSections: 2, phase: 'auditing', iteration: 4, maxIterations: 5 })
       loopService.setState(state.loopName, state)
-
-      sectionPlansRepo.bulkInsert({
-        projectId: PROJECT_ID,
-        loopName: state.loopName,
-        sections: [
-          { index: 0, title: 'Section A', content: 'Content A' },
-          { index: 1, title: 'Section B', content: 'Content B' },
-        ],
-      })
-      loopService.startSection(state.loopName, 0)
+      seedCompletedSections(state.loopName)
       reviewFindingsRepo.write({
         projectId: PROJECT_ID,
         file: 'src/broken.ts',
@@ -497,7 +462,6 @@ describe('Loop Section Audit Retry', () => {
       })
 
       const { logger } = createCapturingLogger()
-
       const { client: forgeClient, calls } = createFakeForgeClient({
         session: {
           messages: async () => [{ info: { role: 'assistant' }, parts: [{ type: 'text' as const, text: 'dirty audit: found issues' }] }],
@@ -507,28 +471,20 @@ describe('Loop Section Audit Retry', () => {
 
       const handler = createLoopEventHandler(loopsRepo, plansRepo, reviewFindingsRepo, PROJECT_ID, forgeClient, logger, getConfig, undefined, undefined, undefined, sectionPlansRepo)
       await recordAuditorHandoff(handler.loop, state.sessionId)
-
-      await handler.onEvent({
-        event: {
-          type: 'session.status',
-          properties: {
-            sessionID: state.sessionId,
-            status: { type: 'idle' },
-          },
-        },
-      })
+      await settle(handler, state.sessionId)
 
       const after = loopService.getActiveState(state.loopName)!
       expect(after.active).toBe(true)
       expect(after.phase).toBe('coding')
       expect(after.iteration).toBe(5)
 
-      const retryPrompts = calls.filter(
-        (c) => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'code-loop',
+      const fixPrompts = calls.filter(
+        (c) => c.method === 'session.promptAsync' && (c.params as any)?.agent === 'lead-loop',
       )
-      expect(retryPrompts.length).toBeGreaterThan(0)
-      const retryPromptText = (retryPrompts[retryPrompts.length - 1].params as any)?.parts?.[0]?.text ?? ''
-      expect(retryPromptText).toContain('[Loop section 1/2 -- iteration 5/5 (continuation)]')
+      expect(fixPrompts.length).toBeGreaterThan(0)
+      const fixPrompt = fixPrompts[fixPrompts.length - 1].params as any
+      const fixPromptText = fixPrompt.parts.map((part: any) => part.text ?? '').join('\n')
+      expect(fixPromptText).toContain('[Loop fix round | iteration 5/5]')
     })
   })
 })

@@ -1,6 +1,6 @@
 import type { AgentDefinition } from './types'
 import { loadPrompt } from '../prompts/loader'
-import { LOOP_PHASE_TOOL_NAMES } from '../constants/loop'
+import { LOOP_CHECK_TOOL_NAME, LOOP_PHASE_TOOL_NAMES } from '../constants/loop'
 
 const ARCHITECT_TOOL_EXCLUDES = [
   'edit',
@@ -8,6 +8,7 @@ const ARCHITECT_TOOL_EXCLUDES = [
   'patch',
   'task',
   ...LOOP_PHASE_TOOL_NAMES,
+  LOOP_CHECK_TOOL_NAME,
 ]
 
 export function buildArchitectAgent(promptsDir?: string): AgentDefinition {

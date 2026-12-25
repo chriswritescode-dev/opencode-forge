@@ -4,7 +4,7 @@ import { randomBytes } from 'crypto'
 import { isAbsolute, join } from 'path'
 import { tmpdir } from 'os'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs'
-import { captureAuditSnapshot, compareAuditSnapshots, deleteAuditSnapshot, listSnapshotChangedRanges } from '../../src/utils/audit-snapshot'
+import { captureAuditSnapshot, compareAuditSnapshots, computeWorktreeState, deleteAuditSnapshot, listSnapshotChangedRanges } from '../../src/utils/audit-snapshot'
 import { SANDBOX_CACHE_DIR } from '../../src/sandbox/msb'
 import type { Logger } from '../../src/types'
 
@@ -711,6 +711,97 @@ describe('listSnapshotChangedRanges', () => {
     await expect(listSnapshotChangedRanges(repo, 'not-a-sha', current.commit, logger)).rejects.toThrow(/invalid/)
     await expect(listSnapshotChangedRanges(repo, `${'z'.repeat(40)}^`, current.commit, logger)).rejects.toThrow(/invalid/)
     await expect(listSnapshotChangedRanges(repo, current.commit, 'nothex', logger)).rejects.toThrow(/invalid/)
+  })
+})
+
+describe('computeWorktreeState', () => {
+  function objectListing(repoDir: string): string[] {
+    const raw = gitOut(repoDir, 'rev-parse --git-path objects').trim()
+    const objectsDir = isAbsolute(raw) ? raw : join(repoDir, raw)
+    const entries: string[] = []
+    const walk = (dir: string, prefix: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+        if (entry.isDirectory()) walk(join(dir, entry.name), rel)
+        else entries.push(rel)
+      }
+    }
+    walk(objectsDir, '')
+    return entries.sort()
+  }
+
+  it('returns the same hash for the same working content', async () => {
+    const repo = initRepo('worktree-state-same-')
+
+    const first = await computeWorktreeState(repo, logger)
+    const second = await computeWorktreeState(repo, logger)
+
+    expect(first).toMatch(/^[0-9a-f]{40}$/)
+    expect(second).toBe(first)
+  })
+
+  it('changes on edit, untracked add, and delete', async () => {
+    const repo = initRepo('worktree-state-change-')
+    const initial = await computeWorktreeState(repo, logger)
+
+    writeFileSync(join(repo, 'base.txt'), 'edited\n', 'utf-8')
+    const edited = await computeWorktreeState(repo, logger)
+    expect(edited).not.toBe(initial)
+
+    writeFileSync(join(repo, 'new.txt'), 'new\n', 'utf-8')
+    const added = await computeWorktreeState(repo, logger)
+    expect(added).not.toBe(edited)
+
+    rmSync(join(repo, 'gone.txt'))
+    const deleted = await computeWorktreeState(repo, logger)
+    expect(deleted).not.toBe(added)
+  })
+
+  it('ignores files under .forge', async () => {
+    const repo = initRepo('worktree-state-forge-')
+    const before = await computeWorktreeState(repo, logger)
+
+    mkdirSync(join(repo, '.forge', 'checks'), { recursive: true })
+    writeFileSync(join(repo, '.forge', 'checks', 'ses.md'), 'report\n', 'utf-8')
+    const after = await computeWorktreeState(repo, logger)
+
+    expect(after).toBe(before)
+  })
+
+  it('does not throw on an untracked secret-like file and leaves the real index and object store unchanged', async () => {
+    const repo = initRepo('worktree-state-secret-')
+    writeFileSync(join(repo, '.env'), 'SECRET=1\n', 'utf-8')
+    writeFileSync(join(repo, 'staged.txt'), 'staged\n', 'utf-8')
+    execSync('git add staged.txt', { cwd: repo, encoding: 'utf-8' })
+    const beforeIndex = indexBytes(repo)
+    const beforeObjects = objectListing(repo)
+    const beforeHead = headSha(repo)
+
+    const state = await computeWorktreeState(repo, logger)
+
+    expect(state).toMatch(/^[0-9a-f]{40}$/)
+    expect(indexBytes(repo)).toEqual(beforeIndex)
+    expect(objectListing(repo)).toEqual(beforeObjects)
+    expect(headSha(repo)).toBe(beforeHead)
+  })
+
+  it('works in a linked worktree without touching the main worktree index', async () => {
+    const repo = initRepo('worktree-state-linked-')
+    const worktree = join(repo, '..', `worktree-state-wt-${hexSha().slice(0, 8)}`)
+    tempDirs.push(worktree)
+    execSync(`git worktree add "${worktree}" -b worktree-state-branch`, { cwd: repo, encoding: 'utf-8' })
+    writeFileSync(join(worktree, 'wt-file.txt'), 'wt\n', 'utf-8')
+    const beforeMainIndex = indexBytes(repo)
+    const beforeMainObjects = objectListing(repo)
+
+    const first = await computeWorktreeState(worktree, logger)
+    expect(first).toMatch(/^[0-9a-f]{40}$/)
+    expect(indexBytes(repo)).toEqual(beforeMainIndex)
+    expect(objectListing(repo)).toEqual(beforeMainObjects)
+
+    writeFileSync(join(worktree, 'wt-file.txt'), 'changed\n', 'utf-8')
+    const second = await computeWorktreeState(worktree, logger)
+    expect(second).not.toBe(first)
   })
 })
 

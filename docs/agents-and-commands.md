@@ -9,13 +9,14 @@ See also: [Tools](tools.md), [Configuration](configuration.md), [Loop System](lo
 | Agent | Mode | Description |
 |---|---|---|
 | `code` | `all` | Primary implementation agent. Orchestrates `minion` subagents for implementation, reviews and fixes their output, and edits directly only when needed. |
-| `code-loop` | `primary`, hidden | Coding agent used by default for loop coding and post-action sessions. It shares `code`'s coding discipline and exact tool exclusions, but its prompt has no orchestration or `minion` delegation, so fast/cheap loop models implement directly instead of spawning subagent batches. Prompt-only separation: permissions are unchanged. |
+| `code-loop` | `primary`, hidden | Direct-implementation agent used by default for the post-action phase. Its prompt keeps the code discipline and plan/review reading guidance, with no orchestration or `minion` delegation. Its tool exclusions match `code` except it keeps `loop-check`. |
+| `lead-loop` | `primary`, hidden | Leads one loop section or fix round. Reads code, directs up to six `minion` subagents in parallel, reviews their work, adjusts the plan when needed, and hands off; it cannot edit, write, or patch files and cannot delete review findings. Runs on the auditor model chain and variant. |
 | `architect` | `primary` | Read-only planning agent. Researches the goal, settles the implementation route with grouped `question` rounds, then authors and validates the stored plan with `plan-write`/`plan-edit` before approval. |
 | `auditor` | `subagent` | Read-only code review agent for convention-aware reviews. |
-| `auditor-loop` | `primary`, hidden | Internal auditor used by loop audit sessions. |
-| `minion` | `subagent` | Fast implementation subagent for exactly one explicitly scoped change with detailed instructions. Runs on `agents.minion.model` / `agents.minion.variant` when set, otherwise on `executionModel` / `executionVariant`, or OpenCode's default model when neither is set — never the caller's model. A user-defined `minion` agent overrides its prompt, model, and description; the tool restrictions below still apply. |
+| `auditor-loop` | `primary`, hidden | Read-only reviewer used in the loop's whole-branch review session. Loads the auditor prompt plus the loop review addendum; any `bug` finding sends the branch to a fresh lead fix round. |
+| `minion` | `subagent` | Fast implementation subagent for exactly one explicitly scoped change with detailed instructions. In a loop it runs on the loop's `executionModel` / `executionVariant` (or `config.executionModel` / `config.executionVariant`), including a per-loop choice, overriding the agent default. Outside a loop it runs on `agents.minion.model` / `agents.minion.variant` when set, otherwise on `executionModel` / `executionVariant`, or OpenCode's default model when neither is set — never the caller's model. A user-defined `minion` agent overrides its prompt, model, and description; the tool restrictions below still apply. |
 
-`code` and `code-loop` both load their system addendum from `~/.config/opencode/forge/prompts/agents/` (`code.md` and `code-loop.md`). The prompts sync automatically through the prompts manifest, and user edits are preserved. The separation lives entirely in the prompt: `code-loop.md` omits the `# Orchestration` section that tells `code` to delegate implementation to `minion`.
+`code` and `code-loop` load their system addendum from `~/.config/opencode/forge/prompts/agents/` (`code.md` and `code-loop.md`), `lead-loop` loads its full prompt from `lead-loop.md`, `auditor-loop` combines `auditor.md` with `auditor-loop-addendum.md`, and `minion` loads `minion.md`. The prompts sync automatically through the prompts manifest, and user edits are preserved. `code-loop.md` omits the `# Orchestration` section that tells `code` to delegate implementation to `minion`, and adds direct-implementation instructions.
 
 Source: [`src/agents/index.ts`](../src/agents/index.ts), [`src/agents/code.ts`](../src/agents/code.ts), [`src/agents/architect.ts`](../src/agents/architect.ts), [`src/agents/auditor.ts`](../src/agents/auditor.ts), [`src/agents/minion.ts`](../src/agents/minion.ts).
 
@@ -25,13 +26,13 @@ Loop sessions choose their agents independently of the interactive `code` agent:
 
 | Setting | Default | Role |
 |---|---|---|
-| `loop.executionAgent` | `"code-loop"` | Loop coding turns. |
-| `loop.auditorAgent` | `"auditor-loop"` | Loop audit turns. |
+| `loop.executionAgent` | `"lead-loop"` | Agent that leads each section and fix round. A stored or configured `code-loop` is treated as the default `lead-loop`. |
+| `loop.auditorAgent` | `"auditor-loop"` | Agent that reviews the whole branch. |
 | `loop.postAction.agent` | `"code-loop"` | Post-completion action turn. |
 
 Each accepts any Forge or user-defined agent name, so a custom agent can replace a role. Configure defaults in `forge-config.jsonc`; the TUI execution and restart dialogs override them per run (`Execution agent`, `Auditor agent`, and `Loop settings → Post-action agent`), and `FORGE_RPC` carries the same per-run values through `executePlan`, `loopRestart`, `loopDefaults`, `loops`, and `loopDetail`. See [Configuration → Loop](configuration.md#loop) and [Configuration → Post-Action](configuration.md#post-action).
 
-The post-action phase also has its own optional `loop.postAction.model` and `loop.postAction.variant`. Its variant is independent and never inherited across models: it applies only with an explicitly configured post-action model, and the auditor model chain keeps the auditor's own variant.
+Leads and the reviewer use `auditorModel` and `auditorVariant`; minions use the loop's `executionModel` and `executionVariant`. `auditorFallbackModels` is the fallback chain for leads and the reviewer on provider limits; minions use `executionFallbackModels` when set, otherwise they inherit `auditorFallbackModels`. The post-action phase has its own optional `loop.postAction.model` and `loop.postAction.variant`. Its variant is independent and never inherited across models: it applies only with an explicitly configured post-action model, and the auditor model chain keeps the lead/reviewer variant.
 
 ## Architect restrictions
 
@@ -53,13 +54,19 @@ Excluded tools:
 - `loop-status`
 - `loop-complete`
 
-The `auditor` subagent also excludes `loop-handoff`. Only `auditor-loop`, the primary agent of a loop audit session, may record the auditor handoff.
+The `auditor` subagent also excludes `loop-handoff` and `loop-check`. Only `auditor-loop`, the primary agent of the loop's whole-branch review session, may record the reviewer handoff; it may call `review-write`, `review-delete`, `loop-check`, and `loop-handoff`.
 
 Source: [`AUDITOR_TOOL_EXCLUDES` and `AUDITOR_SUBAGENT_TOOL_EXCLUDES`](../src/agents/auditor.ts).
 
+## Lead restrictions
+
+The `lead-loop` agent cannot modify files. It excludes `edit`, `write`, and `patch`, the review tools (`review-write`, `review-delete`), the plan-authoring and loop-management tools (`plan-write`, `plan-edit`, `execute-plan`, `question`, `loop-cancel`, `loop-status`), and `loop-complete`. It keeps `loop-handoff`, `loop-check`, `plan-adjust`, `section-read`, reading and search tools, and the `subagent` tool, which it uses to start up to six `minion` subagents in parallel. The coding-phase permission ruleset additionally denies `edit` and `write`; its child minion sessions drop those denies.
+
+Source: [`buildLeadLoopAgent()`](../src/agents/code.ts), [`buildPermissionRulesetForPhase()`](../src/constants/loop.ts).
+
 ## Minion restrictions
 
-The `minion` subagent implements exactly one scoped change and never delegates. It excludes the shared structural tools (`plan-write`, `plan-edit`, `execute-plan`, `question`, `loop-cancel`, `loop-status`), the loop-only review tools (`review-write`, `review-delete`), the loop phase tools (`loop-handoff`, `loop-complete`), and the nested-subagent tool.
+The `minion` subagent implements exactly one scoped change and never delegates. It excludes the shared structural tools (`plan-write`, `plan-edit`, `execute-plan`, `question`, `loop-cancel`, `loop-status`), the loop-only review tools (`review-write`, `review-delete`), the loop phase tools (`loop-handoff`, `loop-complete`), and the nested-subagent tool. It may call `loop-check` inside a loop.
 
 Source: [`buildMinionAgent()`](../src/agents/minion.ts).
 
@@ -73,7 +80,7 @@ Subagents launched under the same root session form a team, and every session un
 - **Completed entries.** When a subagent's session goes idle, Forge upserts a `completed` board entry with a one-line headline and its edited files, pushed to its siblings, and stores the full final report in `details` for `team-read`.
 - **Startup context.** Every child session receives a one-time `<team-context>` entry on its first turn: a concise usage guide plus recent board entries. Active sibling edits are queried on demand via `team-read`.
 
-Board entries persist in Forge's SQLite database across server restarts and are pruned when the root session is deleted or expires. Live read/edit revision tracking stays in server memory, and edits made through the shell or to workspace-external or temporary files are not tracked. The `code` agent's prompt allows up to eight concurrent `minion` subagents.
+Board entries persist in Forge's SQLite database across server restarts and are pruned when the root session is deleted or expires. Live read/edit revision tracking stays in server memory, and edits made through the shell or to workspace-external or temporary files are not tracked. The `code` agent's prompt allows up to eight concurrent `minion` subagents; the `lead-loop` prompt allows up to six.
 
 ## Slash Commands
 

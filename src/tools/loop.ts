@@ -424,16 +424,16 @@ export function createLoopStatusRunner(ctx: ToolContext) {
         ...(state.completedAt ? [`Completed: ${state.completedAt}`] : []),
       )
       statusLines.push(
-        `Model: ${state.executionModel ?? config.executionModel ?? 'default'}`,
-        `Auditor model: ${auditorModelStatusLabel(ctx, state)}`,
+        `Minions model: ${state.executionModel ?? config.executionModel ?? 'default'}`,
+        `Lead model: ${auditorModelStatusLabel(ctx, state)}`,
       )
       const executionAgent = resolveLoopExecutionAgent(ctx.config, state)
       const auditorAgent = resolveLoopAuditorAgent(ctx.config, state)
       if (executionAgent !== DEFAULT_LOOP_EXECUTION_AGENT) {
-        statusLines.push(`Agent: ${executionAgent}`)
+        statusLines.push(`Lead agent: ${executionAgent}`)
       }
       if (auditorAgent !== DEFAULT_LOOP_AUDITOR_AGENT) {
-        statusLines.push(`Auditor agent: ${auditorAgent}`)
+        statusLines.push(`Reviewer agent: ${auditorAgent}`)
       }
 
       if (state.postActionReport) {
@@ -453,6 +453,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
         logger,
         {
           fallbackModel: resolveUsageFallbackModelLabel(config, state, state.phase),
+          childFallbackModel: state.executionModel ?? config.executionModel,
           role: usageRoleForPhase(state.phase),
         },
       ) : null
@@ -549,6 +550,7 @@ export function createLoopStatusRunner(ctx: ToolContext) {
           logger,
           {
             fallbackModel: resolveUsageFallbackModelLabel(config, state, state.phase),
+            childFallbackModel: state.executionModel ?? config.executionModel,
             role: usageRoleForPhase(state.phase),
           },
         )
@@ -594,13 +596,13 @@ export function createLoopStatusRunner(ctx: ToolContext) {
       `Audit count: ${state.auditCount ?? 0}`,
       `First prompt: ${state.firstPromptSentAt ? 'sent' : 'not sent'}`,
       ...(state.requestKey ? [`Request key: ${state.requestKey}`] : []),
-      `Model: ${state.executionModel ?? config.executionModel ?? 'default'}`,
-      `Auditor model: ${auditorModelStatusLabel(ctx, state)}`,
+      `Minions model: ${state.executionModel ?? config.executionModel ?? 'default'}`,
+      `Lead model: ${auditorModelStatusLabel(ctx, state)}`,
       ...(resolveLoopExecutionAgent(ctx.config, state) !== DEFAULT_LOOP_EXECUTION_AGENT
-        ? [`Agent: ${resolveLoopExecutionAgent(ctx.config, state)}`]
+        ? [`Lead agent: ${resolveLoopExecutionAgent(ctx.config, state)}`]
         : []),
       ...(resolveLoopAuditorAgent(ctx.config, state) !== DEFAULT_LOOP_AUDITOR_AGENT
-        ? [`Auditor agent: ${resolveLoopAuditorAgent(ctx.config, state)}`]
+        ? [`Reviewer agent: ${resolveLoopAuditorAgent(ctx.config, state)}`]
         : []),
       ...(stallCount > 0 ? [`Stalls: ${stallCount}`] : []),
       ...(stallReason ? [`Last stall reason: ${stallReason}`] : []),

@@ -30,11 +30,6 @@ export interface CodeGraphConfig {
   enabled?: boolean
 }
 
-export interface LoopSessionReuseConfig {
-  coderContextPercent?: number
-  auditorContextPercent?: number
-}
-
 export type LoopPermissionRuleConfig = string | { permission: string; pattern?: string }
 
 export interface LoopPermissionsConfig {
@@ -50,7 +45,7 @@ export interface LoopConfig {
   postAction?: PostActionConfig
   maxConsecutiveStalls?: number
   busyStallTimeoutMs?: number
-  sessionReuse?: LoopSessionReuseConfig
+  modelInputLimit?: number
   allowExternalDirectories?: string[]
   worktreeOpencodeConfig?: JsonObject
   permissions?: LoopPermissionsConfig
@@ -190,6 +185,7 @@ export interface PluginConfig {
   auditorModel?: string
   executionVariant?: string
   auditorVariant?: string
+  executionFallbackModels?: Array<string | AuditorFallbackModel>
   auditorFallbackModels?: Array<string | AuditorFallbackModel>
   loop?: LoopConfig
   completedLoopTtlMs?: number

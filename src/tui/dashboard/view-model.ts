@@ -387,7 +387,7 @@ export interface ModelUsageBar {
 }
 
 export interface RoleUsageBar {
-  role: 'execution' | 'auditor' | 'other'
+  role: 'lead' | 'minions' | 'reviewer' | 'other'
   cost: number
   messageCount: number
   tokens: number
@@ -396,11 +396,12 @@ export interface RoleUsageBar {
 
 type UsageRole = keyof ForgeLoopUsage['byRole']
 
-const USAGE_ROLE_ORDER: readonly UsageRole[] = ['code', 'auditor', 'unknown']
+const USAGE_ROLE_ORDER: readonly UsageRole[] = ['lead', 'code', 'auditor', 'unknown']
 
 const ROLE_BAR_LABELS = {
-  code: 'execution',
-  auditor: 'auditor',
+  lead: 'lead',
+  code: 'minions',
+  auditor: 'reviewer',
   unknown: 'other',
 } satisfies Record<UsageRole, RoleUsageBar['role']>
 
@@ -414,7 +415,10 @@ export function roleUsageBars(u: ForgeLoopUsage): RoleUsageBar[] {
     bar.tokens = agg.inputTokens + agg.outputTokens + agg.reasoningTokens
     return bar
   })
-  const bars = all.filter((b) => b.role !== 'other' || b.cost > 0 || b.messageCount > 0)
+  const bars = all.filter((b) => {
+    if (b.role === 'other' || b.role === 'lead') return b.cost > 0 || b.messageCount > 0
+    return true
+  })
   const max = bars.reduce((m, b) => Math.max(m, b.cost), 0)
   for (const bar of bars) bar.pct = max > 0 ? (bar.cost / max) * 100 : 0
   return bars

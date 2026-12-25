@@ -1,9 +1,9 @@
 import { lstatSync, readlinkSync, statSync, symlinkSync } from 'fs'
 import { z } from 'zod'
-import { dirname, isAbsolute, join, relative, resolve } from 'path'
+import { isAbsolute, join, relative, resolve } from 'path'
 import { CODE_GRAPH_LINK_NAME, isCodeGraphEnabled } from '../constants/loop'
 import { SANDBOX_CACHE_DIR } from '../sandbox/msb'
-import { quoteShellArg } from '../sandbox/exec-fs'
+import { quoteShellArg, writeSandboxTextFile } from '../sandbox/exec-fs'
 import type { SandboxContextManager } from '../sandbox/context'
 import type { CommandResult } from '../sandbox/process'
 import type { Logger, PluginConfig } from '../types'
@@ -33,7 +33,6 @@ const CODE_GRAPH_ENV = 'CODEGRAPH_TELEMETRY=0 CODEGRAPH_NO_DAEMON=1 CODEGRAPH_NO
 export const CODE_GRAPH_PROBE_COMMAND = `test -x ${CODE_GRAPH_NODE} && test -f ${CODE_GRAPH_LIB_DIR}/dist/index.js && echo present`
 const BINARY_PROBE_TIMEOUT_MS = 30000
 const REPORT_WRITE_TIMEOUT_MS = 30000
-const REPORT_WRITE_CHUNK_LENGTH = 64 * 1024
 const RUNNER_DEADLINE_MS = 540000
 export const SNAPSHOT_TIMEOUT_MS = 600000
 const AFFECTED_MAX_DEPTH = 1
@@ -442,32 +441,19 @@ export function createCodeGraphSnapshotter({ logger }: { logger: Logger }): Code
     },
 
     async writeReport(target, relPath, text) {
-      try {
-        const encoded = Buffer.from(text, 'utf8').toString('base64')
-        const path = quoteShellArg(relPath)
-        const deadline = Date.now() + REPORT_WRITE_TIMEOUT_MS
-        for (let offset = 0; offset === 0 || offset < encoded.length; offset += REPORT_WRITE_CHUNK_LENGTH) {
-          const remainingMs = deadline - Date.now()
-          if (remainingMs <= 0) {
-            logger.error(`[code-graph] writing report ${relPath} in ${target.key} exceeded ${REPORT_WRITE_TIMEOUT_MS} ms; skipping it`)
-            return false
-          }
-          const chunk = quoteShellArg(encoded.slice(offset, offset + REPORT_WRITE_CHUNK_LENGTH))
-          const command =
-            offset === 0
-              ? `mkdir -p ${quoteShellArg(dirname(relPath))} && printf %s ${chunk} | base64 -d > ${path}`
-              : `printf %s ${chunk} | base64 -d >> ${path}`
-          const result = await target.exec(command, remainingMs)
-          if (result.exitCode !== 0) {
-            logger.error(`[code-graph] cannot write report ${relPath} in ${target.key}: ${describeExecFailure(result)}`)
-            return false
-          }
-        }
-        return true
-      } catch (err) {
-        logger.error(`[code-graph] cannot write report ${relPath} in ${target.key}`, err)
+      const result = await writeSandboxTextFile(
+        (command, timeoutMs) => target.exec(command, timeoutMs),
+        relPath,
+        text,
+        { timeoutMs: REPORT_WRITE_TIMEOUT_MS },
+      )
+      if (result.ok) return true
+      if (result.reason.startsWith('exceeded ')) {
+        logger.error(`[code-graph] writing report ${relPath} in ${target.key} ${result.reason}; skipping it`)
         return false
       }
+      logger.error(`[code-graph] cannot write report ${relPath} in ${target.key}: ${result.reason}`)
+      return false
     },
   }
 }

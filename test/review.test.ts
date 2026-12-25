@@ -101,7 +101,7 @@ describe('review-write', () => {
     expect(findings[0].loopName).toBe('test-loop')
   })
 
-  test('sectioned loop auto-injects currentSectionIndex in every phase', async () => {
+  test('sectioned loop auto-injects current section while coding and stores null in whole-branch review', async () => {
     const loopsRepo = createLoopsRepo(db)
     const baseRow = {
       projectId: 'test-project',
@@ -161,11 +161,8 @@ describe('review-write', () => {
 
     const findings = reviewFindingsRepo.listAll('test-project')
     const byFile = new Map(findings.map((f) => [f.file, f]))
-    // Section audit: auto-injected current section.
-    expect(byFile.get('src/section.ts')!.sectionIndex).toBe(1)
-    // Coding pass: auto-injected current section.
+    expect(byFile.get('src/section.ts')!.sectionIndex).toBeNull()
     expect(byFile.get('src/coding-default.ts')!.sectionIndex).toBe(2)
-    // Explicit attribution still honored.
     expect(byFile.get('src/coding-explicit.ts')!.sectionIndex).toBe(0)
   })
 
@@ -527,7 +524,7 @@ describe('review-read attempts mode', () => {
     }
     attemptsRepo.record({
       ...baseAttempt,
-      scope: 'section:0',
+      scope: 'plan',
       completionKey: 'k1',
       coderDecisions: 'First decisions with verification note',
       snapshotCommit: 'a'.repeat(40),
@@ -537,7 +534,7 @@ describe('review-read attempts mode', () => {
     })
     attemptsRepo.record({
       ...baseAttempt,
-      scope: 'section:0',
+      scope: 'plan',
       completionKey: 'k2',
       coderDecisions: 'Second decisions',
       snapshotCommit: 'b'.repeat(40),
@@ -547,9 +544,9 @@ describe('review-read attempts mode', () => {
     })
     attemptsRepo.record({
       ...baseAttempt,
-      scope: 'section:1',
+      scope: 'plan',
       completionKey: 'k3',
-      coderDecisions: 'Other section decisions',
+      coderDecisions: 'Third decisions',
       snapshotCommit: null,
       previousCommit: null,
       diffSummary: null,
@@ -565,12 +562,12 @@ describe('review-read attempts mode', () => {
     return { sessionID, directory: TEST_DIR } as any
   }
 
-  test('returns JSON attempts for the current scope by default with full records', async () => {
+  test('returns JSON attempts for the loop by default with full records', async () => {
     const result = await tools['review-read'].execute({ attempts: true }, makeToolContext('scoped-session'))
     const parsed = JSON.parse(result) as { attempts: LoopAttemptRow[]; nextBeforeId: number | null }
-    expect(parsed.attempts).toHaveLength(2)
+    expect(parsed.attempts).toHaveLength(3)
     for (const attempt of parsed.attempts) {
-      expect(attempt.scope).toBe('section:0')
+      expect(attempt.scope).toBe('plan')
       expect(attempt.loopName).toBe('scoped-loop')
       expect(attempt).toHaveProperty('coderDecisions')
       expect(attempt).toHaveProperty('findingsBefore')
@@ -580,41 +577,40 @@ describe('review-read attempts mode', () => {
   })
 
   test('omits the stored code-graph report text from returned attempts', async () => {
-    const stored = attemptsRepo.list('test-project', 'scoped-loop', 'section:0')
+    const stored = attemptsRepo.list('test-project', 'scoped-loop', 'plan')
     attemptsRepo.setCodeGraph('test-project', 'scoped-loop', stored[0].id, '# Code graph\n\nchanged: src/a.ts')
-    expect(attemptsRepo.list('test-project', 'scoped-loop', 'section:0')[0].codeGraph).toBe('# Code graph\n\nchanged: src/a.ts')
+    expect(attemptsRepo.list('test-project', 'scoped-loop', 'plan')[0].codeGraph).toBe('# Code graph\n\nchanged: src/a.ts')
 
     const result = await tools['review-read'].execute({ attempts: true }, makeToolContext('scoped-session'))
     const parsed = JSON.parse(result) as { attempts: Array<Record<string, unknown>> }
-    expect(parsed.attempts).toHaveLength(2)
+    expect(parsed.attempts).toHaveLength(3)
     for (const attempt of parsed.attempts) {
       expect(attempt).not.toHaveProperty('codeGraph')
     }
   })
 
-  test('allSections returns attempts from all scopes', async () => {
-    const result = await tools['review-read'].execute({ attempts: true, allSections: true }, makeToolContext('scoped-session'))
-    const parsed = JSON.parse(result) as { attempts: LoopAttemptRow[] }
-    expect(parsed.attempts).toHaveLength(3)
-    expect(new Set(parsed.attempts.map((a) => a.scope))).toEqual(new Set(['section:0', 'section:1']))
-  })
-
-  test('explicit loopName returns all scopes from outside the loop', async () => {
+  test('explicit loopName returns the loop attempts from outside the loop', async () => {
     const result = await tools['review-read'].execute({ attempts: true, loopName: 'scoped-loop' }, makeToolContext('outside-session'))
     const parsed = JSON.parse(result) as { attempts: LoopAttemptRow[] }
     expect(parsed.attempts).toHaveLength(3)
+    expect(new Set(parsed.attempts.map((a) => a.scope))).toEqual(new Set(['plan']))
   })
 
   test('paginates with limit and beforeId', async () => {
     const first = JSON.parse(await tools['review-read'].execute({ attempts: true, limit: 1 }, makeToolContext('scoped-session'))) as { attempts: LoopAttemptRow[]; nextBeforeId: number | null }
     expect(first.attempts).toHaveLength(1)
     expect(first.nextBeforeId).toBe(first.attempts[0].id)
-    expect(first.attempts[0].coderDecisions).toBe('Second decisions')
+    expect(first.attempts[0].coderDecisions).toBe('Third decisions')
 
     const second = JSON.parse(await tools['review-read'].execute({ attempts: true, limit: 1, beforeId: first.nextBeforeId! }, makeToolContext('scoped-session'))) as { attempts: LoopAttemptRow[]; nextBeforeId: number | null }
     expect(second.attempts).toHaveLength(1)
     expect(second.attempts[0].id).toBeLessThan(first.nextBeforeId!)
-    expect(second.attempts[0].coderDecisions).toBe('First decisions with verification note')
+    expect(second.attempts[0].coderDecisions).toBe('Second decisions')
+
+    const third = JSON.parse(await tools['review-read'].execute({ attempts: true, limit: 1, beforeId: second.nextBeforeId! }, makeToolContext('scoped-session'))) as { attempts: LoopAttemptRow[]; nextBeforeId: number | null }
+    expect(third.attempts).toHaveLength(1)
+    expect(third.attempts[0].id).toBeLessThan(second.nextBeforeId!)
+    expect(third.attempts[0].coderDecisions).toBe('First decisions with verification note')
   })
 
   test('validates limit bounds', async () => {

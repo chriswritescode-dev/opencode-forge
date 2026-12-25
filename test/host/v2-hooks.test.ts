@@ -86,6 +86,8 @@ interface StubCoreOptions {
   syncSandboxInstructions?: ForgeHooksV2Core['syncSandboxInstructions']
   syncTeamInstructions?: ForgeHooksV2Core['syncTeamInstructions']
   compacting?: ForgeHooksV2Core['compacting']
+  loopMinionModel?: ForgeHooksV2Core['loopMinionModel']
+  handleProviderRetry?: ForgeHooksV2Core['handleProviderRetry']
   logger?: Logger
 }
 
@@ -154,6 +156,8 @@ function createStubCore(options: StubCoreOptions = {}): StubCore {
     autoApproveDenyRules: options.autoApproveDenyRules ?? [],
     sandboxModeDenyRules: options.sandboxModeDenyRules ?? { sandboxed: [], host: [] },
     shellShimPath: options.shellShimPath ?? null,
+    loopMinionModel: options.loopMinionModel ?? (async () => null),
+    handleProviderRetry: options.handleProviderRetry ?? (async () => null),
     logger,
   }
   return { core, before, after, prompts, instructionSyncs, teamInstructionSyncs, toolCompletions, sequence }
@@ -1111,6 +1115,322 @@ describe('registerForgeHooksV2 subagent default model', () => {
     await invokeHook(hooks, 'tool', 'execute.before', event)
 
     expect(event.input).toEqual({ agent: 'minion', prompt: 'do work' })
+  })
+})
+
+describe('registerForgeHooksV2 loop minion model', () => {
+  function subagentEvent(input: Record<string, unknown> = {}) {
+    return {
+      tool: 'subagent',
+      sessionID: 'ses_lead',
+      agent: 'lead-loop',
+      messageID: 'msg_1',
+      id: 'call_1',
+      input: { agent: 'minion', prompt: 'do work', ...input },
+    }
+  }
+
+  function agentLookup(model?: { id: string; providerID: string }) {
+    return async () => ({
+      location: { directory: WORKTREE },
+      data: {
+        id: 'minion',
+        name: 'minion',
+        mode: 'subagent',
+        hidden: false,
+        request: { settings: {}, headers: {}, body: {} },
+        permissions: [],
+        ...(model ? { model } : {}),
+      },
+    })
+  }
+
+  const defaultModel = async () => ({
+    location: { directory: WORKTREE },
+    data: { id: 'default-model', modelID: 'default-model', providerID: 'default-provider' },
+  })
+
+  test('applies the loop model with its variant to a new minion launch', async () => {
+    const loopMinionModel = vi.fn(async () => 'prov/loop#high')
+    const { ctx, hooks } = createFakeV2Context({
+      agent: { get: agentLookup() },
+      model: { default: defaultModel },
+    })
+    const { core, before } = createStubCore({ loopMinionModel })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent()
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(loopMinionModel).toHaveBeenCalledWith('ses_lead')
+    expect(event.input).toEqual({ agent: 'minion', prompt: 'do work', model: 'prov/loop#high' })
+    expect(before).toEqual([{ tool: 'task', args: event.input }])
+  })
+
+  test('replaces a caller-passed model for a minion in a loop', async () => {
+    const loopMinionModel = vi.fn(async () => 'prov/loop#high')
+    const { ctx, hooks, calls } = createFakeV2Context({
+      agent: { get: agentLookup() },
+      model: { default: defaultModel },
+    })
+    const { core, before } = createStubCore({ loopMinionModel })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent({ model: 'other-provider/other-model' })
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(calls.map((call) => call.method)).not.toContain('agent.get')
+    expect(event.input).toEqual({ agent: 'minion', prompt: 'do work', model: 'prov/loop#high' })
+    expect(before).toEqual([{ tool: 'task', args: event.input }])
+  })
+
+  test('leaves a resumed minion session alone', async () => {
+    const loopMinionModel = vi.fn(async () => 'prov/loop#high')
+    const { ctx, hooks } = createFakeV2Context({
+      agent: { get: agentLookup() },
+      model: { default: defaultModel },
+    })
+    const { core, before } = createStubCore({ loopMinionModel })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent({ sessionID: 'ses_child' })
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(loopMinionModel).not.toHaveBeenCalled()
+    expect(event.input).toEqual({ agent: 'minion', prompt: 'do work', sessionID: 'ses_child' })
+    expect(before).toEqual([{ tool: 'task', args: event.input }])
+  })
+
+  test('leaves other subagents alone', async () => {
+    const loopMinionModel = vi.fn(async () => 'prov/loop#high')
+    const { ctx, hooks } = createFakeV2Context({
+      agent: { get: agentLookup() },
+      model: { default: defaultModel },
+    })
+    const { core } = createStubCore({ loopMinionModel })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent({ agent: 'explore' })
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(loopMinionModel).not.toHaveBeenCalled()
+    expect(event.input).toEqual({ agent: 'explore', prompt: 'do work' })
+  })
+
+  test('leaves a minion launch outside a loop untouched', async () => {
+    const loopMinionModel = vi.fn(async () => null)
+    const { ctx, hooks } = createFakeV2Context({
+      agent: { get: agentLookup({ id: 'pinned-model', providerID: 'pinned-provider' }) },
+      model: { default: defaultModel },
+    })
+    const { core, before } = createStubCore({ loopMinionModel })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent()
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(loopMinionModel).toHaveBeenCalledWith('ses_lead')
+    expect(event.input).toEqual({ agent: 'minion', prompt: 'do work' })
+    expect(before).toEqual([{ tool: 'task', args: event.input }])
+  })
+
+  test('leaves the input unchanged when the loop model lookup throws', async () => {
+    const { logger: capturingLogger, logs } = createCapturingLogger()
+    const loopMinionModel = vi.fn(async () => {
+      throw new Error('loop lookup failed')
+    })
+    const { ctx, hooks } = createFakeV2Context({
+      agent: { get: agentLookup({ id: 'pinned-model', providerID: 'pinned-provider' }) },
+      model: { default: defaultModel },
+    })
+    const { core, before } = createStubCore({ loopMinionModel, logger: capturingLogger })
+    await registerHooks(ctx, core)
+
+    const event = subagentEvent()
+    await invokeHook(hooks, 'tool', 'execute.before', event)
+
+    expect(event.input).toEqual({ agent: 'minion', prompt: 'do work' })
+    expect(before).toEqual([{ tool: 'task', args: event.input }])
+    expect(logs).toContainEqual({
+      level: 'log',
+      message: '[forge] Failed to resolve the loop model for a minion launch: loop lookup failed',
+    })
+  })
+})
+
+describe('registerForgeHooksV2 retry hook', () => {
+  function retryEvent(overrides: Record<string, unknown> = {}) {
+    return {
+      sessionID: 'ses_child',
+      agent: 'minion',
+      model: { providerID: 'prov', id: 'refused', variant: 'high' },
+      error: { type: 'ProviderAuthError', message: 'invalid api key', status: 403 },
+      attempt: 1,
+      decision: { retry: false } as { retry: false } | { retry: true; delay: number },
+      ...overrides,
+    }
+  }
+
+  test('switches to the fallback model and retries with the returned delay', async () => {
+    const handleProviderRetry = vi.fn(async () => ({
+      model: { providerID: 'prov', modelID: 'next' },
+      variant: 'max',
+      delayMs: 2500,
+    }))
+    const get = vi.fn(async () => ({
+      id: 'ses_child',
+      model: { providerID: 'prov', id: 'refused', variant: 'high' },
+    }))
+    const switchModel = vi.fn(async () => {})
+    const { ctx, hooks } = createFakeV2Context({ session: { get, switchModel } })
+    const { core } = createStubCore({ handleProviderRetry })
+    await registerHooks(ctx, core)
+
+    const event = retryEvent()
+    await invokeHook(hooks, 'session', 'retry', event)
+
+    expect(handleProviderRetry).toHaveBeenCalledWith({
+      sessionId: 'ses_child',
+      agent: 'minion',
+      model: { providerID: 'prov', modelID: 'refused' },
+      error: { name: 'ProviderAuthError', message: 'invalid api key', statusCode: 403 },
+      willRetry: false,
+      attempt: 1,
+    })
+    expect(get).toHaveBeenCalledWith({ sessionID: 'ses_child' })
+    expect(switchModel).toHaveBeenCalledWith({
+      sessionID: 'ses_child',
+      model: { providerID: 'prov', id: 'next', variant: 'max' },
+    })
+    expect(event.decision).toEqual({ retry: true, delay: 2500 })
+  })
+
+  test('keeps the decision when the core returns null', async () => {
+    const handleProviderRetry = vi.fn(async () => null)
+    const get = vi.fn(async () => ({ id: 'ses_child', model: { providerID: 'prov', id: 'refused' } }))
+    const switchModel = vi.fn(async () => {})
+    const { ctx, hooks } = createFakeV2Context({ session: { get, switchModel } })
+    const { core } = createStubCore({ handleProviderRetry })
+    await registerHooks(ctx, core)
+
+    const event = retryEvent({ decision: { retry: true, delay: 777 } })
+    await invokeHook(hooks, 'session', 'retry', event)
+
+    expect(handleProviderRetry).toHaveBeenCalledWith(expect.objectContaining({ willRetry: true }))
+    expect(get).not.toHaveBeenCalled()
+    expect(switchModel).not.toHaveBeenCalled()
+    expect(event.decision).toEqual({ retry: true, delay: 777 })
+  })
+
+  test('keeps the decision when another plugin already switched the session model', async () => {
+    const handleProviderRetry = vi.fn(async () => ({
+      model: { providerID: 'prov', modelID: 'next' },
+      delayMs: 1000,
+    }))
+    const get = vi.fn(async () => ({
+      id: 'ses_child',
+      model: { providerID: 'prov', id: 'next' },
+    }))
+    const switchModel = vi.fn(async () => {})
+    const { ctx, hooks } = createFakeV2Context({ session: { get, switchModel } })
+    const { core } = createStubCore({ handleProviderRetry })
+    await registerHooks(ctx, core)
+
+    const event = retryEvent({ decision: { retry: true, delay: 4321 } })
+    await invokeHook(hooks, 'session', 'retry', event)
+
+    expect(get).toHaveBeenCalledWith({ sessionID: 'ses_child' })
+    expect(switchModel).not.toHaveBeenCalled()
+    expect(event.decision).toEqual({ retry: true, delay: 4321 })
+  })
+
+  test('still retries with at least 5000 ms when switching the model fails', async () => {
+    const handleProviderRetry = vi.fn(async () => ({
+      model: { providerID: 'prov', modelID: 'next' },
+      delayMs: 100,
+    }))
+    const get = vi.fn(async () => ({
+      id: 'ses_child',
+      model: { providerID: 'prov', id: 'refused', variant: 'high' },
+    }))
+    const switchModel = vi.fn(async () => {
+      throw new Error('switch failed')
+    })
+    const { logger: capturingLogger, logs } = createCapturingLogger()
+    const { ctx, hooks } = createFakeV2Context({ session: { get, switchModel } })
+    const { core } = createStubCore({ handleProviderRetry, logger: capturingLogger })
+    await registerHooks(ctx, core)
+
+    const event = retryEvent()
+    await invokeHook(hooks, 'session', 'retry', event)
+
+    expect(event.decision).toEqual({ retry: true, delay: 5000 })
+    expect(logs).toContainEqual({
+      level: 'log',
+      message: '[forge] Failed to switch the model for session ses_child during provider retry: switch failed',
+    })
+  })
+
+  test('keeps a switch-failure delay larger than 5000 ms', async () => {
+    const handleProviderRetry = vi.fn(async () => ({
+      model: { providerID: 'prov', modelID: 'next' },
+      delayMs: 7000,
+    }))
+    const get = vi.fn(async () => ({
+      id: 'ses_child',
+      model: { providerID: 'prov', id: 'refused', variant: 'high' },
+    }))
+    const switchModel = vi.fn(async () => {
+      throw new Error('switch failed')
+    })
+    const { ctx, hooks } = createFakeV2Context({ session: { get, switchModel } })
+    const { core } = createStubCore({ handleProviderRetry })
+    await registerHooks(ctx, core)
+
+    const event = retryEvent()
+    await invokeHook(hooks, 'session', 'retry', event)
+
+    expect(event.decision).toEqual({ retry: true, delay: 7000 })
+  })
+
+  test('leaves a non-loop session untouched without looking it up', async () => {
+    const handleProviderRetry = vi.fn(async () => null)
+    const get = vi.fn(async () => ({ id: 'ses_child', model: { providerID: 'prov', id: 'refused' } }))
+    const switchModel = vi.fn(async () => {})
+    const { ctx, hooks } = createFakeV2Context({ session: { get, switchModel } })
+    const { core } = createStubCore({ handleProviderRetry })
+    await registerHooks(ctx, core)
+
+    const event = retryEvent()
+    await invokeHook(hooks, 'session', 'retry', event)
+
+    expect(handleProviderRetry).toHaveBeenCalledTimes(1)
+    expect(get).not.toHaveBeenCalled()
+    expect(switchModel).not.toHaveBeenCalled()
+    expect(event.decision).toEqual({ retry: false })
+  })
+
+  test('logs a hook failure and leaves the decision untouched', async () => {
+    const handleProviderRetry = vi.fn(async () => {
+      throw new Error('kernel panic')
+    })
+    const get = vi.fn(async () => ({ id: 'ses_child', model: { providerID: 'prov', id: 'refused' } }))
+    const switchModel = vi.fn(async () => {})
+    const { logger: capturingLogger, logs } = createCapturingLogger()
+    const { ctx, hooks } = createFakeV2Context({ session: { get, switchModel } })
+    const { core } = createStubCore({ handleProviderRetry, logger: capturingLogger })
+    await registerHooks(ctx, core)
+
+    const event = retryEvent({ decision: { retry: true, delay: 123 } })
+    await invokeHook(hooks, 'session', 'retry', event)
+
+    expect(event.decision).toEqual({ retry: true, delay: 123 })
+    expect(get).not.toHaveBeenCalled()
+    expect(switchModel).not.toHaveBeenCalled()
+    expect(logs).toContainEqual({
+      level: 'log',
+      message: '[forge] Provider retry handling failed for session ses_child: kernel panic',
+    })
   })
 })
 

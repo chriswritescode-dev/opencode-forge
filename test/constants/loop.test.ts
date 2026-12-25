@@ -104,11 +104,25 @@ describe('buildPostActionPermissionRuleset', () => {
 })
 
 describe('buildPermissionRulesetForPhase', () => {
-  it('selects the post-action ruleset for post_action and the loop ruleset for every other phase', () => {
+  it('selects the post-action ruleset for post_action, coding adds read-only denies, and auditing matches the loop ruleset', () => {
     const options = { extraRules: [{ permission: 'webfetch', pattern: '*', action: 'deny' as const }] }
     expect(buildPermissionRulesetForPhase('post_action', options)).toEqual(buildPostActionPermissionRuleset(options))
-    expect(buildPermissionRulesetForPhase('coding', options)).toEqual(buildLoopPermissionRuleset(options))
+    expect(buildPermissionRulesetForPhase('coding', options)).toEqual([
+      ...buildLoopPermissionRuleset(options),
+      { permission: 'edit', pattern: '*', action: 'deny' },
+      { permission: 'write', pattern: '*', action: 'deny' },
+    ])
     expect(buildPermissionRulesetForPhase('auditing', options)).toEqual(buildLoopPermissionRuleset(options))
+  })
+
+  it('coding denies edit and write while the loop ruleset and other phases keep them allowed for minions', () => {
+    const coding = buildPermissionRulesetForPhase('coding')
+    expect(coding).toContainEqual({ permission: 'edit', pattern: '*', action: 'deny' })
+    expect(coding).toContainEqual({ permission: 'write', pattern: '*', action: 'deny' })
+    for (const rules of [buildLoopPermissionRuleset(), buildPermissionRulesetForPhase('auditing'), buildPermissionRulesetForPhase('post_action')]) {
+      expect(rules.some(r => r.permission === 'edit' && r.action === 'deny')).toBe(false)
+      expect(rules.some(r => r.permission === 'write' && r.action === 'deny')).toBe(false)
+    }
   })
 
   it('denies exactly one phase tool per phase', () => {

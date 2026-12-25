@@ -43,60 +43,36 @@ describe('loadPrompt', () => {
   test('auditor-loop-addendum describes the loop-handoff protocol without hand-written markers', () => {
     const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
     expect(prompt).toContain('loop-handoff')
-    expect(prompt).toContain('never parses your response text')
+    expect(prompt).toContain('Findings and `loop-handoff` are your only deliverables; nothing reads your reply.')
+    expect(prompt).toContain('After `loop-handoff` succeeds, end your turn with one line stating the verdict.')
     expect(prompt).not.toContain('<!-- section')
   })
 
-  test('auditor-loop-addendum requires remediation guidance for blocking findings', () => {
+  test('auditor-loop-addendum requires remediation guidance for findings', () => {
     const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
-    expect(prompt).toContain('## Remediation Guidance')
-    expect(prompt).toContain('**Detailed solution**')
-    expect(prompt).toContain('implementation-ready fix')
-    expect(prompt).toContain('exact files, symbols, and code paths')
-    expect(prompt).toContain('ordered implementation steps or concise pseudocode/code shape')
-    expect(prompt).toContain('**Acceptance criteria**')
-    expect(prompt).toContain('**Verification**')
+    expect(prompt).toContain('## Findings')
+    expect(prompt).toContain('Each finding goes to a lead that has not seen your analysis, so its `description` must hold:')
+    expect(prompt).toContain('**Problem**: what goes wrong and the root cause, with exact files and symbols.')
+    expect(prompt).toContain('**Solution**: the smallest root-cause fix: what to change, which existing helpers to reuse, and which callers and tests are affected.')
+    expect(prompt).toContain('**Acceptance criterion**: one observable condition that proves it is fixed.')
+    expect(prompt).toContain('**Verification**: the narrowest command or check that proves it.')
+    expect(prompt).toContain('Report one finding per root cause and name every place it shows up.')
   })
 
-  test('auditor-loop-addendum blocks a section on bugs in its dependency scope, with no final-audit special case', () => {
+  test('auditor-loop-addendum reviews the whole branch against every section and the plan objective', () => {
     const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
-    expect(prompt).toContain('A clean section means no outstanding bugs in its dependency scope')
-    expect(prompt).toContain('attributed to this section or any section it depends on, directly or through other sections')
-    expect(prompt).toContain('findings attributed to other sections it does not depend on do not block unless it is the last open section')
-    expect(prompt).toContain("`review-read` returns the current dependency scope's findings")
-    expect(prompt).toContain('Every section follows this same rule')
-    expect(prompt).not.toContain('Last open section')
-    expect(prompt).not.toContain("Confirm the master plan's top-level Verification commands")
-    expect(prompt).not.toContain('final audit')
-    expect(prompt).not.toContain('AUDIT_SCOPE:1')
+    expect(prompt).toContain('Judge the branch as a whole.')
+    expect(prompt).toContain('Check every acceptance criterion of every section, then the objective and decisions of the whole plan.')
+    expect(prompt).toContain('Look at what only shows across sections: mismatched contracts, duplicated helpers, parallel implementations, missed callers, code left unused, and follow-ups nobody finished.')
+    expect(prompt).toContain('Report one as a bug only when it causes a defect or breaks an acceptance criterion; otherwise it is a warning.')
   })
 
-  test('auditor-loop-addendum reconciles the master goal on the last open section', () => {
+  test('auditor-loop-addendum says findings are the only channel and warnings go to post-action', () => {
     const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
-    expect(prompt).toContain('there is no separate post-loop phase')
-    expect(prompt).toContain('goal-reconciliation checklist')
-    expect(prompt).toContain('`# Objective`')
-    expect(prompt).toContain('`## Decisions`')
-    expect(prompt).toContain('`Follow-ups`')
-    expect(prompt).toContain('`Plan Amendments`')
-    expect(prompt).toContain("plan's top-level verification checks")
-  })
-
-  test('auditor-loop-addendum records auditor notes for the dashboard and log only', () => {
-    const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
-    expect(prompt).toContain('recorded only for the TUI dashboard and audit log — never forwarded to the coder')
-    expect(prompt).toContain('blocking bug finding')
-    expect(prompt).toContain('forwarded to post-action')
-  })
-
-  test('auditor-loop-addendum documents patchSections, confirmRemoveIds, and deviations after a currentSection edit', () => {
-    const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
-    expect(prompt).toContain('patchSections')
-    expect(prompt).toContain('preferred way to amend individual milestones')
-    expect(prompt).toContain('confirmRemoveIds')
-    expect(prompt).toContain('intentionally removing')
-    expect(prompt).toContain('summary.deviations')
-    expect(prompt).toContain("the coder's follow-up prompt then automatically receives the updated section plan")
+    expect(prompt).toContain('Your findings are the only thing the next lead receives.')
+    expect(prompt).toContain('Any `severity: "bug"` finding sends the branch back for one fix round, followed by a new review.')
+    expect(prompt).toContain('Warnings never block; they are passed on to the post-action step.')
+    expect(prompt).toContain('6. Store each finding with `review-write`, then call `loop-handoff`.')
   })
 
   test('auditor prompt checks scope fidelity in both directions', () => {
@@ -107,23 +83,11 @@ describe('loadPrompt', () => {
     expect(prompt).toContain('contradictions with documented decisions or unrequested behavioral additions as **bug** severity')
   })
 
-  test('auditor-loop-addendum documents session continuation for same-section retries', () => {
-    const prompt = loadPrompt(['agents', 'auditor-loop-addendum.md'])
-    expect(prompt).toContain('**Follow-up turns.**')
-    expect(prompt).toContain('possibly stale')
-    expect(prompt).toContain('audit the delta plus anything it affects')
-    expect(prompt).toContain('apply to every turn')
-    expect(prompt).not.toContain('single-iteration')
-    expect(prompt).not.toContain('this session is deleted by the loop runner')
-  })
-
-  test('auditor-loop-addendum treats sandbox-unsatisfiable requirements as plan defects, not coder failures', () => {
+  test('auditor-loop-addendum forbids findings that need unavailable external systems', () => {
     const loop = loadPrompt(['agents', 'auditor-loop-addendum.md'])
-    expect(loop).toContain('**Sandbox feasibility.**')
-    expect(loop).toContain('satisfiable inside the sandbox')
-    expect(loop).toContain('applying Terraform or other infrastructure-as-code against a cloud provider')
-    expect(loop).toContain('Never write a finding demanding the unsatisfiable requirement itself')
-    expect(loop).toContain('This substitution is not weakening')
+    expect(loop).toContain('The loop had no credentials, cloud accounts, staging or production systems, or hardware.')
+    expect(loop).toContain('Never write a finding that needs one of them.')
+    expect(loop).toContain('Ask for the strongest local equivalent instead.')
   })
 
   test('buildAgents with custom promptsDir uses the custom prompt', () => {

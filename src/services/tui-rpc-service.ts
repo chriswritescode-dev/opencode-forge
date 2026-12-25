@@ -15,6 +15,7 @@ import {
   type ForgeHostSandboxSetOutput,
   type ForgeHostSandboxState,
   type ForgeHostSandboxStateOutput,
+  type ForgeLoopCancelOutput,
   type ForgeLoopPauseOutput,
   type ForgeLoopRefInput,
   type ForgeLoopRestartInput,
@@ -36,6 +37,7 @@ export interface TuiRpcServiceDeps {
   restartLoop(request: ForgeLoopRestartInput): Promise<ForgeLoopRestartOutput>
   pauseLoop(request: ForgeLoopRefInput): Promise<ForgeLoopPauseOutput>
   resumeLoop(request: ForgeLoopRefInput): Promise<ForgeLoopResumeOutput>
+  cancelLoop(request: ForgeLoopRefInput): Promise<ForgeLoopCancelOutput>
   reconcileInterruptedStarts: () => Promise<string[]>
   onHostSandboxChanged?: () => void
   logger: Logger
@@ -49,6 +51,7 @@ export interface TuiRpcService {
   restartLoop(request: ForgeLoopRestartInput): Promise<ForgeLoopRestartOutput>
   pauseLoop(request: ForgeLoopRefInput): Promise<ForgeLoopPauseOutput>
   resumeLoop(request: ForgeLoopRefInput): Promise<ForgeLoopResumeOutput>
+  cancelLoop(request: ForgeLoopRefInput): Promise<ForgeLoopCancelOutput>
   getHostSandboxState(): ForgeHostSandboxStateOutput
   requestHostSandbox(request: ForgeHostSandboxSetInput): ForgeHostSandboxSetOutput
 }
@@ -149,6 +152,15 @@ export function createTuiRpcService(deps: TuiRpcServiceDeps): TuiRpcService {
         return await deps.resumeLoop(request)
       } catch (err) {
         deps.logger.error('TUI loop resume failed', err)
+        return { error: errorMessage(err) }
+      }
+    },
+
+    async cancelLoop(request: ForgeLoopRefInput): Promise<ForgeLoopCancelOutput> {
+      try {
+        return await deps.cancelLoop(request)
+      } catch (err) {
+        deps.logger.error('TUI loop cancel failed', err)
         return { error: errorMessage(err) }
       }
     },

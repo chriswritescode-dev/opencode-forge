@@ -10,7 +10,7 @@ See also: [Workspace Integration](workspaces.md), [Sandbox](sandbox.md), [Config
 
 Symptoms include:
 
-- A plan loop or TUI Loop launch fails immediately with a `bad_request` (400), before its first coding session starts
+- A plan loop or TUI Loop launch fails immediately with a `bad_request` (400), before its first lead session starts
 - A "Loop start blocked" error toast
 - No loop worktree appears in the sidebar
 

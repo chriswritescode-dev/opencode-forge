@@ -7,7 +7,8 @@ export function coderPayload(overrides: Partial<CoderHandoffPayload> = {}): Code
   return {
     changes: [{ summary: 'Implemented the requested change', reason: 'Satisfies the section acceptance criteria' }],
     deviations: [],
-    verification: [{ command: 'pnpm typecheck', cwd: '.', outcome: 'pass', changedAfter: false }],
+    verification: [{ command: 'pnpm typecheck', cwd: '.', outcome: 'pass' }],
+    followUps: [],
     ...overrides,
   }
 }

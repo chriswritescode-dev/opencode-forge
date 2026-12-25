@@ -52,6 +52,9 @@ const DEFAULT_COMPACTION_CONFIG: CompactionConfig = {
   maxContextTokens: 4000,
 }
 
+export const LOOP_COMPACTION_CONTEXT: string =
+  'This session leads one unit of a Forge loop. Keep: the unit (section number and title, or fix round); every acceptance criterion with its state; design decisions and contracts given to minions; each minion\'s session ID, task, files, and state (running, returned, reviewed); corrections still open; every check with its command, outcome, and results file path; and plan deviations to report. Do not copy the section plan, findings, or file contents: they are read again after the compaction.'
+
 const COMPACTION_PROMPT: string = `You are generating a continuation context for a coding session. Your summary will be the ONLY context after compaction.
 Preserve everything needed for seamless continuation.
 

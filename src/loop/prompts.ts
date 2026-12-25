@@ -2,14 +2,12 @@ import type { LoopState } from './state'
 import type { ReviewFindingRow } from '../storage/repos/review-findings-repo'
 import type { LoopAttemptRow } from '../storage/repos/loop-attempts-repo'
 import type { SectionPlanRow } from '../storage/repos/section-plans-repo'
-import { didAmendmentEditSection, summarizeAmendmentChanges, type PlanAmendmentRow } from '../storage/repos/plan-amendments-repo'
+import { summarizeAmendmentChanges, type PlanAmendmentRow } from '../storage/repos/plan-amendments-repo'
 import type { LoopHandoffRole } from './handoff'
 import { findingRecurrenceKey, isRecurrenceEscalated } from './finding-recurrence'
 import { formatFindingDetails } from '../utils/review-format'
-import { blockingBugFindings, type SectionScope } from './section-scope'
-import { LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME } from '../constants/loop'
+import { LOOP_CHECK_TOOL_NAME, LOOP_COMPLETE_TOOL_NAME, LOOP_HANDOFF_TOOL_NAME } from '../constants/loop'
 import { extractPlanFraming } from '../services/deterministic-decomposer'
-import { isLastOpenSectionIndex } from './section-graph'
 import type { BackgroundJob } from './idle-gate'
 
 export interface SectionDigestEntry {
@@ -25,31 +23,15 @@ export interface PromptContext {
   getOutstandingFindings(loopName?: string, severity?: 'bug' | 'warning'): ReviewFindingRow[]
   getSectionPlan(state: LoopState, index: number): SectionPlanRow | null
   getSectionPlans(state: LoopState): SectionPlanRow[]
-  getPlanAmendments?(state: LoopState): PlanAmendmentRow[]
+  getPlanAmendments(state: LoopState): PlanAmendmentRow[]
   getCompletedSectionDigest(state: LoopState): SectionDigestEntry[]
   getCoderDecisions(loopName?: string): string | null
   getFindingRecurrence(loopName?: string): Map<string, number>
-  getAttemptHistory?(state: LoopState, limit?: number): LoopAttemptRow[]
-  getBlockingBugFindings(state: LoopState): ReviewFindingRow[]
-  getSectionScope(state: LoopState): SectionScope
-  getSectionCodeGraphBlock?(state: LoopState): string
-  getAttemptCodeGraphBlock?(state: LoopState): string
+  getAttemptHistory(state: LoopState, limit?: number): LoopAttemptRow[]
+  getRequiredChecks(state: LoopState): string[]
+  getSectionCodeGraphBlock(state: LoopState): string
+  getAttemptCodeGraphBlock(state: LoopState): string
 }
-
-const CODER_HANDOFF_INSTRUCTION: string = `\n\n---
-## Required: coder handoff
-When this attempt is done, call \`${LOOP_HANDOFF_TOOL_NAME}\` with \`changes\` (each change and why), \`deviations\` (plan item, what you did instead, why), \`verification\` (each check: exact command, worktree-relative \`cwd\`, pass/fail/not-run, whether code changed afterwards), and optional \`notes\`, then end your turn.`
-
-function auditorHandoffInstruction(includeSummary: boolean): string {
-  const summaryRule = includeSummary
-    ? ' When no blocking bug findings remain for this section, pass `summary` { done: [...], deviations: [...], followUps: [...] }; never pass `summary` while blocking bugs remain.'
-    : ''
-  return `\n\n---
-## Required: auditor handoff
-When the audit is done, call \`${LOOP_HANDOFF_TOOL_NAME}\`.${summaryRule} Use \`notes\` only for brief operator/dashboard log context (not forwarded to the coder). Then end your turn.`
-}
-
-export const AUDITOR_HANDOFF_INSTRUCTION: string = auditorHandoffInstruction(true)
 
 export function buildHandoffNudgePrompt(role: LoopHandoffRole): string {
   const tool = role === 'post_action' ? LOOP_COMPLETE_TOOL_NAME : LOOP_HANDOFF_TOOL_NAME
@@ -68,21 +50,31 @@ export function buildBackgroundStallPrompt(role: LoopHandoffRole, jobs: Backgrou
   return `This background work has shown no progress for ${String(minutes)} minute${minutes === 1 ? '' : 's'}:\n${jobLines}\n\nCheck it, stop it if it is stuck, finish the work, then call \`${tool}\`.`
 }
 
+export function buildModelSwitchPrompt(phasePrompt: string): string {
+  return `The previous model reached a provider limit, so this session now runs on another model. Work done earlier in this session still counts: check what is already finished and continue from there instead of starting over. Subagents you launched may still be running and report back here; wait for them, and do not start another one on the same files. The full instructions follow again.\n\n${phasePrompt}`
+}
+
+function joinBlocks(blocks: string[]): string {
+  return blocks.filter((block) => block.length > 0).join('\n\n')
+}
+
 function formatSectionsSummary(digest: SectionDigestEntry[]): string {
   return digest.map(s => {
-    let parts = `## Section ${s.index + 1}: ${s.title}`
-    if (s.summaryDone) parts += `\n### Done\n${s.summaryDone}`
-    if (s.summaryDeviations) parts += `\n### Deviations\n${s.summaryDeviations}`
-    if (s.summaryFollowUps) parts += `\n### Follow-ups\n${s.summaryFollowUps}`
+    let parts = `### Section ${s.index + 1}: ${s.title}`
+    if (s.summaryDone) parts += `\nDone:\n${s.summaryDone}`
+    if (s.summaryDeviations) parts += `\nDeviations:\n${s.summaryDeviations}`
+    if (s.summaryFollowUps) parts += `\nFollow-ups:\n${s.summaryFollowUps}`
     return parts
   }).join('\n\n')
 }
 
+function formatFinishedSectionsBlock(digest: SectionDigestEntry[]): string {
+  return digest.length > 0 ? `## Finished sections\n${formatSectionsSummary(digest)}` : ''
+}
+
 function formatMasterGoalBlock(planText: string | null): string {
-  if (!planText) return ''
-  const framing = extractPlanFraming(planText)
-  if (!framing) return ''
-  return `\n\n## Master Goal & Context (read-only)\n${framing}`
+  const framing = planText ? extractPlanFraming(planText) : null
+  return framing ? `## Master goal and context (read-only)\n${framing}` : ''
 }
 
 function formatPlanAmendmentsBlock(amendments: PlanAmendmentRow[]): string {
@@ -91,52 +83,19 @@ function formatPlanAmendmentsBlock(amendments: PlanAmendmentRow[]): string {
     const summary = summarizeAmendmentChanges(a)
     return `- Amendment #${a.id} (at section ${a.appliedAtSection + 1}): ${a.rationale}${summary ? ` (${summary})` : ''}`
   })
-  return `\n\n## Plan Amendments\n${bullets.join('\n')}`
+  return `## Plan amendments\n${bullets.join('\n')}`
 }
 
-function getEscalatedFindings(ctx: PromptContext, state: LoopState, outstandingBugs?: ReviewFindingRow[]): { file: string; line: number; count: number }[] {
-  const loopName = state.loopName
-  const bugFindings = outstandingBugs ?? ctx.getOutstandingFindings(loopName, 'bug')
-  const recurrence = ctx.getFindingRecurrence(loopName)
-  const escalated: { file: string; line: number; count: number }[] = []
-  for (const f of bugFindings) {
-    const key = findingRecurrenceKey(f)
-    const count = recurrence.get(key) ?? 0
-    if (isRecurrenceEscalated(count)) {
-      escalated.push({ file: f.file, line: f.line, count })
-    }
-  }
-  return escalated
+function formatRequiredChecks(checks: string[]): string {
+  return checks.map((check) => `- \`${check}\``).join('\n')
 }
 
-function buildRecurringFindingsCoderBlock(ctx: PromptContext, state: LoopState, outstandingBugs?: ReviewFindingRow[]): string {
-  const escalated = getEscalatedFindings(ctx, state, outstandingBugs)
-  if (escalated.length === 0) return ''
-  const lines = escalated.map(e => `- \`${e.file}:${e.line}\` (recurred ${e.count}×)`)
-  return `\n\n---\n##  Recurring blocking findings\nThese findings have recurred across multiple audits without resolution, so the previous patches did not hold. For EACH: revisit the causal hypothesis behind the earlier fix, produce a specific reproducer or counterexample that demonstrates the failure, and then either fix it definitively or, if it is intentional/correct, document the reasoning and the exact passing verification method in your ${LOOP_HANDOFF_TOOL_NAME} report so the auditor can verify and clear it. Do not repeat the previous patch without a changed hypothesis.\n\n${lines.join('\n')}`
-}
-
-function buildRecurringFindingsAuditorBlock(ctx: PromptContext, state: LoopState): string {
-  const escalated = getEscalatedFindings(ctx, state)
-  if (escalated.length === 0) return ''
-  const lines = escalated.map(e => `- \`${e.file}:${e.line}\` (${e.count}×)`)
-  return `##  Recurring findings — re-evaluate\nThese findings have recurred across audits. Re-evaluate each one under the Recurring Findings policy in your loop addendum:\n\n${lines.join('\n')}`
-}
-
-function buildOutstandingFindingsCoderBlock(findings: ReviewFindingRow[]): string {
-  if (findings.length === 0) return ''
-  return `\n\n---\n## Outstanding review findings (${String(findings.length)})\nThese block loop completion. Each description carries the detailed solution, acceptance criterion, and narrow verification — address every one so it passes the next audit.\n\nRemediation policy (applies to every finding below):\n- Read every finding before changing anything. Identify shared root causes across findings, address related findings together instead of independent per-file patches, and fix independent findings directly in dependency order. Ordering or grouping findings is not permission to truncate, suppress, or silently defer any of them.\n- For a behavioral bug, first produce a focused failing test or reproducer through the affected public interface, then apply the smallest complete fix and show the regression check passing against the reported failure. For races, replays, or ordering bugs, exercise the ordering, competing operations, or repeated delivery explicitly instead of relying on a large suite to expose them.\n- When a failing test is inappropriate for the finding, verify with concrete source or contract evidence plus the finding's own narrow verification instead of a speculative rewrite.\n- Run targeted verification after each root-cause fix. Run all applicable repository/plan full checks once after the fix batch reaches its final state, rerunning any check a later change invalidated; never run the full suite separately for every finding unless a required check demands it.\n- Record each fix's outcome and regression check in the ${LOOP_HANDOFF_TOOL_NAME} report at the end of this attempt. Never delete findings — they stay open until the auditor clears them.\n\n${formatFindingDetails(findings)}`
-}
-
-function buildLoopNoticeBlock(notice?: string): string {
-  if (!notice) return ''
-  return `\n\n---\n## Loop notice\n${notice}`
-}
-
-function buildCoderDecisionsAuditorBlock(coderDecisions: string | null, includeSeparator = true): string {
-  if (!coderDecisions) return ''
-  const separator = includeSeparator ? '\n\n---\n' : ''
-  return `${separator}## Coder decisions & verification notes (this iteration)\nThe coding agent recorded the following as context and evidence — never an automatic waiver. Judge it under your base Verification policy: clear a finding only when current code plus evidence covering its specific scenario and acceptance criterion proves it resolved. A documented decision alone, or a different test passing, is not proof.\n\n${coderDecisions}`
+function recurringFindingLines(ctx: PromptContext, state: LoopState, bugs: ReviewFindingRow[]): string[] {
+  const recurrence = ctx.getFindingRecurrence(state.loopName)
+  return bugs.flatMap((finding) => {
+    const count = recurrence.get(findingRecurrenceKey(finding)) ?? 0
+    return isRecurrenceEscalated(count) ? [`- \`${finding.file}:${finding.line}\` (${count}×)`] : []
+  })
 }
 
 export const ATTEMPT_HISTORY_LIMIT = 4
@@ -152,7 +111,7 @@ function boundedExcerpt(text: string, maxChars: number): string {
   return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars)}…`
 }
 
-function buildDeltaAuditGuidance(latest: LoopAttemptRow): string[] {
+function buildDeltaReviewGuidance(latest: LoopAttemptRow): string[] {
   const deltaEligible =
     latest.outcome === null &&
     latest.snapshotCommit !== null &&
@@ -161,357 +120,196 @@ function buildDeltaAuditGuidance(latest: LoopAttemptRow): string[] {
     isValidSnapshotSha(latest.snapshotCommit) &&
     isValidSnapshotSha(latest.previousCommit)
 
-  const lines = ['', '### Delta audit ordering (delta-first, not delta-only)']
-  if (deltaEligible) {
-    const summaryLines = latest.diffSummary && latest.diffSummary.trim().length > 0
-      ? ['- Recorded delta summary (informational):', ...latest.diffSummary.trim().split('\n').map(l => `  ${l}`)]
-      : []
-    lines.push(
-      `The pending attempt ${String(latest.attemptNumber)} recorded a snapshot delta. Start from the delta, then widen:`,
-      `- Run exactly: \`git diff --no-ext-diff --no-textconv ${latest.previousCommit} ${latest.snapshotCommit} --\``,
-      ...summaryLines,
-      '- Delta-first is ordering, not narrowing: verify ALL outstanding findings via review-read, the affected callers/contracts, and the acceptance criteria in scope.',
-      '- Rerun any verification the delta invalidated, plus the explicit plan checks for this scope.',
-      '- Expand beyond the delta when changed shared behavior affects callers or contracts outside the span.',
-      '- Do not repeat unchanged inspection or unaffected verification merely because this is a new audit turn. Carry forward previous evidence only where the delta and plan have not invalidated it.',
-      '- This delta is only the last known previously audited span; if either ref is unavailable or the worktree has drifted past the snapshot commit, fall back to the full established scope for this phase.',
-    )
-  } else {
-    lines.push(
-      `- No usable snapshot delta on the latest attempt${latest.fallbackReason ? ` (${latest.fallbackReason})` : ''}: audit the full established scope for this phase.`,
-    )
+  if (!deltaEligible) {
+    return [
+      '',
+      '### Where to start',
+      `- No usable change record since an earlier review${latest.fallbackReason ? ` (${latest.fallbackReason})` : ''}: review the full scope.`,
+    ]
   }
-  return lines
+
+  const summaryLines = latest.diffSummary && latest.diffSummary.trim().length > 0
+    ? ['- Files changed since the last review:', ...latest.diffSummary.trim().split('\n').map(l => `  ${l}`)]
+    : []
+  return [
+    '',
+    '### Where to start',
+    'The last review covered this branch up to a recorded snapshot. Start from what changed since then, then widen:',
+    `- Run exactly: \`git diff --no-ext-diff --no-textconv ${latest.previousCommit} ${latest.snapshotCommit} --\``,
+    ...summaryLines,
+    '- Verify every open finding, then the callers and contracts the change affects.',
+    '- Re-check acceptance criteria and checks the change could have invalidated. Do not repeat inspection the change did not touch.',
+    '- If either commit is unavailable, review the full scope.',
+  ]
 }
 
 export function buildAttemptHistoryBlock(ctx: PromptContext, state: LoopState, role: 'coder' | 'auditor'): string {
-  const history = [...(ctx.getAttemptHistory?.(state, ATTEMPT_HISTORY_LIMIT) ?? [])].sort((a, b) => b.id - a.id)
+  const history = [...ctx.getAttemptHistory(state, ATTEMPT_HISTORY_LIMIT)].sort((a, b) => b.id - a.id)
   if (history.length === 0) return ''
 
   const latest = history[0]
-  const previous = history.slice(1)
-
   const lines: string[] = [
-    '',
-    '---',
-    `## Audit attempt history (scope: ${latest.scope})`,
-    'These records describe past attempts, not current tasks. Historical findings were already routed through the finding channel and do not reopen work — decide what to do from the current outstanding findings only. Attempt history does not guarantee correctness.',
+    '## Review history',
+    'Past reviews, for context only. Decide what to do from the open findings.',
   ]
 
   for (const attempt of history) {
-    const outcome = attempt.outcome ?? 'pending audit'
+    const outcome = attempt.outcome ?? 'pending'
     const afterKeys = (attempt.findingsAfter ?? []).map(findingRecurrenceKey)
-    let line = `- Attempt ${String(attempt.attemptNumber)} (scope ${attempt.scope}, iteration ${String(attempt.iteration)}) — outcome: ${outcome}`
+    let line = `- Review ${String(attempt.attemptNumber)} (iteration ${String(attempt.iteration)}): ${outcome}`
     if (afterKeys.length > 0) line += `; findings after: ${boundedExcerpt(afterKeys.join(', '), 1000)}`
     lines.push(line)
   }
 
-  if (role === 'coder' && latest.coderDecisions && latest.coderDecisions.trim().length > 0) {
-    const notes = latest.coderDecisions.trim()
-    lines.push('', `### Coder decisions from latest attempt ${String(latest.attemptNumber)}`, notes.length > 6000 ? `${notes.slice(0, 6000)}\n[Truncated; retrieve the full attempt with review-read.]` : notes)
-  }
-
-  const excerptLines: string[] = []
-  for (const attempt of previous) {
-    if (!attempt.coderDecisions || attempt.coderDecisions.trim().length === 0) continue
-    excerptLines.push(`- Attempt ${String(attempt.attemptNumber)}: ${boundedExcerpt(attempt.coderDecisions, ATTEMPT_NOTE_EXCERPT_CHARS)}`)
-  }
+  const excerptLines = history.slice(role === 'auditor' ? 1 : 0).flatMap((attempt) => {
+    const decisions = attempt.coderDecisions?.trim()
+    return decisions ? [`- Before review ${String(attempt.attemptNumber)}: ${boundedExcerpt(decisions, ATTEMPT_NOTE_EXCERPT_CHARS)}`] : []
+  })
   if (excerptLines.length > 0) {
-    lines.push('', '### Prior attempted coder decisions (bounded excerpts)', ...excerptLines)
+    lines.push('', '### Earlier lead reports (excerpts)', ...excerptLines)
   }
 
-  if (role === 'auditor') {
-    lines.push(...buildDeltaAuditGuidance(latest))
-  }
+  if (role === 'auditor') lines.push(...buildDeltaReviewGuidance(latest))
 
-  lines.push('', `For full notes and historical findings use review-read with {attempts: true}. For older records use {attempts: true, beforeId: ${history[history.length - 1].id}, limit: 20}.`)
-
+  lines.push('', `Full reports and past findings: review-read with {attempts: true}. Older ones: {attempts: true, beforeId: ${history[history.length - 1].id}, limit: 20}.`)
   return lines.join('\n')
 }
 
-export function buildPlanInitialPrompt(planText: string): string {
-  if (planText.endsWith(CODER_HANDOFF_INSTRUCTION)) return planText
-  return planText + CODER_HANDOFF_INSTRUCTION
+function iterationLabel(state: Pick<LoopState, 'iteration' | 'maxIterations'>): string {
+  return state.maxIterations > 0
+    ? `iteration ${String(state.iteration)}/${String(state.maxIterations)}`
+    : `iteration ${String(state.iteration)}`
 }
 
-export function buildContinuationPrompt(ctx: PromptContext, state: LoopState, notice?: string, outstandingBugs?: ReviewFindingRow[]): string {
-  if (state.totalSections > 0) {
-    return buildSectionContinuationPrompt(ctx, state, notice, outstandingBugs)
-  }
+function buildLeadHandoffBlock(ctx: PromptContext, state: LoopState): string {
+  const checks = ctx.getRequiredChecks(state)
+  const required = checks.length > 0
+    ? `\nRequired checks, taken from the plan:\n${formatRequiredChecks(checks)}\n\nAll of them must appear in \`verification\`. For a search that must find nothing, run it as \`! <command>\`.`
+    : ''
+  return `## Finish with a handoff
+When every acceptance criterion is met and no minion is running, run the required checks with \`${LOOP_CHECK_TOOL_NAME}\` on the final code, then call \`${LOOP_HANDOFF_TOOL_NAME}\` and end your turn.${required}
 
-  let prompt = `[${iterationSystemLine(state)}]`
-
-  prompt += buildLoopNoticeBlock(notice)
-  prompt += buildAttemptHistoryBlock(ctx, state, 'coder')
-  prompt += buildOutstandingFindingsCoderBlock(ctx.getOutstandingFindings(state.loopName))
-  prompt += buildRecurringFindingsCoderBlock(ctx, state, outstandingBugs)
-  prompt += ctx.getAttemptCodeGraphBlock?.(state) ?? ''
-
-  return prompt + CODER_HANDOFF_INSTRUCTION
+\`${LOOP_HANDOFF_TOOL_NAME}\` rejects a \`pass\` that \`${LOOP_CHECK_TOOL_NAME}\` did not record on the current code. List a check that cannot run here as \`not-run\` and give the reason in \`deviations\`.`
 }
 
-function auditChangeScope(state: Pick<LoopState, 'baseCommit'>): string {
+function buildFindingsBlock(findings: ReviewFindingRow[]): string {
+  if (findings.length === 0) return ''
+  return `## Open review findings (${String(findings.length)})
+The review of the whole branch left these open. They block completion.
+- Read all of them first. Fix shared root causes once, then the independent ones.
+- For a behavior bug, have the minion first write a focused test that fails for the reported reason, then the smallest complete fix.
+- Address every finding. If one is wrong, say why in \`deviations\` with the evidence; only the reviewer can remove it.
+
+${formatFindingDetails(findings)}`
+}
+
+function buildRecurringLeadBlock(lines: string[]): string {
+  if (lines.length === 0) return ''
+  return `## Findings that keep coming back
+Earlier fixes for these did not hold. For each one, find out why the last fix failed and reproduce the failure before changing anything. Do not repeat the same fix.
+
+${lines.join('\n')}`
+}
+
+export function buildLeadPrompt(ctx: PromptContext, state: LoopState, notice?: string): string {
+  const planText = ctx.getPlanTextForState(state)
+  const sectioned = state.totalSections > 0
+  const currentSection = sectioned ? ctx.getSectionPlan(state, state.currentSectionIndex) : null
+  const openSection = currentSection && currentSection.status !== 'completed' ? currentSection : null
+  const bugs = ctx.getOutstandingFindings(state.loopName, 'bug')
+  const isFixRound = !openSection && bugs.length > 0
+
+  const title = isFixRound
+    ? 'Loop fix round'
+    : openSection
+      ? `Loop section ${String(state.currentSectionIndex + 1)}/${String(state.totalSections)}`
+      : 'Loop plan'
+
+  return joinBlocks([
+    `[${title} | ${iterationLabel(state)}]`,
+    notice ? `## Loop notice\n${notice}` : '',
+    sectioned ? formatMasterGoalBlock(planText) : `## Plan\n${planText ?? 'Plan not found in plan store.'}`,
+    sectioned ? formatFinishedSectionsBlock(ctx.getCompletedSectionDigest(state)) : '',
+    sectioned ? formatPlanAmendmentsBlock(ctx.getPlanAmendments(state)) : '',
+    openSection ? `## Your section\n${openSection.content}` : '',
+    openSection ? ctx.getSectionCodeGraphBlock(state).trim() : '',
+    bugs.length > 0 ? buildAttemptHistoryBlock(ctx, state, 'coder') : '',
+    buildFindingsBlock(bugs),
+    buildRecurringLeadBlock(recurringFindingLines(ctx, state, bugs)),
+    isFixRound ? ctx.getAttemptCodeGraphBlock(state).trim() : '',
+    buildLeadHandoffBlock(ctx, state),
+  ])
+}
+
+function reviewScope(state: Pick<LoopState, 'baseCommit'>): string {
   if (state.baseCommit) {
-    return `every commit since base commit \`${state.baseCommit}\` (\`git diff ${state.baseCommit}\` covers committed, staged and unstaged tracked changes) plus untracked files`
+    return `every commit since base commit \`${state.baseCommit}\` (\`git diff ${state.baseCommit}\` covers committed, staged and unstaged tracked changes) plus untracked files, which you read in full`
   }
   return "every commit since this branch's merge-base with its base branch, plus all uncommitted and untracked changes"
 }
 
-function sectionAuditScope(ctx: Pick<PromptContext, 'getSectionPlan'>, state: LoopState): string {
-  for (let index = state.currentSectionIndex - 1; index >= 0; index--) {
-    const checkpoint = ctx.getSectionPlan(state, index)?.checkpointCommit
-    if (checkpoint) {
-      const widened = index < state.currentSectionIndex - 1 ? ", which may include earlier sections' work" : ''
-      return `every commit since \`${checkpoint}\` and all uncommitted changes (\`git diff ${checkpoint}\` covers committed, staged and unstaged tracked changes; read untracked files in full)${widened}`
-    }
-  }
-  if (state.currentSectionIndex > 0) {
-    const logRange = state.baseCommit ? ` ${state.baseCommit}..HEAD` : ''
-    return `all uncommitted changes plus any commits made after the most recent \`section <N>:\` checkpoint commit (\`git log --oneline${logRange}\` to find it; read untracked files in full). If no such commit exists, the scope is ${auditChangeScope(state)}, which may include earlier sections' work`
-  }
-  return auditChangeScope(state)
+function formatSectionPlansBlock(sections: SectionPlanRow[]): string {
+  if (sections.length === 0) return ''
+  return `## Section plans, as executed\n${sections.map((section) => `<section index="${section.sectionIndex}" title="${section.title}">\n${section.content}\n</section>`).join('\n\n')}`
 }
 
-export function buildAuditPrompt(ctx: PromptContext, state: LoopState): string {
-  if (state.totalSections > 0) {
-    return buildSectionAuditPrompt(ctx, state)
-  }
+function buildLeadReportBlock(report: string | null): string {
+  if (!report) return ''
+  return `## Report of the last lead session
+Context, not proof. Forge accepted each \`pass\` below only because the command had exited 0 on this exact code; full output is in \`.forge/checks/\`. Do not run those commands again unless you have a concrete reason to doubt them.
 
-  const branchInfo = state.worktreeBranch ? ` (branch: ${state.worktreeBranch})` : ''
-  const planText = ctx.getPlanTextForState(state) ?? 'Plan not found in plan store.'
-  const coderDecisions = ctx.getCoderDecisions(state.loopName)
-
-  const parts: string[] = [
-    `Post-iteration ${String(state.iteration)} code review${branchInfo}.`,
-    '',
-    'Implementation plan:',
-    planText,
-    '',
-    'Use review-read to load the existing findings for this loop. Use review-read {attempts: true, beforeId: <id>, limit: <n>} to page older attempt history.',
-  ]
-
-  if (state.baseCommit) {
-    parts.splice(1, 0, '', `Review scope: ${auditChangeScope(state)}.`)
-  }
-
-  if (coderDecisions) {
-    parts.push('', '---', buildCoderDecisionsAuditorBlock(coderDecisions, false))
-  }
-
-  parts.push(buildAttemptHistoryBlock(ctx, state, 'auditor'))
-
-  parts.push(
-    '',
-    'Review the code changes against the plan phases and verify per-phase acceptance criteria are met.',
-    'Review the code changes in this worktree. Focus on bugs, logic errors, missing error handling, and convention violations.',
-    'If you find bugs in related code that affect the correctness of this task, report them — even if the buggy code was not directly modified.',
-    'For each existing finding, verify whether it has been resolved. Delete resolved findings with review-delete and keep any unresolved finding that still applies.',
-    '',
-    'Plan completeness check:',
-    '- For every plan phase, verify it is fully implemented and its acceptance criteria are met.',
-    '- Verify scope fidelity against the plan\'s objective and decisions: flag unrequested features, speculative abstractions, or silent reversals of documented decisions.',
-    '- If any phase is unimplemented, partially implemented, or its acceptance criteria are not met, you MUST write a `severity: "bug"` finding describing exactly which phase and what is missing. Use `file` = the phase\'s target file when possible, otherwise use a stable pseudo-path such as `PLAN:phase-<N>`. Use `line` = 1 when no specific line applies.',
-    '- When a previously reported "phase incomplete" finding is now resolved, delete it with review-delete.',
-    '- Outstanding `bug` findings block loop termination. The loop cannot complete while any `bug` finding remains.',
-    '',
-    'This is an automated loop — do not direct the agent to "create a plan" or "present for approval." Just report findings directly.',
-  )
-
-  const attemptCodeGraphBlock = ctx.getAttemptCodeGraphBlock?.(state) ?? ''
-  if (attemptCodeGraphBlock) {
-    parts.push(attemptCodeGraphBlock)
-  }
-
-  const recurringBlock = buildRecurringFindingsAuditorBlock(ctx, state)
-  if (recurringBlock) {
-    parts.push('', recurringBlock)
-  }
-
-  return parts.join('\n') + auditorHandoffInstruction(false)
+${report}`
 }
 
-export function buildSectionInitialPrompt(ctx: PromptContext, state: LoopState): string {
-  const idx = state.currentSectionIndex
-  const total = state.totalSections
-  const section = ctx.getSectionPlan(state, idx)
-  if (!section) return ''
+function buildRecurringReviewBlock(lines: string[]): string {
+  if (lines.length === 0) return ''
+  return `## Findings that keep coming back
+Re-evaluate each one under the "Recurring findings" rules of your instructions.
 
-  return buildSectionInitialPromptText({
-    currentSectionIndex: idx,
-    totalSections: total,
-    iteration: state.iteration,
-    maxIterations: state.maxIterations,
-    sectionContent: section.content,
-    completedSectionDigest: ctx.getCompletedSectionDigest(state),
-    codeGraphBlock: ctx.getSectionCodeGraphBlock?.(state) ?? '',
-    attemptHistoryBlock: buildAttemptHistoryBlock(ctx, state, 'coder'),
-    masterGoalBlock: formatMasterGoalBlock(ctx.getPlanTextForState(state)),
-  })
+${lines.join('\n')}`
 }
 
-export function buildSectionInitialPromptText(input: {
-  currentSectionIndex: number
-  totalSections: number
-  iteration: number
-  maxIterations: number
-  sectionContent: string
-  completedSectionDigest?: SectionDigestEntry[]
-  codeGraphBlock?: string
-  attemptHistoryBlock?: string
-  masterGoalBlock?: string
-}): string {
-  const idx = input.currentSectionIndex
-  const digest = input.completedSectionDigest ?? []
-  let header = `[Loop section ${idx + 1}/${input.totalSections} -- iteration ${input.iteration}/${input.maxIterations}]`
+export function buildReviewPrompt(ctx: PromptContext, state: LoopState): string {
+  const planText = ctx.getPlanTextForState(state)
+  const sectioned = state.totalSections > 0
+  const findings = ctx.getOutstandingFindings(state.loopName)
+  const bugs = findings.filter((finding) => finding.severity === 'bug')
+  const isFirstReview = !ctx.getAttemptHistory(state, ATTEMPT_HISTORY_LIMIT).some((attempt) => attempt.outcome !== null)
+  const branch = state.worktreeBranch ? ` (branch: ${state.worktreeBranch})` : ''
 
-  if (input.masterGoalBlock) {
-    header += input.masterGoalBlock
-  }
+  const planBlocks = sectioned
+    ? [
+        formatMasterGoalBlock(planText),
+        isFirstReview
+          ? formatSectionPlansBlock(ctx.getSectionPlans(state))
+          : 'Read a section plan with `section-read` and its `section_index` when the changes touch its acceptance criteria.',
+        formatFinishedSectionsBlock(ctx.getCompletedSectionDigest(state)),
+        formatPlanAmendmentsBlock(ctx.getPlanAmendments(state)),
+      ]
+    : [`## Plan\n${planText ?? 'Plan not found in plan store.'}`]
 
-  if (digest.length > 0) {
-    header += `\n\n### Prior Sections' Summaries\n${formatSectionsSummary(digest)}`
-  }
+  return joinBlocks([
+    `[Loop review of the whole branch | ${iterationLabel(state)}]${branch}`,
+    `Review scope: ${reviewScope(state)}.`,
+    ...planBlocks,
+    buildLeadReportBlock(ctx.getCoderDecisions(state.loopName)),
+    buildAttemptHistoryBlock(ctx, state, 'auditor'),
+    ctx.getAttemptCodeGraphBlock(state).trim(),
+    findings.length > 0
+      ? `## Open findings\n${String(findings.length)} from an earlier review (${String(bugs.length)} blocking). Load them with \`review-read\`, verify each against the current code, delete the resolved ones with \`review-delete\` and leave the rest open.`
+      : '',
+    buildRecurringReviewBlock(recurringFindingLines(ctx, state, bugs)),
+    `## What to decide
+- Is every acceptance criterion met in the code as it stands now?
+- Does the branch meet the objective and every decision in the plan, with nothing dropped between sections and nothing added that was not asked for?
+- Do the sections work together: shared contracts, callers, tests, duplicated helpers, code left unused?
+- Is every follow-up and plan amendment above resolved, or clearly outside the objective?
 
-  header += `\n\n## Section plan\n${input.sectionContent}`
+Write a \`severity: "bug"\` finding for each defect or unmet criterion. When no line applies, use the main file of that work and line 1. Bug findings send the branch back to a lead; no bug findings completes the loop. Warnings never block.
 
-  if (input.codeGraphBlock) {
-    header += input.codeGraphBlock
-  }
-
-  if (input.attemptHistoryBlock) {
-    header += input.attemptHistoryBlock
-  }
-
-  return header + CODER_HANDOFF_INSTRUCTION
-}
-
-export function buildSectionAuditPrompt(ctx: PromptContext, state: LoopState): string {
-  const idx = state.currentSectionIndex
-  const total = state.totalSections
-  const section = ctx.getSectionPlan(state, idx)
-  if (!section) return ''
-
-  const digest = ctx.getCompletedSectionDigest(state)
-  let header = `[Loop section audit ${idx + 1}/${total}]`
-
-  header += formatMasterGoalBlock(ctx.getPlanTextForState(state))
-
-  if (digest.length > 0) {
-    header += `\n\n### Prior Sections' Summaries\n${formatSectionsSummary(digest)}`
-  }
-
-  header += formatPlanAmendmentsBlock(ctx.getPlanAmendments?.(state) ?? [])
-
-  header += `\n\n## Section under audit\n${section.content}`
-
-  header += buildCoderDecisionsAuditorBlock(ctx.getCoderDecisions(state.loopName))
-  header += buildAttemptHistoryBlock(ctx, state, 'auditor')
-  header += ctx.getAttemptCodeGraphBlock?.(state) ?? ''
-
-  const sectionPlans = ctx.getSectionPlans(state)
-  const isLastOpen = sectionPlans.length > 0
-    ? isLastOpenSectionIndex(sectionPlans, idx)
-    : idx + 1 >= total
-  const hasNextSection = !isLastOpen && idx + 1 < total
-  const proactiveCheck = hasNextSection
-    ? `call \`section-read\` with \`section_index: ${idx + 1}\` and verify its plan against the current worktree`
-    : 'this is the last section, so skip the proactive next-section check'
-
-  header += `\n\n---\nAudit instructions:\n- Review scope: this section's work is ${sectionAuditScope(ctx, state)}. Earlier sections are already committed and audited — read them as context only.\n- This full scope is the acceptance scope on every section audit. On repeat audits, use the delta-first ordering from the attempt history to prioritize what to verify first within that scope; the delta orders the review, it does not replace the full scope.\n- Use review-read to see findings for this section. Use review-read {attempts: true, beforeId: <id>, limit: <n>} to page older attempt history.\n- Delete resolved findings.\n- Write severity: bug findings for unmet acceptance criteria or failed verification (defaults to current section_index).\n- Check scope fidelity in both directions: flag missing acceptance criteria and flag unrequested scope additions or unauthorized reversals of \`## Decisions\`.\n- This section is clean only when this section, every section it depends on (directly or through other sections), and the cross-section findings are free of outstanding bugs; when this is the last open section, every outstanding bug finding blocks. \`review-read\` returns exactly that scope: verify each finding, delete the resolved ones, and keep the unresolved ones open. Findings attributed to other sections this section does not depend on do not block this audit unless it is the last open section.\n- When the section is clear: run the proactive next-section check from your Adaptive plan adjustment rules — ${proactiveCheck}.\n- \`plan-adjust\` (section audits only) amends the executable section instructions: revise the section under audit with \`currentSection\` and/or replace the pending suffix with \`sections\`. The stored master plan row is unchanged, so its objective and top-level Verification stay authoritative — confirm both with \`plan-read\` before adjusting. Section instructions and acceptance criteria may be revised, but auditor policy forbids weakening them merely to obtain a clean audit; the tool does not enforce this semantically. If a \`currentSection\` revision requires code, write severity: bug findings in this same audit. Before passing \`sections\`, call \`section-read\` with \`pending_suffix: true\` — \`sections\` replaces the entire pending suffix and omissions delete milestones, so include every later milestone you intend to retain, copying its \`id\` and \`after\` so its identity and dependencies survive renumbering unless the dependency itself changes. \`after\` may name only completed sections, the current section, or earlier entries in the replacement list, and the current section's dependencies cannot change. A rationale is required. Prefer \`patchSections\` with pending section ids for in-place updates that cannot remove other pending sections; with \`sections\`, pass \`confirmRemoveIds\` naming every pending section id you intentionally omit. Prefer the existing plan when it remains viable.`
-
-  if (isLastOpen) {
-    header += `\n\n### Final-section goal reconciliation\nBecause this is the last open section, before calling \`${LOOP_HANDOFF_TOOL_NAME}\` with a clean \`summary\`, reconcile the cumulative branch (${auditChangeScope(state)}) against the master goal:\n- Confirm every requirement in \`# Objective\` and every decision in \`## Decisions\` (from \`## Master Goal & Context\` or \`plan-read\`) is satisfied in the cumulative code — nothing was quietly dropped across sections or amendments.\n- Confirm no unrequested scope additions, speculative abstractions, or unauthorized reversals of \`## Decisions\` remain outside the plan's goal.\n- Review every \`Follow-ups\` item from \`### Prior Sections' Summaries\` and every recorded \`## Plan Amendments\` entry: verify each required deferred item was completed in a later section or explicitly remains out of scope per the objective; write a \`severity: "bug"\` finding (\`crossSection: true\`) for any unresolved required item or goal gap.\n- Confirm the master plan's top-level verification checks pass on the final cumulative tree.`
-  }
-
-  const recurringBlock = buildRecurringFindingsAuditorBlock(ctx, state)
-  if (recurringBlock) {
-    header += `\n\n${recurringBlock}`
-  }
-
-  return header + AUDITOR_HANDOFF_INSTRUCTION
-}
-
-export function buildSectionContinuationPrompt(ctx: PromptContext, state: LoopState, notice?: string, outstandingBugs?: ReviewFindingRow[]): string {
-  const idx = state.currentSectionIndex
-  const total = state.totalSections
-  const iter = state.iteration
-  const maxIter = state.maxIterations
-  const section = ctx.getSectionPlan(state, idx)
-  if (!section) return ''
-
-  const digest = ctx.getCompletedSectionDigest(state)
-  let header = `[Loop section ${idx + 1}/${total} -- iteration ${iter}/${maxIter} (continuation)]`
-
-  header += formatMasterGoalBlock(ctx.getPlanTextForState(state))
-
-  if (digest.length > 0) {
-    header += `\n\n### Prior Sections' Summaries\n${formatSectionsSummary(digest)}`
-  }
-
-  header += `\n\n## Section plan\n${section.content}`
-
-  header += ctx.getSectionCodeGraphBlock?.(state) ?? ''
-  header += buildLoopNoticeBlock(notice)
-  header += buildAttemptHistoryBlock(ctx, state, 'coder')
-  const blockingBugs = outstandingBugs ? blockingBugFindings(outstandingBugs, state, ctx.getSectionScope(state)) : ctx.getBlockingBugFindings(state)
-  header += buildOutstandingFindingsCoderBlock(blockingBugs)
-  header += buildRecurringFindingsCoderBlock(ctx, state, blockingBugs)
-  header += ctx.getAttemptCodeGraphBlock?.(state) ?? ''
-
-  return header + CODER_HANDOFF_INSTRUCTION
-}
-
-function iterationSystemLine(state: Pick<LoopState, 'iteration' | 'maxIterations'>): string {
-  if (state.maxIterations > 0) return `Loop iteration ${String(state.iteration)} / ${String(state.maxIterations)}`
-  return `Loop iteration ${String(state.iteration)} | No max iterations set - loop runs until auditor all-clear or cancelled`
-}
-
-export function buildCoderFollowUpPrompt(ctx: PromptContext, state: LoopState, outstandingBugs?: ReviewFindingRow[], notice?: string): string {
-  const header = state.totalSections > 0
-    ? `[Loop section ${String(state.currentSectionIndex + 1)}/${String(state.totalSections)} -- iteration ${String(state.iteration)}/${String(state.maxIterations)} (follow-up)]`
-    : `[${iterationSystemLine(state)} (follow-up)]`
-
-  const findings = state.totalSections > 0
-    ? (outstandingBugs ? blockingBugFindings(outstandingBugs, state, ctx.getSectionScope(state)) : ctx.getBlockingBugFindings(state))
-    : ctx.getOutstandingFindings(state.loopName)
-
-  const intro = findings.length > 0
-    ? 'The audit of your previous changes left the findings below open. Your earlier context still applies; re-read any file you change.'
-    : 'The audit of your previous changes left no open findings. Your earlier context still applies; re-read any file you change.'
-
-  let prompt = `${header}${buildLoopNoticeBlock(notice)}\n\n${intro}`
-  if (state.totalSections > 0) {
-    const sectionAmendments = (ctx.getPlanAmendments?.(state) ?? []).filter(a => a.appliedAtSection === state.currentSectionIndex && didAmendmentEditSection(a, state.currentSectionIndex))
-    const latestAmendment = sectionAmendments.at(-1)
-    const latestAttempt = [...(ctx.getAttemptHistory?.(state, 1) ?? [])].sort((a, b) => b.id - a.id)[0]
-    if (latestAmendment && (!latestAttempt || latestAmendment.createdAt >= latestAttempt.createdAt)) {
-      const section = ctx.getSectionPlan(state, state.currentSectionIndex)
-      if (section) {
-        prompt += `\n\n---\n## Updated Section Plan (amended during audit)\nAmendment rationale: ${latestAmendment.rationale}\n\n${section.content}`
-      }
-    }
-  }
-  prompt += buildOutstandingFindingsCoderBlock(findings)
-  prompt += buildRecurringFindingsCoderBlock(ctx, state, state.totalSections > 0 ? findings : outstandingBugs)
-  prompt += ctx.getAttemptCodeGraphBlock?.(state) ?? ''
-
-  return prompt + CODER_HANDOFF_INSTRUCTION
-}
-
-export function buildAuditFollowUpPrompt(ctx: PromptContext, state: LoopState): string {
-  const header = state.totalSections > 0
-    ? `[Loop section audit ${String(state.currentSectionIndex + 1)}/${String(state.totalSections)} (follow-up)]`
-    : `[Loop audit iteration ${String(state.iteration)}${state.maxIterations > 0 ? ` / ${String(state.maxIterations)}` : ''} (follow-up)]`
-
-  let prompt = `${header}\n\nThe coder has finished the next attempt for this scope. Your earlier file reads and command results may be stale.`
-
-  prompt += buildCoderDecisionsAuditorBlock(ctx.getCoderDecisions(state.loopName))
-  prompt += buildAttemptHistoryBlock(ctx, state, 'auditor')
-  prompt += ctx.getAttemptCodeGraphBlock?.(state) ?? ''
-
-  prompt += `\n\n---\nAudit instructions:\n- Re-read the files that changed since your last turn (\`git status\` and \`git diff\` show what the coder touched).\n- Use review-read to load the findings in scope, verify every outstanding one against the current code, delete the resolved ones with review-delete, and keep the unresolved ones open.\n- Write severity: bug findings for unmet acceptance criteria or failed verification.\n- Verify with concrete source or contract evidence and the finding's own narrow verification rather than re-running unrelated work.`
-
-  return prompt + (state.totalSections > 0 ? AUDITOR_HANDOFF_INSTRUCTION : auditorHandoffInstruction(false))
+## Finish with a handoff
+When every finding is stored, call \`${LOOP_HANDOFF_TOOL_NAME}\` with only optional \`notes\`, then end your turn.`,
+  ])
 }
 
 export interface PostActionPromptOptions {
@@ -522,50 +320,24 @@ export interface PostActionPromptOptions {
 export function buildPostActionPrompt(ctx: PromptContext, state: LoopState, opts: PostActionPromptOptions): string {
   const planText = ctx.getPlanTextForState(state) ?? 'Plan not found in plan store.'
   const branch = state.worktreeBranch ?? '(unknown)'
-  const digest = ctx.getCompletedSectionDigest(state)
   const warnings = ctx.getOutstandingFindings(state.loopName, 'warning')
 
-  const parts: string[] = [
+  return joinBlocks([
     '[Post-implementation action]',
-    '',
-    '## Master Plan',
-    planText + formatPlanAmendmentsBlock(ctx.getPlanAmendments?.(state) ?? []),
-  ]
-
-  if (digest.length > 0) {
-    parts.push('', `### Completed Sections' Summaries\n${formatSectionsSummary(digest)}`)
-  }
-
-  if (warnings.length > 0) {
-    parts.push('', `## Open Audit Warnings (${String(warnings.length)})\n${formatFindingDetails(warnings, { includeScope: true })}`)
-  }
-
-  parts.push(
-    '',
-    'This is an isolated worktree. The plan\'s implementation is complete (changes may be uncommitted in the working tree)',
-    `on branch \`${branch}\`. Review the full worktree state including uncommitted changes (` + '`git status` + `git diff`' + ').',
-  )
-
-  if (opts.skill) {
-    parts.push(
-      '',
-      `Load the \`${opts.skill}\` skill with the Skill tool and execute its full workflow against this worktree's changes. No user is available: if the skill has an unattended or non-interactive mode, use it and follow it completely, including the fixes and validation it prescribes.`,
-    )
-  }
-
-  if (opts.prompt) {
-    parts.push('', opts.prompt)
-  }
-
-  parts.push(
-    '',
-    'This runs unattended — do NOT use the question tool. Auto-defer any finding that would require clarification and report it.',
-    ...(opts.skill ? [] : ['Apply only safe, scoped fixes; then run the project\'s tests/lint/typecheck.']),
-    '',
+    `## Master Plan\n${planText}`,
+    formatPlanAmendmentsBlock(ctx.getPlanAmendments(state)),
+    formatFinishedSectionsBlock(ctx.getCompletedSectionDigest(state)),
+    warnings.length > 0 ? `## Open Audit Warnings (${String(warnings.length)})\n${formatFindingDetails(warnings, { includeScope: true })}` : '',
+    'This is an isolated worktree. The plan\'s implementation is complete (changes may be uncommitted in the working tree)\n'
+      + `on branch \`${branch}\`. Review the full worktree state including uncommitted changes (\`git status\` + \`git diff\`).`,
+    opts.skill
+      ? `Load the \`${opts.skill}\` skill with the Skill tool and execute its full workflow against this worktree's changes. No user is available: if the skill has an unattended or non-interactive mode, use it and follow it completely, including the fixes and validation it prescribes.`
+      : '',
+    opts.prompt ?? '',
+    'This runs unattended — do NOT use the question tool. Auto-defer any finding that would require clarification and report it.'
+      + (opts.skill ? '' : '\nApply only safe, scoped fixes; then run the project\'s tests/lint/typecheck.'),
     POST_ACTION_HANDOFF_RULE,
-  )
-
-  return parts.join('\n')
+  ])
 }
 
 const POST_ACTION_HANDOFF_RULE = `Do not end your turn while any step is still pending (subagents still running, results not yet merged, records not yet saved). When every step is finished and persisted, call \`${LOOP_COMPLETE_TOOL_NAME}\` with \`outcome\`, one \`steps\` entry per workflow step (name, status done/skipped/failed, and optional detail), \`followUps\`, and optional \`notes\`, then end your turn. The worktree is removed afterwards.`

@@ -1,12 +1,11 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
-import { mkdirSync, readFileSync, rmSync, existsSync } from 'fs'
+import { mkdirSync, readFileSync, rmSync, existsSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { createForgeAgentConfig, createForgeCore, type ForgeCore } from '../../src/host/forge-core'
 import type { HostConfig } from '../../src/config'
 import type { ForgeTuiEvent } from '../../src/host/forge-rpc'
 import {
   closeDatabase,
-  createLoopSessionUsageRepo,
   createLoopsRepo,
   createPlansRepo,
   createSessionAutoApproveRepo,
@@ -17,6 +16,7 @@ import {
 } from '../../src/storage'
 import type { LoopRow } from '../../src/storage/repos/loops-repo'
 import type { SessionSandboxDesiredState } from '../../src/storage'
+import { LOOP_COMPACTION_CONTEXT } from '../../src/hooks/session'
 import type { Session } from '../../src/client/port'
 import { ForgeClientError } from '../../src/client/port'
 import type { AutoApproveDenyRule, PluginConfig } from '../../src/types'
@@ -881,6 +881,48 @@ describe('createForgeCore', () => {
     }
   })
 
+  test('tui cancelLoop cancels an exact loop without removing its worktree and reports retries', async () => {
+    const worktreeDir = join(testDir, 'cancel-worktree')
+    mkdirSync(worktreeDir, { recursive: true })
+    const marker = join(worktreeDir, 'keep.txt')
+    writeFileSync(marker, 'keep')
+    const built = await buildCore({ sandbox: { enabled: false }, loop: { cleanupWorktree: true } })
+
+    const db = initializeDatabase(join(testDir, 'memory'))
+    try {
+      createLoopsRepo(db).insert({
+        ...runningLoopRow(built.projectId, 'ses_loop_1'),
+        loopName: 'cancel-rpc-loop',
+        worktree: true,
+        worktreeDir,
+      }, { lastAuditResult: null })
+    } finally {
+      closeDatabase(db)
+    }
+
+    await expect(built.core.tui.cancelLoop({ loopName: 'cancel-rpc' }))
+      .resolves.toEqual({ error: 'No loop named "cancel-rpc".' })
+    await expect(built.core.tui.cancelLoop({ loopName: 'cancel-rpc-loop' })).resolves.toEqual({
+      loopName: 'cancel-rpc-loop',
+      status: 'cancelled',
+      changed: true,
+    })
+    expect(existsSync(marker)).toBe(true)
+
+    const verifyDb = initializeDatabase(join(testDir, 'memory'))
+    try {
+      expect(createLoopsRepo(verifyDb).get(built.projectId, 'cancel-rpc-loop')!.status).toBe('cancelled')
+    } finally {
+      closeDatabase(verifyDb)
+    }
+
+    await expect(built.core.tui.cancelLoop({ loopName: 'cancel-rpc-loop' })).resolves.toEqual({
+      loopName: 'cancel-rpc-loop',
+      status: 'cancelled',
+      changed: false,
+    })
+  })
+
   test('emits one coalesced loopsChanged when a review finding is written inside a loop', async () => {
     const events: ForgeTuiEvent[] = []
     const built = await buildCore({ sandbox: { enabled: false } }, undefined, { publishTuiEvent: (event) => events.push(event) })
@@ -896,53 +938,6 @@ describe('createForgeCore', () => {
     expect(events.filter((event) => event.type === 'loopsChanged')).toEqual([
       { type: 'loopsChanged', projectId: built.projectId },
     ])
-  })
-
-  test('emits one coalesced loopsChanged when standby usage is captured on restart', async () => {
-    const events: ForgeTuiEvent[] = []
-    const built = await buildCore({ sandbox: { enabled: false } }, {
-      session: {
-        create: async () => { throw new Error('session creation refused') },
-        messages: async () => ([{
-          info: {
-            role: 'assistant',
-            cost: 0.25,
-            tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
-            model: 'prov/model',
-          },
-          parts: [],
-        }]),
-      },
-    }, { publishTuiEvent: (event) => events.push(event) })
-
-    const db = initializeDatabase(join(testDir, 'memory'))
-    try {
-      createLoopsRepo(db).insert({
-        ...runningLoopRow(built.projectId, 'ses_host_1'),
-        status: 'cancelled',
-        completedAt: Date.now(),
-        standbySessionId: 'ses_standby',
-      }, { lastAuditResult: null })
-    } finally {
-      closeDatabase(db)
-    }
-
-    const restarted = await built.core.tui.restartLoop({ loopName: 'core-loop' })
-    expect('error' in restarted).toBe(true)
-
-    await settleTuiEvents()
-    expect(events.filter((event) => event.type === 'loopsChanged')).toEqual([
-      { type: 'loopsChanged', projectId: built.projectId },
-    ])
-
-    const verifyDb = initializeDatabase(join(testDir, 'memory'))
-    try {
-      const rows = createLoopSessionUsageRepo(verifyDb).listSessionUsage(built.projectId, 'core-loop')
-      expect(rows).toHaveLength(1)
-      expect(rows[0]).toMatchObject({ sessionId: 'ses_standby', cost: 0.25, model: 'prov/model' })
-    } finally {
-      closeDatabase(verifyDb)
-    }
   })
 
   test('emits one coalesced plansChanged when a session plan is written', async () => {
@@ -1123,8 +1118,90 @@ describe('createForgeCore', () => {
         resources: { memory: '2g', cpus: '4', dockerDisk: '16g', cacheDisk: '16g' },
         allowLan: true,
       },
-      agents: { execution: 'code-loop', auditor: 'auditor-loop', postAction: 'code-loop' },
+      agents: { execution: 'lead-loop', auditor: 'auditor-loop', postAction: 'code-loop' },
     })
+  })
+
+  test('loopMinionModel reports the active loop execution model and variant', async () => {
+    const built = await buildCore({ executionModel: 'prov/config', executionVariant: 'low' })
+    const db = initializeDatabase(join(testDir, 'memory'))
+    try {
+      createLoopsRepo(db).insert({
+        ...runningLoopRow(built.projectId, 'ses_host_1'),
+        executionModel: 'prov/loop',
+        executionVariant: 'high',
+      }, { lastAuditResult: null })
+    } finally {
+      closeDatabase(db)
+    }
+
+    await expect(built.core.loopMinionModel('ses_host_1')).resolves.toBe('prov/loop#high')
+  })
+
+  test('loopMinionModel at index 0 keeps the primary model including an embedded variant', async () => {
+    const built = await buildCore({ executionModel: 'prov/config', executionVariant: 'low' })
+    const db = initializeDatabase(join(testDir, 'memory'))
+    try {
+      createLoopsRepo(db).insert({
+        ...runningLoopRow(built.projectId, 'ses_host_1'),
+        executionModel: 'prov/loop#low',
+        executionVariant: 'high',
+        executionFallbackModels: ['prov/fb'],
+        executionFallbackIndex: 0,
+      }, { lastAuditResult: null })
+    } finally {
+      closeDatabase(db)
+    }
+
+    await expect(built.core.loopMinionModel('ses_host_1')).resolves.toBe('prov/loop#low')
+  })
+
+  test('loopMinionModel uses the fallback entry at executionFallbackIndex', async () => {
+    const built = await buildCore({ executionModel: 'prov/config' })
+    const db = initializeDatabase(join(testDir, 'memory'))
+    try {
+      const repo = createLoopsRepo(db)
+      repo.insert({
+        ...runningLoopRow(built.projectId, 'ses_host_1'),
+        executionModel: 'prov/loop',
+        executionVariant: 'high',
+        executionFallbackModels: ['prov/fb', { model: 'prov/fb2', variant: 'max' }],
+        executionFallbackIndex: 0,
+      }, { lastAuditResult: null })
+      repo.advanceExecutionFallbackIndex(built.projectId, 'core-loop', 0, 1)
+    } finally {
+      closeDatabase(db)
+    }
+
+    await expect(built.core.loopMinionModel('ses_host_1')).resolves.toBe('prov/fb')
+
+    const db2 = initializeDatabase(join(testDir, 'memory'))
+    try {
+      createLoopsRepo(db2).advanceExecutionFallbackIndex(built.projectId, 'core-loop', 1, 2)
+    } finally {
+      closeDatabase(db2)
+    }
+
+    await expect(built.core.loopMinionModel('ses_host_1')).resolves.toBe('prov/fb2#max')
+  })
+
+  test('compacting adds loop continuation guidance for a coding lead session', async () => {
+    const built = await buildCore()
+    seedRunningLoop(built.projectId, 'ses_host_1')
+    const output = { context: [] as string[] }
+
+    await built.core.compacting({ sessionID: 'ses_host_1' }, output)
+
+    expect(output.context).toEqual([LOOP_COMPACTION_CONTEXT])
+  })
+
+  test('compacting adds no loop continuation guidance for a non-loop session', async () => {
+    const built = await buildCore()
+    const output = { context: [] as string[] }
+
+    await built.core.compacting({ sessionID: 'ses_host_1' }, output)
+
+    expect(output.context).toEqual([])
   })
 
   test('loopDefaults reports resolved loop agents and configured models', async () => {
@@ -1163,7 +1240,7 @@ describe('createForgeCore', () => {
         resources: { memory: '8g', cpus: '4', dockerDisk: '16g', cacheDisk: '16g' },
         allowLan: false,
       },
-      agents: { execution: 'code-loop', auditor: 'auditor-loop', postAction: 'code-loop' },
+      agents: { execution: 'lead-loop', auditor: 'auditor-loop', postAction: 'code-loop' },
     })
   })
 })

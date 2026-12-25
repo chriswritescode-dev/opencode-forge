@@ -474,7 +474,7 @@ Shell output truncation is handled by opencode's native shell tool: when output 
 
 ## Tool-Output Access
 
-opencode spills large tool outputs to its truncation directory (`<opencode-data>/tool-output`, e.g. `~/.local/share/opencode/tool-output`) and references the saved file by absolute host path. Forge makes those overflow files readable from loop and audit sessions in two complementary ways:
+opencode spills large tool outputs to its truncation directory (`<opencode-data>/tool-output`, e.g. `~/.local/share/opencode/tool-output`) and references the saved file by absolute host path. Forge makes those overflow files readable from loop and review sessions in two complementary ways:
 
 - **Sandbox tools** (`bash`, `glob`, `grep`): the directory is bind-mounted **read-only at the identical sandbox path**, so the same absolute path opencode reports resolves inside the sandbox. The mount is added automatically when the directory exists; it is skipped when missing or already covered by the workspace mount.
 - **Host file tools** (`read`): the same mount is what the [file-tool boundary](#file-tool-boundary) checks, so `read` of an overflow file succeeds, and loop permission rulesets never ask about external directories.
@@ -485,13 +485,13 @@ The skill directories opencode actually loaded are bind-mounted **read-only** at
 
 ## File-Tool Boundary
 
-In a sandboxed session (a sandbox loop, its subagents and auditor, or a host session whose sandbox preference is on), the sandbox mounts are the boundary for every tool, including the file tools that run on the host. Before `read`, `write`, `edit`, or `patch` runs, Forge resolves each target path (relative paths against the workspace, `~` against the home directory, symlinks followed to their real location) and:
+In a sandboxed session (a sandbox loop's lead, minions, and reviewer, or a host session whose sandbox preference is on), the sandbox mounts are the boundary for every tool, including the file tools that run on the host. Before `read`, `write`, `edit`, or `patch` runs, Forge resolves each target path (relative paths against the workspace, `~` against the home directory, symlinks followed to their real location) and:
 
 - refuses it when it lies outside every sandbox mount, so a symlink in the worktree pointing at `~/.ssh` is refused like the direct path;
 - refuses `write`, `edit`, and `patch` when the path lies in a read-only mount;
 - fails closed, like the shell, when the session's sandbox cannot be resolved or restored.
 
-Because the mounts are the boundary, loop and audit permission rulesets contain no `external_directory` rules: external directories fall under the blanket allow, so an unattended loop never waits on an approval. A loop with the sandbox disabled (`sandbox.enabled: false`) has no boundary and full host file access.
+Because the mounts are the boundary, loop and review permission rulesets contain no `external_directory` rules: external directories fall under the blanket allow, so an unattended loop never waits on an approval. A loop with the sandbox disabled (`sandbox.enabled: false`) has no boundary and full host file access.
 
 ## External Directory Access
 

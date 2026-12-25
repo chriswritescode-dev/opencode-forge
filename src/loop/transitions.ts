@@ -2,17 +2,11 @@ import type { LoopState } from './state'
 import type { TerminationReason } from './termination'
 
 export type Transition =
-  | { kind: 'continue' }
   | { kind: 'rotate' }
-  | { kind: 'advance-section' }
-  | { kind: 'rewind-section' }
   | { kind: 'terminate'; reason: TerminationReason }
   | { kind: 'noop' }
 
 export type TransitionEvent =
-  | { type: 'coder-handoff' }
-  | { type: 'section-clean'; isLastOpenSection: boolean }
-  | { type: 'section-dirty' }
   | { type: 'audit-clear' }
   | { type: 'audit-dirty' }
   | { type: 'iteration-cap' }
@@ -40,8 +34,6 @@ export function nextTransition(state: LoopState, event: TransitionEvent): Transi
 
 function handleCodingEvent(event: TransitionEvent): Transition {
   switch (event.type) {
-    case 'coder-handoff':
-      return { kind: 'rotate' }
     case 'missing-worktree-dir':
       return { kind: 'terminate', reason: { kind: 'missing_worktree_dir' } }
     case 'session-creation-failed':
@@ -65,17 +57,10 @@ function handleCodingEvent(event: TransitionEvent): Transition {
 
 function handleAuditingEvent(event: TransitionEvent): Transition {
   switch (event.type) {
-    case 'section-clean':
-      if (event.isLastOpenSection) {
-        return { kind: 'terminate', reason: { kind: 'completed' } }
-      }
-      return { kind: 'advance-section' }
-    case 'section-dirty':
-      return { kind: 'rotate' }
     case 'audit-clear':
       return { kind: 'terminate', reason: { kind: 'completed' } }
     case 'audit-dirty':
-      return { kind: 'continue' }
+      return { kind: 'rotate' }
     case 'iteration-cap':
       return { kind: 'terminate', reason: { kind: 'max_iterations' } }
     case 'user-abort':

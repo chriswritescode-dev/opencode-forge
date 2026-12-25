@@ -1,10 +1,24 @@
 import { z } from 'zod'
 
+export interface ShellRunInput {
+  command: string
+  cwd: string
+  timeoutMs: number
+}
+
+export interface ShellRunResult {
+  exitCode: number
+  output: string
+}
+
+export type ShellRunner = (input: ShellRunInput) => Promise<ShellRunResult>
+
 export interface ToolCallContext {
   sessionID: string
   messageID: string
   agent: string
   signal: AbortSignal
+  runShell: ShellRunner
 }
 
 export interface ToolDefinition<Args extends Record<string, z.ZodType> = Record<string, z.ZodType>> {

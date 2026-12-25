@@ -3,30 +3,27 @@
 stateDiagram-v2
     direction TB
     [*] --> Coding: loop triggered
-    Coding --> Auditing: loop-handoff
-    Auditing --> Coding: loop-handoff, findings remain, retry section
-    Auditing --> Coding: loop-handoff, clean, next section
-    Auditing --> PostAction: loop-handoff, clean, no section left, post-action configured
-    Auditing --> [*]: loop-handoff, clean, no section left
+    Coding --> Coding: loop-handoff, section committed, fresh lead on the next section
+    Coding --> Auditing: loop-handoff, no section left or fix round done
+    Auditing --> Coding: loop-handoff, bug findings open, fresh lead fixes them
+    Auditing --> PostAction: loop-handoff, no bug finding open, post-action configured
+    Auditing --> [*]: loop-handoff, no bug finding open
     PostAction --> [*]: loop-complete
-    Coding --> [*]: 3 turns without loop-handoff (handoff_missing) / max iterations / 3 consecutive errors / stall timeout / cancellation
-    Auditing --> [*]: 3 turns without loop-handoff (handoff_missing)
+    Coding --> [*]: 3 turns without loop-handoff (handoff_missing) / max iterations / stall timeout / cancellation
+    Auditing --> [*]: 3 turns without loop-handoff (handoff_missing) / stall timeout / cancellation
     PostAction --> [*]: 3 turns without loop-complete (completed)
     note right of Coding
         Loops start by creating a git worktree, an
-        optional msb sandbox, and a code session.
+        optional msb sandbox, and a lead session.
         Plan loops decompose the plan into up to
         24 sections once at start.
+        The lead reads and reviews; up to 6 minions
+        at a time edit files and run loop-check.
     end note
     note right of Auditing
-        A section advances only when no bug finding is
-        outstanding for it, any earlier section, or
-        across sections; when no section is still open,
-        a clean audit finishes the loop.
-        Same-section retries reuse the previous coder
-        and audit sessions; a new section, a recurring
-        finding, or an unavailable session starts
-        fresh ones.
+        One fresh read-only review of the whole branch.
+        Bug findings block completion;
+        warnings never do.
     end note
     note left of PostAction
         Only when loop.postAction.enabled

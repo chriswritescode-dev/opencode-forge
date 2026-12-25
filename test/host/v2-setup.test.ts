@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest'
-import { mkdtempSync, rmSync } from 'fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { FORGE_EVENT_TYPES, V2_EVENT_TYPES } from '../../src/host/v2-events'
@@ -204,6 +204,24 @@ describe('V2 server setup', () => {
         'session.compaction',
       ]),
     )
+  })
+
+  test('does not register a model transform outside a forge worktree', async () => {
+    const fake = createFakeV2Context()
+
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    expect(fake.calls.filter((call) => call.method === 'model.transform')).toHaveLength(0)
+  })
+
+  test('registers the model settings transform inside a forge worktree directory', async () => {
+    const worktreeDir = join(process.env['XDG_DATA_HOME']!, 'opencode', 'forge', 'worktrees', 'loop-one')
+    mkdirSync(worktreeDir, { recursive: true })
+    const fake = createFakeV2Context({ location: { directory: worktreeDir } })
+
+    cleanups.push(await pluginModule.setup(fake.ctx))
+
+    expect(fake.calls.filter((call) => call.method === 'model.transform')).toHaveLength(1)
   })
 
   test('completes every registration while the core is still starting', async () => {
@@ -486,7 +504,7 @@ describe('V2 server setup', () => {
       version: () => Promise<Record<string, unknown>>
     }
 
-    await expect(handlers.version()).resolves.toEqual({ version: VERSION, capabilities: ['loopPause'] })
+    await expect(handlers.version()).resolves.toEqual({ version: VERSION, capabilities: ['loopPause', 'loopCancel', 'modelFallback'] })
   })
 
   test('the loopDefaults RPC returns the core loop-setting defaults', async () => {
@@ -692,24 +710,30 @@ describe('V2 server setup', () => {
     expect(worktrees.dirs).toEqual([])
   })
 
-  test('the loopPause and loopResume RPCs validate their input and reach the core', async () => {
+  test('the loopPause, loopResume, and loopCancel RPCs validate their input and reach the core', async () => {
     const fake = createFakeV2Context()
     cleanups.push(await pluginModule.setup(fake.ctx))
     const handlers = fake.rpc.registrations[0]?.handlers as {
       loopPause: (input: Record<string, unknown>) => Promise<Record<string, unknown>>
       loopResume: (input: Record<string, unknown>) => Promise<Record<string, unknown>>
+      loopCancel: (input: Record<string, unknown>) => Promise<Record<string, unknown>>
     }
 
     expect(typeof handlers.loopPause).toBe('function')
     expect(typeof handlers.loopResume).toBe('function')
+    expect(typeof handlers.loopCancel).toBe('function')
 
     await expect(handlers.loopPause({ loopName: 'missing-loop' }))
       .resolves.toEqual({ error: 'No loop named "missing-loop".' })
     await expect(handlers.loopResume({ loopName: 'missing-loop' }))
       .resolves.toEqual({ error: 'No loop named "missing-loop".' })
+    await expect(handlers.loopCancel({ loopName: 'missing-loop' }))
+      .resolves.toEqual({ error: 'No loop named "missing-loop".' })
 
     await expect(handlers.loopPause({})).rejects.toThrow()
     await expect(handlers.loopResume({ loopName: 'missing-loop', extra: true })).rejects.toThrow()
+    await expect(handlers.loopCancel({})).rejects.toThrow()
+    await expect(handlers.loopCancel({ loopName: 'missing-loop', extra: true })).rejects.toThrow()
   })
 
   test('the loops RPC reports a paused loop', async () => {

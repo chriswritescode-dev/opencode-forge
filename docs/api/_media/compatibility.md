@@ -23,7 +23,7 @@ Forge requires OpenCode `>=2.4.0` (`engines.opencode`) and is verified against `
 
 | Surface | What was checked | Evidence | Result |
 | --- | --- | --- | --- |
-| Server plugin API (`src/index.ts`, `src/host/v2.ts`) | `define` from `@opencode/plugin/promise/plugin`, plugin init through `setupForgeV2`, process-wide tool registration (`registerForgeToolsV2`), `shell.hook('create.before')` typing | `pnpm build` + load probe: `msg="loading plugin"` for `opencode-forge.js`, six Forge agents (`architect`, `auditor`, `auditor-loop`, `code`, `code-loop`, `minion`) among the 13 reported by `opencode debug agents`, `forge.db` created, no `level=ERROR`/`level=WARN` | Pass |
+| Server plugin API (`src/index.ts`, `src/host/v2.ts`) | `define` from `@opencode/plugin/promise/plugin`, plugin init through `setupForgeV2`, process-wide tool registration (`registerForgeToolsV2`), `shell.hook('create.before')` typing | `pnpm build` + load probe: `msg="loading plugin"` for `opencode-forge.js`, the seven Forge agents (`architect`, `auditor`, `auditor-loop`, `code`, `code-loop`, `lead-loop`, `minion`) among those reported by `opencode debug agents`, `forge.db` created, no `level=ERROR`/`level=WARN` | Pass |
 | Event stream (`src/host/v2-events.ts`) | Whether 2.4.2 publishes `session.status` / `session.idle`, and whether `session.execution.*` still brackets a turn | Event probe: **0** `session.status` and **0** `session.idle` events; `session.execution.started` and `session.execution.succeeded` once per run (three of each across the two-session run, with the worktree session counted twice) | Pass — the existing drops in `normalizeV2Event` are still required |
 | Per-location delivery (`createV2SessionOwnership`) | Whether a location's plugin instance still receives another location's session events | Two locations in one server: the `proj` instance recorded `session.execution.started`/`succeeded` for the session created in the `wt` worktree, and its other session events too | Pass — per-location filtering is still required |
 | TUI plugin (`src/tui.tsx`, `@opentui` 0.9.9 provided by the host) | `cli.json` directory entry resolution and TUI plugin setup | TUI load probe: palette search for `sandbox` lists "Sandbox settings", "Toggle sandbox", and "Build sandbox template" in group `Forge`; no error naming forge, `@opentui`, or `solid` | Pass (load only; see *Not verified*) |
@@ -91,7 +91,7 @@ The installer writes `<XDG_CONFIG_HOME>/opencode/plugin/opencode-forge.js` and t
 
 Results:
 
-- `debug agents --standalone` returned 13 agents, six of them Forge's: `architect`, `auditor`, `auditor-loop`, `code`, `code-loop` and `minion`; the rest are the host's built-ins (`build`, `compaction`, `explore`, `general`, `plan`, `summary`, `title`).
+- `debug agents --standalone` returned the host's built-ins (`build`, `compaction`, `explore`, `general`, `plan`, `summary`, `title`) and Forge's seven agents: `architect`, `auditor`, `auditor-loop`, `code`, `code-loop`, `lead-loop`, and `minion`.
 - `<XDG_DATA_HOME>/opencode/forge/forge.db` exists.
 - `<XDG_DATA_HOME>/opencode/log/opencode.log` contains `msg="loading plugin" id=…/plugin/opencode-forge.js … role=server` and no `level=ERROR` or `level=WARN` line.
 
@@ -293,7 +293,7 @@ The probes were re-run on 2026-11-29 against OpenCode 2.4.2; the 2026-10-29 run 
 
 These need a real model or `msb` and remain owner manual checks:
 
-- A full plan loop with sections: phase transitions, coder/auditor sessions (including the session reuse on a same-section retry), section audits, teardown commit and worktree removal.
+- A full plan loop with sections: phase transitions, fresh lead sessions, minions, `loop-check` records and handoff validation, the whole-branch review and a fix round, teardown commit and worktree removal.
 - Patch-loop execution.
 - Sandbox start, `exec`, and network policy.
 - TUI sidebar rendering with live loops (only plugin load and palette commands were checked; the sidebar needs a loop row to render).

@@ -368,6 +368,20 @@ describe('DashboardService', () => {
       expect(JSON.stringify(result)).not.toContain('null')
     })
 
+    test('exposes lead usage alongside minion and reviewer roles', () => {
+      const loopsRepo = createLoopsRepo(db)
+      const usageRepo = createLoopSessionUsageRepo(db)
+      loopsRepo.insert(makeLoopRow({ projectId: 'p1', loopName: 'loop-a' }), { lastAuditResult: null })
+      usageRepo.upsertSessionUsage(usageRow({ projectId: 'p1', loopName: 'loop-a', sessionId: 'lead-session', role: 'lead', cost: 0.03 }))
+      usageRepo.upsertSessionUsage(usageRow({ projectId: 'p1', loopName: 'loop-a', sessionId: 'minion-session', role: 'code', cost: 0.04 }))
+
+      const result = detail()
+
+      expect(result.usage?.byRole.lead?.cost).toBe(0.03)
+      expect(result.usage?.byRole.code?.cost).toBe(0.04)
+      expectMatchesJsonSchema(FORGE_RPC.methods.loopDetail.output, result)
+    })
+
     test('returns Loop not found for an unknown loop', () => {
       expect(service().getLoopDetail('p1', 'missing-loop')).toEqual({ error: 'Loop not found' })
     })

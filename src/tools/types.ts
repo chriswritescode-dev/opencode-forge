@@ -7,6 +7,7 @@ import type { ReviewFindingsRepo } from '../storage/repos/review-findings-repo'
 import type { LoopsRepo } from '../storage/repos/loops-repo'
 import type { SectionPlansRepo } from '../storage/repos/section-plans-repo'
 import type { LoopSessionUsageRepo } from '../storage/repos/loop-session-usage-repo'
+import type { LoopChecksRepo } from '../storage/repos/loop-checks-repo'
 import type { Loop } from '../loop'
 import type { ForgeClient } from '../client/port'
 
@@ -27,6 +28,7 @@ export interface ToolContext {
   loopsRepo: LoopsRepo
   sectionPlansRepo: SectionPlansRepo
   loopSessionUsageRepo?: LoopSessionUsageRepo
+  loopChecksRepo: LoopChecksRepo
   pendingTeardowns: import('../workspace/pending-teardown').PendingTeardownRegistry
   resolveActiveLoopForSession: (sessionID: string) => Promise<import('../services/session-loop-resolver').ResolvedLoop | null>
 }

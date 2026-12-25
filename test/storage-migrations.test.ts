@@ -89,6 +89,8 @@ test('migrations are recorded exactly once', () => {
   expect(ids).toContain('106')
   expect(ids).toContain('129')
   expect(ids).toContain('130')
+  expect(ids).toContain('166')
+  expect(ids).toContain('167')
 
   const uniqueIds = new Set(ids)
   expect(uniqueIds.size).toBe(migrations.length)
@@ -2557,6 +2559,157 @@ test('migration 165 is a no-op when applied twice', () => {
 
   const cols = db.prepare('PRAGMA table_info(loops)').all() as Array<{ name: string }>
   expect(cols.filter((c) => c.name === 'auditor_fallback_models').length).toBe(1)
+
+  db.close()
+})
+
+test('migration 168 adds execution fallback columns to loops', () => {
+  const dbPath = createTempDb()
+  const before = new Database(dbPath)
+  applyMigrationsThrough(before, '167')
+  before.prepare(`
+    INSERT INTO loops (project_id, loop_name, status, current_session_id, worktree, worktree_dir, project_dir, max_iterations, iteration, audit_count, error_count, phase, started_at)
+    VALUES ('proj-1', 'loop-exec-fallback', 'running', 'sess-exec-fallback', 0, '/tmp/wt', '/tmp/proj', 5, 0, 0, 0, 'coding', 1)
+  `).run()
+  before.close()
+
+  const db = openForgeDatabase(dbPath)
+
+  const cols = db.prepare('PRAGMA table_info(loops)').all() as Array<{ name: string; notnull: number }>
+  const modelsCol = cols.find((c) => c.name === 'execution_fallback_models')
+  expect(modelsCol).toBeDefined()
+  expect(modelsCol!.notnull).toBe(0)
+  const indexCol = cols.find((c) => c.name === 'execution_fallback_index')
+  expect(indexCol).toBeDefined()
+  expect(indexCol!.notnull).toBe(1)
+
+  const row = db.prepare(
+    "SELECT execution_fallback_models, execution_fallback_index FROM loops WHERE project_id = 'proj-1' AND loop_name = 'loop-exec-fallback'",
+  ).get() as { execution_fallback_models: string | null; execution_fallback_index: number }
+  expect(row).toEqual({ execution_fallback_models: null, execution_fallback_index: 0 })
+
+  const count = db.prepare('SELECT COUNT(*) as count FROM migrations WHERE id = ?').get('168') as { count: number }
+  expect(count.count).toBe(1)
+
+  db.close()
+})
+
+test('migration 168 is a no-op when applied twice', () => {
+  const dbPath = createTempDb()
+  const db = new Database(dbPath)
+  applyMigrationsThrough(db, '167')
+
+  applySingleMigration(db, '168')
+  expect(() => applySingleMigration(db, '168')).not.toThrow()
+
+  const cols = db.prepare('PRAGMA table_info(loops)').all() as Array<{ name: string }>
+  expect(cols.filter((c) => c.name === 'execution_fallback_models').length).toBe(1)
+  expect(cols.filter((c) => c.name === 'execution_fallback_index').length).toBe(1)
+
+  db.close()
+})
+
+test('migration 166 creates the loop_checks table and lookup index', () => {
+  const dbPath = createTempDb()
+  const db = openForgeDatabase(dbPath)
+
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='loop_checks'").all()
+  expect(tables.length).toBe(1)
+
+  const cols = loopTableColumns(db, 'loop_checks')
+  for (const name of [
+    'id',
+    'project_id',
+    'loop_name',
+    'session_id',
+    'section_index',
+    'command',
+    'cwd',
+    'exit_code',
+    'duration_ms',
+    'state_before',
+    'state_after',
+    'report_path',
+    'created_at',
+  ]) {
+    expect(cols, name).toContain(name)
+  }
+
+  expect(indexExists(db, 'idx_loop_checks_lookup')).toBe(true)
+  const count = db.prepare('SELECT COUNT(*) as count FROM migrations WHERE id = ?').get('166') as { count: number }
+  expect(count.count).toBe(1)
+
+  db.close()
+})
+
+test('migration 166 is a no-op when applied twice', () => {
+  const dbPath = createTempDb()
+  const db = new Database(dbPath)
+  applyMigrationsThrough(db, '165')
+
+  applySingleMigration(db, '166')
+  expect(() => applySingleMigration(db, '166')).not.toThrow()
+
+  const cols = db.prepare('PRAGMA table_info(loop_checks)').all() as Array<{ name: string }>
+  expect(cols.filter((c) => c.name === 'id').length).toBe(1)
+
+  db.close()
+})
+
+test('migration 167 rebuilds loop_session_usage with the lead role', () => {
+  const dbPath = createTempDb()
+  const before = new Database(dbPath)
+  applyMigrationsThrough(before, '166')
+  before.prepare(`
+    INSERT INTO loops (project_id, loop_name, status, current_session_id, worktree, worktree_dir, project_dir, max_iterations, iteration, audit_count, error_count, phase, started_at)
+    VALUES ('proj-1', 'loop-usage', 'running', 'sess-usage', 0, '/tmp/wt', '/tmp/proj', 5, 0, 0, 0, 'coding', 1)
+  `).run()
+  before.prepare(`
+    INSERT INTO loop_session_usage (project_id, loop_name, session_id, role, model, cost, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, message_count, captured_at)
+    VALUES ('proj-1', 'loop-usage', 'sess-usage', 'code', 'model-a', 0.5, 100, 50, 10, 5, 2, 3, 1234)
+  `).run()
+  before.close()
+
+  const db = openForgeDatabase(dbPath)
+
+  const preserved = db.prepare(
+    "SELECT project_id, loop_name, session_id, role, model, cost, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, message_count, captured_at FROM loop_session_usage WHERE session_id = 'sess-usage'",
+  ).get() as Record<string, unknown>
+  expect(preserved).toEqual({
+    project_id: 'proj-1',
+    loop_name: 'loop-usage',
+    session_id: 'sess-usage',
+    role: 'code',
+    model: 'model-a',
+    cost: 0.5,
+    input_tokens: 100,
+    output_tokens: 50,
+    reasoning_tokens: 10,
+    cache_read_tokens: 5,
+    cache_write_tokens: 2,
+    message_count: 3,
+    captured_at: 1234,
+  })
+
+  expect(() => {
+    db.prepare(`
+      INSERT INTO loop_session_usage (project_id, loop_name, session_id, role, model, captured_at)
+      VALUES ('proj-1', 'loop-usage', 'sess-lead', 'lead', 'model-b', 1235)
+    `).run()
+  }).not.toThrow()
+  expect(db.prepare("SELECT role FROM loop_session_usage WHERE session_id = 'sess-lead'").get()).toEqual({ role: 'lead' })
+
+  expect(() => {
+    db.prepare(`
+      INSERT INTO loop_session_usage (project_id, loop_name, session_id, role, model, captured_at)
+      VALUES ('proj-1', 'loop-usage', 'sess-bad', 'invalid', 'model-c', 1236)
+    `).run()
+  }).toThrow()
+
+  expect(indexExists(db, 'idx_loop_session_usage_project_loop')).toBe(true)
+
+  const count = db.prepare('SELECT COUNT(*) as count FROM migrations WHERE id = ?').get('167') as { count: number }
+  expect(count.count).toBe(1)
 
   db.close()
 })
