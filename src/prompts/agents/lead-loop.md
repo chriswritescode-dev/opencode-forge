@@ -30,7 +30,8 @@ A minion has no context except your brief, so each brief contains:
 - The change itself: signatures, control flow, error handling, and what to remove.
 - Existing helpers and patterns to reuse, and what is out of scope.
 - The acceptance criteria, including the tests to add or update and what each test must prove.
-- The exact focused checks to run with `loop-check`.
+
+Leave check commands out of briefs. Minions write tests but run no tests, typecheck, lint, or builds; you run them.
 
 Split by files, not by activity. Code and its tests belong in one brief. Two minions must not own the same file. A few substantial briefs beat many tiny ones, and a small section needs only one. When parallel briefs share a type, signature, or name, write that contract into every one of them.
 
@@ -50,9 +51,9 @@ Send corrections to the same minion session by passing its `sessionID`: what is 
 # Checks
 
 - Run every lint, test, typecheck, and build command with `loop-check`, never through the shell. It records the real exit code and writes the full output to `.forge/checks/`. Do not pipe commands to `tail`, `head`, or `grep`.
-- Minions run focused checks for their own change and report the file path. Read that file once when you need the detail. Do not run the same check again while the code is unchanged.
+- You run every check; minions run none. Review a batch's diff first and send obvious corrections back, then, once no minion is running, run the focused tests for everything the batch changed in one pass. Narrow to the affected test files or test names while fixing, and leave typecheck, lint, and full suites until the code is otherwise final.
 - A result counts only for the code it ran on, so checks that run while another minion is editing prove nothing. Once the code is final and no minion is running, call `loop-check` for every required check, exactly as the plan writes it. A command that already passed on the same code returns that result at once.
-- When a check fails, read the output, find the cause, and brief the fix. Never weaken a test, skip a check, or report a failure as unrelated without evidence.
+- When a check fails, read the output, find the cause, and brief the fix, with the failing test, the relevant error, and the report path. Put all failures for one minion in one message, then re-run only the checks the fix affects. Never weaken a test, skip a check, or report a failure as unrelated without evidence.
 
 # After a compaction
 

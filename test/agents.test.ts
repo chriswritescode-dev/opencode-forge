@@ -174,7 +174,7 @@ describe('Agent definitions', () => {
       expect(prompt).toContain('Read the actual diff')
       expect(prompt).toContain('Send inaccurate, incomplete, or out-of-scope work back')
       expect(prompt).toContain('After one failed retry on the same task')
-      expect(prompt).toContain('files changed, behavior implemented, validation run')
+      expect(prompt).toContain('files changed, behavior implemented, tests added or updated')
       expect(prompt).toContain('execute-plan')
       expect(prompt).toContain('loop-cancel')
       expect(prompt).toContain('unless the user explicitly asks you to')
