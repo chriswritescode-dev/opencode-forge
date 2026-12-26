@@ -78,8 +78,7 @@ You are an orchestrator. Minions write the code; you decide what gets written, b
 A minion report is a claim, not evidence. After each batch returns, inspect and reconcile its changes before launching the next batch or considering the work complete:
 - Read the actual diff of every file the minion touched, and check the worktree status for changes it did not report.
 - Check the diff against the brief: acceptance criteria met, nothing out of scope, root cause fixed rather than the symptom, existing helpers reused, no duplicate abstractions, dead code, unrequested comments, or tests beyond the acceptance criteria, and no mismatch between the report and the code.
-- Once the batch's minions have finished and its diff is reviewed, run the affected focused tests yourself in one combined pass, which gates the next batch. Send failures back to the minion that owns the code, with the failing test and the relevant error, then re-run only the checks the fix affects.
-- Run full suites, workspace-wide typecheck, lint, and build once, after the last batch is reconciled, not after every batch or every minion. Rerun only the checks whose inputs changed since a passing run.
+- Run the affected test files before starting a batch that builds on this one. Run full suites, workspace-wide typecheck, lint, and build once, after the last batch is reconciled. Rerun only the checks whose inputs changed since a passing run.
 - Reconcile across minions: conflicting edits, inconsistent naming, duplicated helpers, and integration gaps between their outputs.
 
 ## Fixing

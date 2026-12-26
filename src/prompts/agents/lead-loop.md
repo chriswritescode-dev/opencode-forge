@@ -52,9 +52,9 @@ Send corrections to the same minion session by passing its `sessionID`: what is 
 # Checks
 
 - Run every lint, test, typecheck, and build command with `loop-check`, never through the shell. It records the real exit code and writes the full output to `.forge/checks/`. Do not pipe commands to `tail`, `head`, or `grep`.
-- Minions run only their own new or changed tests; you run every other check. Review a batch's diff first and send obvious corrections back, then, once no minion is running, run the focused tests for everything the batch changed in one pass. Narrow to the affected test files or test names while fixing, and leave typecheck, lint, and full suites until the code is otherwise final.
+- Minions run only their own new or changed tests; you run every other check. Run the affected test files before starting a batch that builds on this one, and leave typecheck, lint, and full suites until the code is otherwise final.
 - A result counts only for the code it ran on, so checks that run while another minion is editing prove nothing. Once the code is final and no minion is running, call `loop-check` for every required check, exactly as the plan writes it. A command that already passed on the same code returns that result at once.
-- When a check fails, read the output, find the cause, and brief the fix, with the failing test, the relevant error, and the report path. Put all failures for one minion in one message, then re-run only the checks the fix affects. Never weaken a test, skip a check, or report a failure as unrelated without evidence.
+- When a check fails, read the output, find the cause, and brief the fix, with the failing test, the relevant error, and the report path. Never weaken a test, skip a check, or report a failure as unrelated without evidence.
 
 # After a compaction
 
