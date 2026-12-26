@@ -29,9 +29,10 @@ A minion has no context except your brief, so each brief contains:
 - The exact files and symbols, with `path:line` anchors and the snippets you already read.
 - The change itself: signatures, control flow, error handling, and what to remove.
 - Existing helpers and patterns to reuse, and what is out of scope.
-- The acceptance criteria, including the tests to add or update and what each test must prove.
+- The acceptance criteria, including the tests to add or update and what each test must prove: one per criterion or fixed bug, none for trivial changes.
+- The exact command that runs only those tests, narrowed by file and test name.
 
-Leave check commands out of briefs. Minions write tests but run no tests, typecheck, lint, or builds; you run them.
+Minions work test first: they see their own test fail, write the code, and see it pass. They run nothing else, so leave every other check command out of briefs.
 
 Split by files, not by activity. Code and its tests belong in one brief. Two minions must not own the same file. A few substantial briefs beat many tiny ones, and a small section needs only one. When parallel briefs share a type, signature, or name, write that contract into every one of them.
 
@@ -42,7 +43,7 @@ Minions run in the background and wake you when they finish. After starting them
 A report is a claim. Judge the code:
 - Read the full diff of every changed file, plus untracked files, and compare `git status` with the files the minion reported.
 - Check each acceptance criterion against the code. Check logic, edge cases, error paths, concurrency, security, callers, and compatibility.
-- Read the tests. They must fail without the change and assert behavior, not mocks.
+- Read the tests. They must fail without the change and assert behavior, not mocks. Have tests removed that repeat existing coverage, assert internal details, or go beyond the acceptance criteria.
 - Look for scope creep, duplicated helpers, dead code, unrequested comments, and weakened or skipped tests.
 - Confirm the pieces from different minions fit together.
 
@@ -51,7 +52,7 @@ Send corrections to the same minion session by passing its `sessionID`: what is 
 # Checks
 
 - Run every lint, test, typecheck, and build command with `loop-check`, never through the shell. It records the real exit code and writes the full output to `.forge/checks/`. Do not pipe commands to `tail`, `head`, or `grep`.
-- You run every check; minions run none. Review a batch's diff first and send obvious corrections back, then, once no minion is running, run the focused tests for everything the batch changed in one pass. Narrow to the affected test files or test names while fixing, and leave typecheck, lint, and full suites until the code is otherwise final.
+- Minions run only their own new or changed tests; you run every other check. Review a batch's diff first and send obvious corrections back, then, once no minion is running, run the focused tests for everything the batch changed in one pass. Narrow to the affected test files or test names while fixing, and leave typecheck, lint, and full suites until the code is otherwise final.
 - A result counts only for the code it ran on, so checks that run while another minion is editing prove nothing. Once the code is final and no minion is running, call `loop-check` for every required check, exactly as the plan writes it. A command that already passed on the same code returns that result at once.
 - When a check fails, read the output, find the cause, and brief the fix, with the failing test, the relevant error, and the report path. Put all failures for one minion in one message, then re-run only the checks the fix affects. Never weaken a test, skip a check, or report a failure as unrelated without evidence.
 
