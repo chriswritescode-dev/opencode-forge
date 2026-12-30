@@ -314,6 +314,7 @@ export interface LoopCheckInput {
   cwd: string
   timeoutMs: number
   signal?: AbortSignal
+  background?: boolean
 }
 
 export type LoopCheckRunResult =
@@ -409,6 +410,54 @@ function buildReturnedText(args: {
   return lines.join('\n')
 }
 
+export interface CachedPassingCheck {
+  text: string
+  check: LoopCheckRow
+}
+
+export interface FindCachedPassingCheckInput {
+  loopName: string
+  worktreeDir: string
+  command: string
+  cwd: string
+}
+
+async function cachedPassingCheckFor(
+  deps: Pick<LoopCheckDeps, 'repo' | 'projectId' | 'logger'>,
+  args: { loopName: string; command: string; cwd: string; stateBefore: string | null },
+): Promise<CachedPassingCheck | null> {
+  const previous = args.stateBefore === null
+    ? null
+    : deps.repo.latest(deps.projectId, args.loopName, args.command, args.cwd)
+  if (previous?.exitCode === 0 && previous.stateBefore === args.stateBefore && previous.stateAfter === args.stateBefore) {
+    const text = [
+      `PASS (exit 0) — \`${args.command}\` (cwd ${args.cwd})`,
+      'Already passed on this exact code, so it was not run again and the recorded pass counts for the handoff. Use the shell if you need its side effects.',
+      `Report: ${previous.reportPath ?? 'none'} (check #${previous.id})`,
+    ].join('\n')
+    return { text, check: previous }
+  }
+  return null
+}
+
+export async function findCachedPassingCheck(
+  deps: Pick<LoopCheckDeps, 'repo' | 'projectId' | 'logger'>,
+  input: FindCachedPassingCheckInput,
+): Promise<CachedPassingCheck | null> {
+  const normalized = normalizeCheck({ command: input.command, cwd: input.cwd })
+  if (!normalized.command) return null
+  const absoluteCwd = resolveCheckCwd(input.worktreeDir, normalized.cwd)
+  if (!absoluteCwd) return null
+  const cwd = toWorktreeCwd(input.worktreeDir, normalized.cwd)
+  const stateBefore = await computeStateOrNull(input.worktreeDir, deps.logger, 'before')
+  return cachedPassingCheckFor(deps, {
+    loopName: input.loopName,
+    command: normalized.command,
+    cwd,
+    stateBefore,
+  })
+}
+
 export async function runLoopCheck(deps: LoopCheckDeps, input: LoopCheckInput): Promise<LoopCheckRunResult> {
   if (input.signal?.aborted) return { ok: false, error: 'loop-check was aborted; nothing was recorded.' }
   const normalized = normalizeCheck({ command: input.command, cwd: input.cwd })
@@ -426,22 +475,20 @@ export async function runLoopCheck(deps: LoopCheckDeps, input: LoopCheckInput): 
   }
   const cwd = toWorktreeCwd(input.worktreeDir, normalized.cwd)
   const stateBefore = await computeStateOrNull(input.worktreeDir, deps.logger, 'before')
-  const previous = stateBefore === null
-    ? null
-    : deps.repo.latest(deps.projectId, input.loopName, normalized.command, cwd)
-  if (previous?.exitCode === 0 && previous.stateBefore === stateBefore && previous.stateAfter === stateBefore) {
-    const text = [
-      `PASS (exit 0) — \`${normalized.command}\` (cwd ${cwd})`,
-      'Already passed on this exact code, so it was not run again and the recorded pass counts for the handoff. Use the shell if you need its side effects.',
-      `Report: ${previous.reportPath ?? 'none'} (check #${previous.id})`,
-    ].join('\n')
-    return { ok: true, text, check: previous }
-  }
+  const cached = await cachedPassingCheckFor(deps, {
+    loopName: input.loopName,
+    command: normalized.command,
+    cwd,
+    stateBefore,
+  })
+  if (cached) return { ok: true, text: cached.text, check: cached.check }
   const startedAt = Date.now()
   const { exitCode, output: rawOutput } = await deps.runShell({
     command: normalized.command,
     cwd: absoluteCwd,
     timeoutMs: input.timeoutMs,
+    signal: input.signal,
+    background: input.background,
   })
   const durationMs = Date.now() - startedAt
   if (input.signal?.aborted) return { ok: false, error: 'loop-check was aborted; nothing was recorded.' }

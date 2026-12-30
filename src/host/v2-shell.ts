@@ -32,11 +32,19 @@ export async function runHostShell(
 ): Promise<ShellRunResult> {
   const shell = (await ctx.tool.list()).find((tool) => tool.id === V1_TO_V2_TOOL_NAMES.bash)
   if (!shell) throw new Error('The OpenCode shell tool is not available, so the command cannot run.')
+  const progress: HostToolContext['progress'] = input.background
+    ? async () => {}
+    : async (update) => {
+        try {
+          await context.progress(update)
+        } catch {
+        }
+      }
   let result: Awaited<ReturnType<HostTool['execute']>>
   try {
     result = await shell.execute(
       { command: `set -o pipefail || exit 2\n${input.command}`, workdir: input.cwd, timeout: input.timeoutMs },
-      { ...context, codemode: true },
+      { ...context, signal: input.signal ?? context.signal, progress, codemode: true },
     )
   } catch (err) {
     const message = errorMessage(err)

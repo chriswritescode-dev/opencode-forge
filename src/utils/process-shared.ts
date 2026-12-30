@@ -29,7 +29,7 @@ export interface ForgeSharedRegistries {
   'sandbox-template-build.v1': SandboxTemplateBuildTracker
   'start-owner.v1': string
   'start-in-flight.v3': Map<string, Map<string, number | undefined>>
-  'team-board.v7': TeamBoardStore
+  'team-board.v8': TeamBoardStore
 }
 
 declare global {

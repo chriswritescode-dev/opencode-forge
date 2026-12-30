@@ -296,7 +296,12 @@ export async function registerForgeHooksV2(
       return
     }
     await applyLoopMinionModel(core, event)
-    const input = { tool: toV1ToolName(event.tool), sessionID: event.sessionID, callID: event.id }
+    const input = {
+      tool: toV1ToolName(event.tool),
+      sessionID: event.sessionID,
+      callID: event.id,
+      messageID: event.messageID,
+    }
     const output = { args: toolArgsSchema.safeParse(event.input).data ?? {} }
     await core.toolBefore(input, output)
   })
@@ -308,6 +313,7 @@ export async function registerForgeHooksV2(
       tool: toV1ToolName(event.tool),
       sessionID: event.sessionID,
       callID: event.id,
+      messageID: event.messageID,
       args: toolArgsSchema.safeParse(event.input).data ?? {},
     }
     if (event.status === 'error') {

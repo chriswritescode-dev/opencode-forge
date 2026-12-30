@@ -68,11 +68,11 @@ describe('Agent definitions', () => {
       expect(addendum).toContain('instead of delegating coding work to `minion` subagents')
       expect(addendum).not.toContain('# Orchestration')
       expect(addendum).not.toContain('You are an orchestrator')
-      expect(addendum).not.toContain('## Briefing')
+      expect(addendum).not.toContain('## Launching the team')
       expect(addendum).not.toContain('## Reviewing')
       expect(addendum).not.toContain('## Fixing')
-      expect(addendum).not.toContain('up to eight subagents concurrently')
-      expect(addendum).not.toContain('Minions write the code')
+      expect(addendum).not.toContain('up to eight minions')
+      expect(addendum).not.toContain('You lead a team of minions')
       expect(addendum).toContain('# Project Plan and Review Tools')
       expect(addendum).toContain('Never attempt to remove, delete, or clear review findings')
     })
@@ -113,6 +113,30 @@ describe('Agent definitions', () => {
       expect(leadLoopAgent.systemPrompt).toBeDefined()
       expect(leadLoopAgent.systemPrompt?.length).toBeGreaterThan(0)
       expect(leadLoopAgent.systemAddendum).toBeUndefined()
+    })
+
+    test('lead-loop agent launches a team that settles interfaces on the board', () => {
+      const prompt = leadLoopAgent.systemPrompt
+      expect(prompt).toContain('Launch every part at once')
+      expect(prompt).toContain('`key: "roster"`')
+      expect(prompt).toContain('tools["team-note"]')
+      expect(prompt).not.toContain('Two minions must not own the same file')
+    })
+
+    test('lead-loop agent prefers disjoint file ownership and enforces orchestrator-only testing', () => {
+      const prompt = leadLoopAgent.systemPrompt
+      expect(prompt).toContain('Prefer disjoint file ownership for substantive changes')
+      expect(prompt).toContain('stale-read diff and brief reservation')
+      expect(prompt).toContain('files it owns')
+      expect(prompt).toContain('Concrete edge cases, error and empty states, and invariants')
+      expect(prompt).toContain('the exact tests to add or update (file paths)')
+      expect(prompt).toContain('Minions write the implementation and tests only: they never run tests, `loop-check`, typecheck, lint, or builds')
+      expect(prompt).toContain('Require each minion to report the test files and test names it added or updated')
+      expect(prompt).toContain('you run all tests and checks (minions never run tests)')
+      expect(prompt).toContain('Verify the repository\'s exact test runner and environment wrapper once')
+      expect(prompt).not.toContain('The exact command that runs only those tests')
+      expect(prompt).not.toContain('Minions work test first')
+      expect(prompt).not.toContain('Never assign two concurrent minions to edit the same file')
     })
 
     test('auditor agent has stable metadata', () => {
@@ -163,18 +187,24 @@ describe('Agent definitions', () => {
       expect(prompt).toContain('minion')
       expect(prompt).toContain('You are an orchestrator')
       expect(prompt).toContain('explicit instruction to delegate')
-      expect(prompt).toContain('Identify bounded implementation tasks')
       expect(prompt).toContain('Delegate a single task even when no parallel work exists')
       expect(prompt).toContain('Edit directly only when needed')
       expect(prompt).toContain('when minions are unavailable')
-      expect(prompt).toContain('up to eight subagents concurrently')
-      expect(prompt).toContain('Prefer disjoint target files')
+      expect(prompt).toContain('Launch the whole team at once, up to eight minions')
+      expect(prompt).toContain('`key: "roster"`')
       expect(prompt).toContain('inspect and reconcile')
       expect(prompt).toContain('A minion report is a claim, not evidence')
       expect(prompt).toContain('Read the actual diff')
       expect(prompt).toContain('Send inaccurate, incomplete, or out-of-scope work back')
       expect(prompt).toContain('After one failed retry on the same task')
-      expect(prompt).toContain('files changed, behavior implemented, tests added or updated')
+      expect(prompt).toContain('files changed, behavior implemented, interfaces it settled with teammates')
+      expect(prompt).toContain('preferring disjoint file ownership for substantive changes')
+      expect(prompt).toContain('the files it owns')
+      expect(prompt).toContain('Minions write code and tests without running tests, typecheck, lint, or builds')
+      expect(prompt).toContain('the exact test files and test names it added or updated')
+      expect(prompt).toContain('Run all tests and checks yourself')
+      expect(prompt).not.toContain('the command that runs only those tests')
+      expect(prompt).not.toContain('tests with their results')
       expect(prompt).toContain('execute-plan')
       expect(prompt).toContain('loop-cancel')
       expect(prompt).toContain('unless the user explicitly asks you to')
@@ -306,6 +336,13 @@ describe('Agent definitions', () => {
       expect(prompt).toContain('never run `sleep` or poll')
       expect(prompt).not.toContain('Other work is in progress')
       expect(prompt).toContain('Run independent tool calls in parallel')
+      expect(prompt).toContain('Do NOT run tests, typecheck, lint, builds, or `loop-check`')
+      expect(prompt).toContain('Stay strictly within the files your brief and roster assign to you')
+      expect(prompt).toContain('verify your code and tests match the current interface notes')
+      expect(prompt).toContain('Tests added or updated, by file and test name')
+      expect(prompt).not.toContain('Work test first')
+      expect(prompt).not.toContain('In a Forge loop, run tests with `loop-check`')
+      expect(prompt).not.toContain('Without a roster, if your test fails')
     })
 
     test('minion agent excludes plan, loop, review, question, and nested subagent tools', () => {
@@ -319,6 +356,7 @@ describe('Agent definitions', () => {
         'loop-status',
         'loop-handoff',
         'loop-complete',
+        'loop-check',
         'review-write',
         'review-delete',
         'task',

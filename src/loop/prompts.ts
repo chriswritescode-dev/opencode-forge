@@ -197,7 +197,7 @@ function buildFindingsBlock(findings: ReviewFindingRow[]): string {
   return `## Open review findings (${String(findings.length)})
 The review of the whole branch left these open. They block completion.
 - Read all of them first. Fix shared root causes once, then the independent ones.
-- For a behavior bug, have the minion first write a focused test that fails for the reported reason, then the smallest complete fix.
+- For a behavior bug, have the minion write a focused regression test covering the reported reason alongside the smallest complete fix, then verify the fix with \`${LOOP_CHECK_TOOL_NAME}\`.
 - Address every finding. If one is wrong, say why in \`deviations\` with the evidence; only the reviewer can remove it.
 
 ${formatFindingDetails(findings)}`

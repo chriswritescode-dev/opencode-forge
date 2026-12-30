@@ -2,6 +2,7 @@ import type { ForgeClient, Session, SessionStatusEntry } from '../client/port'
 import type { TeamBoardRepo } from '../storage/repos/team-board-repo'
 import type { Logger } from '../types'
 import { errorMessage } from '../utils/error-message'
+import { formatUnifiedDiff } from '../utils/amendment-diff'
 import { LRUCache } from '../utils/lru-cache'
 import { processShared } from '../utils/process-shared'
 import { MAX_SESSION_ANCESTOR_DEPTH } from '../utils/session-ancestry'
@@ -21,6 +22,10 @@ export const MAX_EDITS_PER_FILE = 30
 export const MAX_EDITED_FILES_PER_SESSION = 500
 export const MAX_DISPLAYED_EDITS_PER_SIBLING = 10
 export const MAX_DISPLAYED_EDITS_TOTAL = 40
+export const STALE_RESERVATION_TTL_MS = 15_000
+export const MAX_SNAPSHOT_BYTES = 256 * 1024
+export const MAX_SNAPSHOTS_PER_FILE = 8
+export const MAX_STALE_DIFF_CHARS = 4000
 
 export interface TeamMember {
   sessionID: string
@@ -71,16 +76,34 @@ export interface TeamFileHistory {
   lastEditor: string
   lastEditAt: number
   edits: TeamFileEditRecord[]
+  snapshots: Map<number, string>
 }
 
 export interface TeamFileReadState {
   file: TeamFile
   readRev: number
+  advancedFromMessageID?: string
+  advancedFromRev?: number
 }
 
 export interface StaleFileRead {
   file: TeamFile
   editorSessionIDs: string[]
+  diff?: string
+  diffTruncated?: boolean
+  readRevAdvanced?: boolean
+  reservedMs?: number
+}
+
+export interface TeamFileReservation {
+  sessionID: string
+  expiresAt: number
+}
+
+export interface ReservedFileConflict {
+  file: TeamFile
+  holderSessionID: string
+  remainingMs: number
 }
 
 export interface ActiveSiblingEdit {
@@ -100,6 +123,8 @@ export interface Team {
   nextSeq: number
   cursors: Map<string, number>
   hydrated: boolean
+  reservations: Map<string, TeamFileReservation>
+  baselineSnapshots: LRUCache<string>
 }
 
 export interface TeamBoardRepoBinding {
@@ -112,8 +137,12 @@ export interface TeamBoardStore {
   teams: LRUCache<Team>
   seededContexts: LRUCache<true>
   pendingReadRevs: LRUCache<Map<string, number>>
+  pendingReadContents: LRUCache<Map<string, string>>
   emptyTeams: LRUCache<true>
   repos: TeamBoardRepoBinding[]
+  writeEpochs: LRUCache<number>
+  inFlightWrites: Map<string, Set<string>>
+  inFlightWriteFilesByCall: Map<string, string[]>
 }
 
 const MAX_TEAM_EVENTS = 100
@@ -130,13 +159,19 @@ const MAX_READ_OUTPUT_CHARS = 12000
 
 const TEAM_TAG = /<\s*\/?\s*team-(?:activity|context)\s*>/gi
 
-const store = processShared('team-board.v7', () => ({
+const MAX_BASELINE_SNAPSHOTS = 200
+
+const store = processShared('team-board.v8', () => ({
   members: new LRUCache<TeamMember>(1000),
   teams: new LRUCache<Team>(200),
   seededContexts: new LRUCache<true>(1000),
   pendingReadRevs: new LRUCache<Map<string, number>>(1000),
+  pendingReadContents: new LRUCache<Map<string, string>>(1000),
   emptyTeams: new LRUCache<true>(1000),
   repos: [],
+  writeEpochs: new LRUCache<number>(MAX_FILE_HISTORIES_PER_TEAM),
+  inFlightWrites: new Map<string, Set<string>>(),
+  inFlightWriteFilesByCall: new Map<string, string[]>(),
 }))
 
 export function registerTeamBoardRepo(repo: TeamBoardRepo, logger?: Logger): () => void {
@@ -166,8 +201,12 @@ export function resetTeamBoard(): void {
   store.teams.clear()
   store.seededContexts.clear()
   store.pendingReadRevs.clear()
+  store.pendingReadContents.clear()
   store.emptyTeams.clear()
   store.repos.length = 0
+  store.writeEpochs.clear()
+  store.inFlightWrites.clear()
+  store.inFlightWriteFilesByCall.clear()
 }
 
 async function fetchSession(
@@ -265,6 +304,8 @@ function createEmptyTeam(hydrated: boolean): Team {
     nextSeq: 1,
     cursors: new Map(),
     hydrated,
+    reservations: new Map(),
+    baselineSnapshots: new LRUCache<string>(MAX_BASELINE_SNAPSHOTS),
   }
 }
 
@@ -428,21 +469,255 @@ function appendEvent(team: Team, event: Omit<TeamEvent, 'seq' | 'at'>): number {
   return seq
 }
 
+function snapshotEligible(content: string): boolean {
+  if (content.includes('\0')) return false
+  return Buffer.byteLength(content, 'utf8') <= MAX_SNAPSHOT_BYTES
+}
+
+function pruneSnapshots(snapshots: Map<number, string>): void {
+  if (snapshots.size <= MAX_SNAPSHOTS_PER_FILE) return
+  const keep = new Set<number>()
+  if (snapshots.has(0)) keep.add(0)
+  const recent = [...snapshots.keys()]
+    .filter((key) => !keep.has(key))
+    .sort((a, b) => a - b)
+  const recentLimit = MAX_SNAPSHOTS_PER_FILE - keep.size
+  for (const rev of recent.slice(-recentLimit)) keep.add(rev)
+  for (const rev of [...snapshots.keys()]) {
+    if (!keep.has(rev)) snapshots.delete(rev)
+  }
+}
+
+function setHistorySnapshot(
+  history: TeamFileHistory,
+  rev: number,
+  content: string | undefined,
+): void {
+  if (content === undefined || !snapshotEligible(content)) return
+  if (history.snapshots.has(rev)) return
+  history.snapshots.set(rev, content)
+  pruneSnapshots(history.snapshots)
+}
+
+function setBaselineSnapshot(team: Team, fileKey: string, content: string | undefined): void {
+  if (content === undefined || !snapshotEligible(content)) return
+  if (team.baselineSnapshots.get(fileKey) !== undefined) return
+  team.baselineSnapshots.set(fileKey, content)
+}
+
 export function captureFileReadRevisions(
   teamID: string,
   callID: string,
   keys: ReadonlyArray<string>,
 ): void {
-  const team = store.teams.get(teamID)
-  const revs = new Map<string, number>()
+  const team = getOrCreateTeam(teamID)
+  const revs = store.pendingReadRevs.get(callID) ?? new Map<string, number>()
   for (const key of keys) {
-    revs.set(key, team?.fileHistory.get(key)?.rev ?? 0)
+    revs.set(key, team.fileHistory.get(key)?.rev ?? 0)
   }
   store.pendingReadRevs.set(callID, revs)
 }
 
+export function captureSessionReadRevs(
+  teamID: string,
+  sessionID: string,
+  files: ReadonlyArray<TeamFile>,
+): Map<string, number> {
+  const result = new Map<string, number>()
+  const reads = store.teams.get(teamID)?.reads.get(sessionID)
+  if (reads === undefined) return result
+  for (const file of files) {
+    const state = reads.get(file.key)
+    if (state !== undefined) result.set(file.key, state.readRev)
+  }
+  return result
+}
+
 export function clearPendingReadRevisions(callID: string): void {
   store.pendingReadRevs.delete(callID)
+  store.pendingReadContents.delete(callID)
+  endFileWrites(callID)
+}
+
+function hasInFlightWrite(fileKey: string): boolean {
+  return (store.inFlightWrites.get(fileKey)?.size ?? 0) > 0
+}
+
+export function beginFileWrites(
+  _teamID: string,
+  callID: string,
+  keys: ReadonlyArray<string>,
+): void {
+  for (const key of keys) {
+    store.writeEpochs.set(key, (store.writeEpochs.get(key) ?? 0) + 1)
+    let active = store.inFlightWrites.get(key)
+    if (active === undefined) {
+      active = new Set<string>()
+      store.inFlightWrites.set(key, active)
+    }
+    active.add(callID)
+  }
+  store.inFlightWriteFilesByCall.set(callID, [...keys])
+}
+
+export function endFileWrites(callID: string): void {
+  const keys = store.inFlightWriteFilesByCall.get(callID)
+  if (keys === undefined) return
+  store.inFlightWriteFilesByCall.delete(callID)
+  for (const key of keys) {
+    const active = store.inFlightWrites.get(key)
+    if (active === undefined) continue
+    active.delete(callID)
+    if (active.size === 0) store.inFlightWrites.delete(key)
+  }
+}
+
+export function captureSnapshotToken(
+  teamID: string,
+  fileKey: string,
+): { rev: number; writeEpoch: number } | null {
+  if (hasInFlightWrite(fileKey)) return null
+  const team = store.teams.get(teamID)
+  return {
+    rev: team?.fileHistory.get(fileKey)?.rev ?? 0,
+    writeEpoch: store.writeEpochs.get(fileKey) ?? 0,
+  }
+}
+
+export function isSnapshotTokenValid(
+  teamID: string,
+  fileKey: string,
+  token: { rev: number; writeEpoch: number },
+): boolean {
+  if (hasInFlightWrite(fileKey)) return false
+  const team = store.teams.get(teamID)
+  return (
+    (team?.fileHistory.get(fileKey)?.rev ?? 0) === token.rev &&
+    (store.writeEpochs.get(fileKey) ?? 0) === token.writeEpoch
+  )
+}
+
+export function setPendingReadContents(
+  callID: string,
+  contents: ReadonlyMap<string, string>,
+): void {
+  store.pendingReadContents.set(callID, new Map(contents))
+}
+
+export function getPendingReadContents(callID: string): Map<string, string> | undefined {
+  return store.pendingReadContents.get(callID)
+}
+
+export function needsReadSnapshot(teamID: string, fileKey: string): boolean {
+  const team = store.teams.get(teamID)
+  if (team === undefined) return true
+  const history = team.fileHistory.get(fileKey)
+  if (history !== undefined) return !history.snapshots.has(history.rev)
+  return team.baselineSnapshots.get(fileKey) === undefined
+}
+
+function effectiveReadRevForFile(
+  readState: TeamFileReadState,
+  fileKey: string,
+  messageID: string | undefined,
+  entryReadRevByFile: ReadonlyMap<string, number> | undefined,
+): number {
+  let effective = readState.readRev
+  if (
+    messageID !== undefined &&
+    readState.advancedFromMessageID === messageID &&
+    readState.advancedFromRev !== undefined
+  ) {
+    effective = Math.min(effective, readState.advancedFromRev)
+  }
+  const entryRev = entryReadRevByFile?.get(fileKey)
+  if (entryRev !== undefined) effective = Math.min(effective, entryRev)
+  return effective
+}
+
+export function filesNeedingStaleDiffSnapshot(input: {
+  teamID: string
+  sessionID: string
+  files: ReadonlyArray<TeamFile>
+  messageID?: string
+  entryReadRevByFile?: ReadonlyMap<string, number>
+}): Array<{ file: TeamFile; rev: number }> {
+  const team = store.teams.get(input.teamID)
+  if (team === undefined) return []
+  const result: Array<{ file: TeamFile; rev: number }> = []
+  for (const file of input.files) {
+    const history = team.fileHistory.get(file.key)
+    if (history === undefined) continue
+    if (history.snapshots.has(history.rev)) continue
+    const readState = team.reads.get(input.sessionID)?.get(file.key)
+    if (readState === undefined) continue
+    const effectiveReadRev = effectiveReadRevForFile(
+      readState,
+      file.key,
+      input.messageID,
+      input.entryReadRevByFile,
+    )
+    if (effectiveReadRev >= history.rev) continue
+    const hasForeignEdit = history.edits.some(
+      (edit) => edit.rev > effectiveReadRev && edit.sessionID !== input.sessionID,
+    )
+    if (!hasForeignEdit) continue
+    const hasBase =
+      history.snapshots.has(effectiveReadRev) ||
+      (effectiveReadRev === 0 && team.baselineSnapshots.get(file.key) !== undefined)
+    if (!hasBase) continue
+    result.push({ file, rev: history.rev })
+  }
+  return result
+}
+
+export function filesNeedingBeforeWriteSnapshot(
+  teamID: string,
+  writerSessionID: string,
+  files: ReadonlyArray<TeamFile>,
+): Array<{ file: TeamFile; rev: number }> {
+  const team = store.teams.get(teamID)
+  if (team === undefined) return []
+  const result: Array<{ file: TeamFile; rev: number }> = []
+  for (const file of files) {
+    const history = team.fileHistory.get(file.key)
+    const currentRev = history?.rev ?? 0
+    if (history !== undefined) {
+      if (history.snapshots.has(currentRev)) continue
+    } else if (team.baselineSnapshots.get(file.key) !== undefined) {
+      continue
+    }
+    let needed = false
+    for (const [readerID, readFiles] of team.reads) {
+      if (readerID === writerSessionID || readerID === teamID) continue
+      if (readFiles.get(file.key)?.readRev === currentRev) {
+        needed = true
+        break
+      }
+    }
+    if (needed) result.push({ file, rev: currentRev })
+  }
+  return result
+}
+
+export function recordSnapshotIfRevisionMatches(
+  teamID: string,
+  fileKey: string,
+  expectedRev: number,
+  content: string,
+  expectedWriteEpoch?: number,
+): void {
+  const team = store.teams.get(teamID)
+  if (team === undefined) return
+  if (hasInFlightWrite(fileKey)) return
+  if (expectedWriteEpoch !== undefined && (store.writeEpochs.get(fileKey) ?? 0) !== expectedWriteEpoch) {
+    return
+  }
+  const history = team.fileHistory.get(fileKey)
+  const currentRev = history?.rev ?? 0
+  if (currentRev !== expectedRev) return
+  if (history !== undefined) setHistorySnapshot(history, expectedRev, content)
+  else if (expectedRev === 0) setBaselineSnapshot(team, fileKey, content)
 }
 
 function buildStaleRead(
@@ -463,6 +738,7 @@ export function recordFileReads(
   sessionID: string,
   files: ReadonlyArray<TeamFile>,
   callID?: string,
+  contentByFile?: ReadonlyMap<string, string>,
 ): void {
   const team = getOrCreateTeam(teamID)
   let captured: Map<string, number> | undefined
@@ -482,6 +758,16 @@ export function recordFileReads(
       const oldest = reads.keys().next().value
       if (oldest === undefined) break
       reads.delete(oldest)
+    }
+    const content = contentByFile?.get(file.key)
+    if (content !== undefined) {
+      const trusted =
+        (captured !== undefined && captured.has(file.key)) ||
+        (readRev === currentRev && !hasInFlightWrite(file.key))
+      if (trusted) {
+        if (history !== undefined) setHistorySnapshot(history, readRev, content)
+        else if (readRev === 0) setBaselineSnapshot(team, file.key, content)
+      }
     }
     if (
       history !== undefined &&
@@ -505,12 +791,18 @@ export function recordFileEdits(
   teamID: string,
   sessionID: string,
   files: ReadonlyArray<TeamFile>,
+  options?: {
+    beforeContentByFile?: ReadonlyMap<string, string>
+    afterContentByFile?: ReadonlyMap<string, string>
+  },
 ): void {
   const team = getOrCreateTeam(teamID)
   for (const file of files) {
     const existing = team.fileHistory.get(file.key)
     const nextRev = (existing?.rev ?? 0) + 1
     const now = Date.now()
+    const baseline =
+      team.baselineSnapshots.get(file.key) ?? options?.beforeContentByFile?.get(file.key)
     const history: TeamFileHistory =
       existing ??
       {
@@ -519,7 +811,9 @@ export function recordFileEdits(
         lastEditor: sessionID,
         lastEditAt: now,
         edits: [],
+        snapshots: new Map(),
       }
+    if (existing === undefined) setHistorySnapshot(history, 0, baseline)
     history.display = file.display
     history.rev = nextRev
     history.lastEditor = sessionID
@@ -528,7 +822,12 @@ export function recordFileEdits(
     if (history.edits.length > MAX_EDITS_PER_FILE) {
       history.edits.splice(0, history.edits.length - MAX_EDITS_PER_FILE)
     }
+    setHistorySnapshot(history, nextRev, options?.afterContentByFile?.get(file.key))
     team.fileHistory.set(file.key, history)
+    const reservation = team.reservations.get(file.key)
+    if (reservation !== undefined && reservation.sessionID === sessionID) {
+      team.reservations.delete(file.key)
+    }
 
     const reads = team.reads.get(sessionID) ?? new Map<string, TeamFileReadState>()
     reads.delete(file.key)
@@ -568,30 +867,153 @@ export function findStaleFilesForWrite(input: {
   sessionID: string
   files: ReadonlyArray<TeamFile>
   memberCreatedAt: number
+  currentContentByFile?: ReadonlyMap<string, string>
+  now?: number
+  messageID?: string
+  entryReadRevByFile?: ReadonlyMap<string, number>
 }): StaleFileRead[] {
   const team = store.teams.get(input.teamID)
   if (team === undefined) return []
+  const now = input.now ?? Date.now()
   const stale: StaleFileRead[] = []
+  const pushStale = (file: TeamFile, history: TeamFileHistory, baseRev: number): void => {
+    const diskContent = input.currentContentByFile?.get(file.key)
+    if (diskContent !== undefined) setHistorySnapshot(history, history.rev, diskContent)
+    const item = buildStaleRead(history, file, baseRev, input.sessionID)
+    const readState = team.reads.get(input.sessionID)?.get(file.key)
+    const baseContent =
+      readState !== undefined
+        ? history.snapshots.get(baseRev) ??
+          (baseRev === 0 ? team.baselineSnapshots.get(file.key) : undefined)
+        : undefined
+    const currentContent = diskContent ?? history.snapshots.get(history.rev)
+    const diffResult =
+      readState !== undefined && baseContent !== undefined && currentContent !== undefined
+        ? formatUnifiedDiff(baseContent, currentContent, {
+            filePath: file.display,
+            maxChars: MAX_STALE_DIFF_CHARS,
+          })
+        : null
+    if (diffResult !== null) {
+      item.diff = diffResult.diff
+      item.diffTruncated = diffResult.truncated
+    }
+    const existingReservation = team.reservations.get(file.key)
+    if (
+      existingReservation === undefined ||
+      existingReservation.expiresAt <= now ||
+      existingReservation.sessionID === input.sessionID
+    ) {
+      team.reservations.set(file.key, {
+        sessionID: input.sessionID,
+        expiresAt: now + STALE_RESERVATION_TTL_MS,
+      })
+      item.reservedMs = STALE_RESERVATION_TTL_MS
+    }
+    if (readState !== undefined && diffResult !== null && !diffResult.truncated) {
+      if (readState.readRev < history.rev) {
+        readState.advancedFromRev = baseRev
+        readState.advancedFromMessageID = input.messageID
+        readState.readRev = history.rev
+      }
+      const pending = team.pendingStaleNotices.get(input.sessionID)
+      pending?.delete(file.key)
+      if (pending !== undefined && pending.size === 0) team.pendingStaleNotices.delete(input.sessionID)
+      item.readRevAdvanced = true
+    } else {
+      item.readRevAdvanced = false
+    }
+    stale.push(item)
+  }
   for (const file of input.files) {
     const history = team.fileHistory.get(file.key)
     if (history === undefined) continue
     const readState = team.reads.get(input.sessionID)?.get(file.key)
     if (readState !== undefined) {
-      if (readState.readRev >= history.rev) continue
+      const effectiveReadRev = effectiveReadRevForFile(
+        readState,
+        file.key,
+        input.messageID,
+        input.entryReadRevByFile,
+      )
+      if (effectiveReadRev >= history.rev) continue
       const hasForeignEdit = history.edits.some(
-        (edit) => edit.rev > readState.readRev && edit.sessionID !== input.sessionID,
+        (edit) => edit.rev > effectiveReadRev && edit.sessionID !== input.sessionID,
       )
       if (!hasForeignEdit) continue
-      stale.push(buildStaleRead(history, file, readState.readRev, input.sessionID))
+      pushStale(file, history, effectiveReadRev)
       continue
     }
     const earliest = history.edits.find(
       (edit) => edit.at >= input.memberCreatedAt && edit.sessionID !== input.sessionID,
     )
     if (earliest === undefined) continue
-    stale.push(buildStaleRead(history, file, earliest.rev - 1, input.sessionID))
+    pushStale(file, history, earliest.rev - 1)
   }
   return stale
+}
+
+export function findReservedFilesForWrite(input: {
+  teamID: string
+  sessionID: string
+  files: ReadonlyArray<TeamFile>
+  now?: number
+}): ReservedFileConflict[] {
+  const team = store.teams.get(input.teamID)
+  if (team === undefined) return []
+  const now = input.now ?? Date.now()
+  const conflicts: ReservedFileConflict[] = []
+  for (const file of input.files) {
+    const reservation = team.reservations.get(file.key)
+    if (reservation === undefined) continue
+    if (reservation.expiresAt <= now) {
+      team.reservations.delete(file.key)
+      continue
+    }
+    if (reservation.sessionID === input.sessionID) continue
+    conflicts.push({
+      file,
+      holderSessionID: reservation.sessionID,
+      remainingMs: reservation.expiresAt - now,
+    })
+  }
+  return conflicts
+}
+
+function remainingSeconds(remainingMs: number): number {
+  return Math.max(1, Math.ceil(remainingMs / 1000))
+}
+
+export function formatReservedWriteError(input: {
+  teamID: string
+  tool: string
+  reservedFiles: ReadonlyArray<ReservedFileConflict>
+  readerSessionID?: string
+}): string {
+  if (input.reservedFiles.length === 0) return ''
+  if (input.reservedFiles.length === 1) {
+    const item = input.reservedFiles[0]
+    const label = teamMemberLabel(input.teamID, item.holderSessionID, input.readerSessionID)
+    const seconds = remainingSeconds(item.remainingMs)
+    return `Refusing to ${input.tool} ${item.file.display}: briefly reserved by ${label} (${seconds}s left) while retrying after a conflict. Work on another file or retry in a moment.`
+  }
+  const lines = [
+    `Refusing to ${input.tool}: files briefly reserved by siblings retrying after conflicts. Work on another file or retry in a moment.`,
+  ]
+  for (const item of input.reservedFiles) {
+    const label = teamMemberLabel(input.teamID, item.holderSessionID, input.readerSessionID)
+    const seconds = remainingSeconds(item.remainingMs)
+    lines.push(`- ${item.file.display} (reserved by ${label}, ${seconds}s left)`)
+  }
+  return lines.join('\n')
+}
+
+export function releaseSessionReservations(teamID: string, sessionID: string): void {
+  const team = store.teams.get(teamID)
+  if (team === undefined) return
+  for (const [key, reservation] of team.reservations) {
+    if (reservation.sessionID === sessionID) team.reservations.delete(key)
+  }
 }
 
 export function hasPendingStaleNotices(teamID: string, sessionID: string): boolean {
@@ -923,6 +1345,25 @@ function editorLabels(
     .join(', ')
 }
 
+function reservationSeconds(item: StaleFileRead): number | undefined {
+  return item.reservedMs === undefined ? undefined : Math.max(1, Math.ceil(item.reservedMs / 1000))
+}
+
+function staleWriteGuidance(item: StaleFileRead): string {
+  const seconds = reservationSeconds(item)
+  const reserveSuffix = seconds === undefined ? '' : ` It is briefly reserved for you for ${seconds}s.`
+  if (item.diff !== undefined) {
+    if (item.readRevAdvanced) {
+      return `Adjust your edit from the diff above and retry directly — no full re-read needed.${reserveSuffix}`
+    }
+    if (item.diffTruncated) {
+      return `The diff above was truncated; re-read the affected section and retry.${reserveSuffix}`
+    }
+    return `Use the diff above to update your edit and retry.${reserveSuffix}`
+  }
+  return `Re-read the file (or the section you are editing) and retry — the file is not locked.${reserveSuffix}`
+}
+
 export function formatStaleWriteError(input: {
   teamID: string
   tool: string
@@ -933,7 +1374,20 @@ export function formatStaleWriteError(input: {
   if (input.staleFiles.length === 1) {
     const item = input.staleFiles[0]
     const editors = editorLabels(input.teamID, item.editorSessionIDs, input.readerSessionID)
-    return `Refusing to ${input.tool} ${item.file.display}: edited by ${editors} since you last read it. Re-read the file (or the section you are editing) and retry — the file is not locked.`
+    const prefix = `Refusing to ${input.tool} ${item.file.display}: edited by ${editors} since you last read it.`
+    if (item.diff !== undefined) {
+      return [
+        prefix,
+        '',
+        'Changes since your last read:',
+        '```diff',
+        item.diff,
+        '```',
+        '',
+        staleWriteGuidance(item),
+      ].join('\n')
+    }
+    return `${prefix} ${staleWriteGuidance(item)}`
   }
   const lines = [
     `Refusing to ${input.tool}: files edited by siblings since you last read them. Re-read them and retry — none of these files are locked.`,
@@ -941,6 +1395,14 @@ export function formatStaleWriteError(input: {
   for (const item of input.staleFiles) {
     const editors = editorLabels(input.teamID, item.editorSessionIDs, input.readerSessionID)
     lines.push(`- ${item.file.display} (edited by ${editors})`)
+    if (item.diff !== undefined) {
+      lines.push('```diff')
+      lines.push(item.diff)
+      lines.push('```')
+      lines.push(staleWriteGuidance(item))
+    } else if (item.reservedMs !== undefined) {
+      lines.push(staleWriteGuidance(item))
+    }
   }
   return lines.join('\n')
 }
@@ -1156,11 +1618,12 @@ export function formatTeamStartupContext(input: {
 
 export function forgetTeamSession(sessionID: string): void {
   store.seededContexts.delete(sessionID)
-  for (const [, team] of store.teams.snapshot()) {
+  for (const [teamID, team] of store.teams.snapshot()) {
     team.reads.delete(sessionID)
     team.pendingStaleNotices.delete(sessionID)
     team.editedFiles.delete(sessionID)
     team.cursors.delete(sessionID)
+    releaseSessionReservations(teamID, sessionID)
   }
   store.members.delete(sessionID)
   store.teams.delete(sessionID)

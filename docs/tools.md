@@ -182,7 +182,7 @@ Completed loops are history-only and cannot be restarted. See [Loop System](loop
 
 ### `loop-check`
 
-Runs one lint, test, typecheck, or build command inside the active loop worktree, with the real exit code recorded. Only callable inside an active loop; inside a sandboxed loop it runs in the sandbox and refuses to run on the host when the sandbox is unavailable. It refuses a `cwd` that escapes the worktree and an empty command. Commands run through OpenCode's own `shell` tool (`src/host/v2-shell.ts`), so they are split, permission-checked, and routed into the sandbox exactly like any other shell command in the session, including `loop.permissions` and `sandbox.permissions` deny rules. A refused command is reported as a tool error and nothing is recorded.
+Runs one lint, test, typecheck, or build command inside the active loop worktree, with the real exit code recorded. Only the loop's current session may call it, not subagent sessions; a call outside an active loop or from a subagent is refused. Inside a sandboxed loop it runs in the sandbox and refuses to run on the host when the sandbox is unavailable. It refuses a `cwd` that escapes the worktree and an empty command. Commands run through OpenCode's own `shell` tool (`src/host/v2-shell.ts`), so they are split, permission-checked, and routed into the sandbox exactly like any other shell command in the session, including `loop.permissions` and `sandbox.permissions` deny rules. A refused command is reported as a tool error and nothing is recorded.
 
 Each run is stored in the `loop_checks` table (migration 166) with the command, normalized worktree-relative `cwd`, exit code, duration, the session and section index, and fingerprints of the worktree state before and after the run (`computeWorktreeState` in `src/utils/audit-snapshot.ts`). The full output is appended to `.forge/checks/<sessionId>.md` inside the worktree; the tool returns pass/fail with exit code or timeout, the report path, and only a short tail of the output (5 lines on pass, 60 on fail). Do not pipe commands to `tail`, `head`, or `grep`; Forge captures the whole output. For a search that must find nothing, prefix the command with `! `, for example `! rg -n "oldSymbol" src`.
 
@@ -195,6 +195,8 @@ Arguments:
 | `timeout` | Timeout in milliseconds; default 600000, maximum 1800000. |
 
 The command runs in the session's shell (bash inside a sandbox) after `set -o pipefail` (a shell without that option fails the check), with stdout and stderr combined. The result supports the coder handoff in `loop-handoff`, which compares each claimed command and `cwd` with the latest recorded run and the current worktree state. When the latest recorded run of the same command and `cwd` passed on exactly the current worktree state, whichever loop session ran it, `loop-check` returns that result without running the command again; a failed command always runs again.
+
+Only one check runs at a time per loop. If a check is already running, another `loop-check` call returns immediately with the active check's status (which session is running it, the command, `cwd`, and elapsed time) and queues the new command in the background with a ticket number and queue position. Queued checks run automatically one at a time as earlier checks finish, treating an identical queued command and `cwd` from the same session as a duplicate, and each result is delivered to the requesting session automatically via a follow-up prompt. The active and queued checks are shown in `team-read`, and `loop-handoff` waits for pending background checks to finish before recording the handoff. `loop-check` still returns an already-passing result on the same worktree state immediately, even while another check is running.
 
 ## Loop Handoff Tools
 
@@ -235,7 +237,7 @@ Both tools share these rules:
 - The last call wins: a second call in the same turn replaces the earlier pending record, and the reply says so.
 - A record is applied once and only by the session that wrote it. The loop never parses assistant text to decide that a turn ended.
 - `loop-handoff` is rejected in `post_action` with an error that says to use `loop-complete`; `loop-complete` is rejected outside `post_action`.
-- Agent availability: the `architect` agent excludes both tools and `loop-check`; the `auditor` subagent excludes both and `loop-check`; the `minion` subagent excludes both; the `lead-loop` and `auditor-loop` agents exclude `loop-complete` (and allow `loop-handoff` and `loop-check`); the `code-loop` agent excludes neither handoff tool; the `code` agent excludes neither handoff tool but excludes `loop-check`.
+- Agent availability: the `architect` agent excludes both tools and `loop-check`; the `auditor` subagent excludes both and `loop-check`; the `minion` subagent excludes both and `loop-check`; the `lead-loop` and `auditor-loop` agents exclude `loop-complete` (and allow `loop-handoff` and `loop-check`); the `code-loop` agent excludes neither handoff tool; the `code` agent excludes neither handoff tool but excludes `loop-check`.
 
 ## Team Tools
 

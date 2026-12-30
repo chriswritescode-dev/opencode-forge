@@ -66,7 +66,7 @@ Source: [`buildLeadLoopAgent()`](../src/agents/code.ts), [`buildPermissionRulese
 
 ## Minion restrictions
 
-The `minion` subagent implements exactly one scoped change and never delegates. It excludes the shared structural tools (`plan-write`, `plan-edit`, `execute-plan`, `question`, `loop-cancel`, `loop-status`), the loop-only review tools (`review-write`, `review-delete`), the loop phase tools (`loop-handoff`, `loop-complete`), and the nested-subagent tool. It may call `loop-check` inside a loop.
+The `minion` subagent implements exactly the part it is briefed on and never delegates. It excludes the shared structural tools (`plan-write`, `plan-edit`, `execute-plan`, `question`, `loop-cancel`, `loop-status`), the loop-only review tools (`review-write`, `review-delete`), the loop phase tools (`loop-handoff`, `loop-complete`), `loop-check`, and the nested-subagent tool. Only the loop's current session may call `loop-check`; subagents cannot.
 
 Source: [`buildMinionAgent()`](../src/agents/minion.ts).
 
@@ -80,7 +80,7 @@ Subagents launched under the same root session form a team, and every session un
 - **Completed entries.** When a subagent's session goes idle, Forge upserts a `completed` board entry with a one-line headline and its edited files, pushed to its siblings, and stores the full final report in `details` for `team-read`.
 - **Startup context.** Every child session receives a one-time `<team-context>` entry on its first turn: a concise usage guide plus recent board entries. Active sibling edits are queried on demand via `team-read`.
 
-Board entries persist in Forge's SQLite database across server restarts and are pruned when the root session is deleted or expires. Live read/edit revision tracking stays in server memory, and edits made through the shell or to workspace-external or temporary files are not tracked. The `code` agent's prompt allows up to eight concurrent `minion` subagents; the `lead-loop` prompt allows up to six.
+Board entries persist in Forge's SQLite database across server restarts and are pruned when the root session is deleted or expires. Live read/edit revision tracking stays in server memory, and edits made through the shell or to workspace-external or temporary files are not tracked. The `code` agent launches up to eight `minion` subagents at once, and the `lead-loop` agent up to six per section or fix round, including the parts that depend on each other. Each posts a `roster` note naming what each one owns. The minions propose interfaces to each other on the board, review the ones they use, and settle changes between themselves. A single-part change goes to one minion without a roster.
 
 ## Slash Commands
 
