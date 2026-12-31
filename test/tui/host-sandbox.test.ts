@@ -6,7 +6,7 @@ import type {
   ForgeHostSandboxStateOutput,
   ForgeToastInput,
 } from '../../src/host/forge-rpc'
-import { createHostSandboxToggle, type HostSandboxToggle } from '../../src/tui/host-sandbox'
+import { createHostSandboxToggle, STATE_READ_TIMEOUT_MS, STATE_RETRY_INITIAL_DELAY_MS, type HostSandboxToggle } from '../../src/tui/host-sandbox'
 import { deriveSessionSandboxDisplayStatus } from '../../src/tui/session-sandbox-store'
 
 describe('createHostSandboxToggle', () => {
@@ -500,6 +500,53 @@ describe('createHostSandboxToggle', () => {
       variant: 'success',
       message: 'Sandbox settings saved; they apply when a host-session sandbox next starts',
     })
+  })
+
+  test('a hung read does not block later refreshes', async () => {
+    vi.useFakeTimers()
+    const { toggle, readState } = setup({ sessionId: 's1', sessions: { s1: true } })
+    await vi.advanceTimersByTimeAsync(0)
+    const loaded = await readState()
+    if ('error' in loaded || !loaded.desired) throw new Error('expected a desired state')
+    readState.mockReturnValueOnce(new Promise(() => {}))
+    toggle.refresh()
+    readState.mockResolvedValue({
+      ...loaded,
+      applied: { version: 2, revision: loaded.desired.revision, running: true, error: null, appliedAt: 1 },
+    })
+    toggle.refresh()
+    await vi.advanceTimersByTimeAsync(STATE_READ_TIMEOUT_MS)
+    expect(deriveSessionSandboxDisplayStatus(toggle.preference(), 's1')).toBe('enabled')
+  })
+
+  test('stops retrying a failed read on success and on dispose', async () => {
+    vi.useFakeTimers()
+    const { toggle, readState } = setup({ sessionId: 's1' })
+    await vi.advanceTimersByTimeAsync(0)
+    readState.mockResolvedValueOnce({ error: 'location is starting' })
+    toggle.refresh()
+    await vi.advanceTimersByTimeAsync(STATE_RETRY_INITIAL_DELAY_MS)
+    const reads = readState.mock.calls.length
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(readState).toHaveBeenCalledTimes(reads)
+    readState.mockResolvedValue({ error: 'gone' })
+    toggle.refresh()
+    await vi.advanceTimersByTimeAsync(0)
+    toggle.dispose()
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(readState).toHaveBeenCalledTimes(reads + 1)
+  })
+
+  test('recovers from a failed read when the project has no stored sandbox state', async () => {
+    vi.useFakeTimers()
+    const { toggle, readState } = setup({ sessionId: 's1', hostSessionsDefault: false })
+    readState.mockResolvedValue({ error: 'location is starting' })
+    toggle.refresh()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(toggle.preference()?.unavailable).toBe(true)
+    readState.mockResolvedValue({ configEnabled: true, hostSessionsDefault: false, desired: null, applied: null, controller: null })
+    await vi.advanceTimersByTimeAsync(STATE_RETRY_INITIAL_DELAY_MS)
+    expect(toggle.preference()?.unavailable).toBeUndefined()
   })
 
   test('surfaces a read error and keeps the preference unavailable', async () => {

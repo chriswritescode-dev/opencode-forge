@@ -36,14 +36,17 @@ export interface HostSandboxToggle {
   dispose(): void
 }
 
+export const STATE_READ_TIMEOUT_MS = 15_000
+export const STATE_RETRY_INITIAL_DELAY_MS = 1_000
+const STATE_RETRY_MAX_DELAY_MS = 30_000
 const TOGGLE_ACK_TIMEOUT_MS = 15_000
 const OVERRIDES_ACK_TIMEOUT_MS = 120_000
 
 function preferencesEqual(a: SessionSandboxPreference | null, b: SessionSandboxPreference | null): boolean {
   if (a === b) return true
   if (!a || !b) return false
-  return JSON.stringify([a.desired, a.applied, a.controller, a.activeLoopSandboxes, a.hostSessionsDefault])
-    === JSON.stringify([b.desired, b.applied, b.controller, b.activeLoopSandboxes, b.hostSessionsDefault])
+  return JSON.stringify([a.desired, a.applied, a.controller, a.activeLoopSandboxes, a.hostSessionsDefault, a.unavailable])
+    === JSON.stringify([b.desired, b.applied, b.controller, b.activeLoopSandboxes, b.hostSessionsDefault, b.unavailable])
 }
 
 function preferenceFrom(state: ForgeRpcError): SessionSandboxPreference
@@ -139,9 +142,34 @@ export function createHostSandboxToggle(deps: HostSandboxToggleDeps): HostSandbo
     }
   }
 
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let retryDelayMs = STATE_RETRY_INITIAL_DELAY_MS
+
+  const readStateWithTimeout = async (): Promise<ForgeHostSandboxStateOutput> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        deps.readState(),
+        new Promise<ForgeRpcError>((resolve) => {
+          timer = setTimeout(() => resolve({ error: 'sandbox state read timed out' }), STATE_READ_TIMEOUT_MS)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   const refresh = async (): Promise<void> => {
-    const next = preferenceFrom(await deps.readState())
+    clearTimeout(retryTimer)
+    const state = await readStateWithTimeout()
     if (lifecycle.signal.aborted) return
+    if ('error' in state) {
+      retryTimer = setTimeout(coordinator.trigger, retryDelayMs)
+      retryDelayMs = Math.min(retryDelayMs * 2, STATE_RETRY_MAX_DELAY_MS)
+    } else {
+      retryDelayMs = STATE_RETRY_INITIAL_DELAY_MS
+    }
+    const next = preferenceFrom(state)
     setPreference(next)
     settleWaiter(next)
   }
@@ -276,6 +304,7 @@ export function createHostSandboxToggle(deps: HostSandboxToggleDeps): HostSandbo
     setOverrides,
     dispose() {
       lifecycle.abort()
+      clearTimeout(retryTimer)
       waiter?.cancel()
       coordinator.dispose()
     },

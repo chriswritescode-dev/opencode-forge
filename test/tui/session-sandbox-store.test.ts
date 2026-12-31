@@ -166,6 +166,15 @@ describe('session-sandbox-store', () => {
       }, 'sess-1')).toBe('enabled')
     })
 
+    test('shows the loop sandbox state for a subagent of a loop session', () => {
+      expect(deriveSessionSandboxDisplayStatus({
+        desired: null,
+        applied: null,
+        activeLoopSandboxes: { lead: true },
+        hostSessionsDefault: false,
+      }, 'minion', (id) => (id === 'minion' ? 'lead' : null))).toBe('enabled')
+    })
+
     test('uses loop sandbox state before the per-session preference', () => {
       expect(deriveSessionSandboxDisplayStatus({
         desired: desired({ sessions: { 'sess-1': true } }),
