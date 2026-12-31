@@ -32,21 +32,28 @@ export function isHostSandboxRunning(pref: SessionSandboxPreference): boolean {
 
 export type ParentSessionIdResolver = (sessionId: string) => string | null | undefined
 
+function findInheritedSetting(
+  settings: Record<string, boolean> | undefined,
+  sessionId: string,
+  getParentSessionId?: ParentSessionIdResolver,
+): boolean | undefined {
+  if (!settings) return undefined
+  const visited = new Set<string>()
+  let current: string | null | undefined = sessionId
+  while (current !== null && current !== undefined && !visited.has(current)) {
+    visited.add(current)
+    if (Object.hasOwn(settings, current)) return settings[current]
+    current = getParentSessionId?.(current)
+  }
+  return undefined
+}
+
 export function isSessionSandboxWanted(
   pref: SessionSandboxPreference,
   sessionId: string,
   getParentSessionId?: ParentSessionIdResolver,
 ): boolean {
-  const sessions = pref.desired?.sessions
-  if (!sessions) return pref.hostSessionsDefault
-  const visited = new Set<string>()
-  let current: string | null | undefined = sessionId
-  while (current !== null && current !== undefined && !visited.has(current)) {
-    visited.add(current)
-    if (Object.hasOwn(sessions, current)) return sessions[current]
-    current = getParentSessionId?.(current)
-  }
-  return pref.hostSessionsDefault
+  return findInheritedSetting(pref.desired?.sessions, sessionId, getParentSessionId) ?? pref.hostSessionsDefault
 }
 
 export function isSessionSandboxPreferenceSettled(pref: SessionSandboxPreference): boolean {
@@ -64,9 +71,10 @@ export function deriveSessionSandboxDisplayStatus(
   getParentSessionId?: ParentSessionIdResolver,
 ): SessionSandboxDisplayStatus {
   if (!pref) return 'disabled'
-  if (sessionId && pref.activeLoopSandboxes && Object.hasOwn(pref.activeLoopSandboxes, sessionId)) {
-    return pref.activeLoopSandboxes[sessionId] ? 'enabled' : 'disabled'
-  }
+  const loopSandbox = sessionId
+    ? findInheritedSetting(pref.activeLoopSandboxes, sessionId, getParentSessionId)
+    : undefined
+  if (loopSandbox !== undefined) return loopSandbox ? 'enabled' : 'disabled'
   const wanted = sessionId
     ? isSessionSandboxWanted(pref, sessionId, getParentSessionId)
     : isSessionSandboxDefaultEnabled(pref.desired, pref.hostSessionsDefault)
