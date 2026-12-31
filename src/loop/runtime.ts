@@ -504,6 +504,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     let remaining: string[] | null = childSessions
     for (let round = 0; round < MAX_RETRIES; round++) {
       await abortChildSessions(state, remaining ?? [])
+      cancelLoopChecks(projectId, state.loopName)
       try {
         await client.session.abort({ sessionID: state.sessionId, directory: state.worktreeDir })
       } catch (err) {
@@ -2775,6 +2776,8 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         if (state.status !== 'running') return { kind: 'ended', status: state.status }
         if (terminatingLoops.has(name) || pendingCodeGraphSnapshots.has(stateLockKey(name))) return { kind: 'in_transition' }
 
+        cancelLoopChecks(projectId, name)
+
         let childSessions: string[] = []
         try {
           childSessions = await findBusyChildSessions(state)
@@ -2792,12 +2795,12 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         clearHandoffDeferTimer(name)
         coalescedLimitSessions.delete(name)
         pendingReviewStarts.delete(name)
-        cancelLoopChecks(projectId, name)
         watchdog.stop(name)
         clearPromptPending(projectId, name, logger)
         clearPromptInFlight(projectId, name)
 
         loopService.setStatus(name, 'paused')
+        cancelLoopChecks(projectId, name)
         logger.log(`Loop: paused loop=${name} session=${state.sessionId}`)
         return { kind: 'paused' }
       })
