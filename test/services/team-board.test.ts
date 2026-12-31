@@ -9,10 +9,18 @@ import { createMockLogger } from '../helpers/logger'
 import { createTestDb } from '../helpers/test-db'
 import { processShared } from '../../src/utils/process-shared'
 import {
+  beginFileWrites,
   captureFileReadRevisions,
+  captureSessionReadRevs,
+  captureSnapshotToken,
   clearPendingReadRevisions,
+  endFileWrites,
+  filesNeedingBeforeWriteSnapshot,
+  filesNeedingStaleDiffSnapshot,
+  findReservedFilesForWrite,
   findStaleFilesForWrite,
   forgetTeamSession,
+  formatReservedWriteError,
   formatStaleWriteError,
   formatTeamEvents,
   formatTeamStartupContext,
@@ -21,6 +29,7 @@ import {
   hasTeam,
   hasTeamContextSeeded,
   hasUnseenTeamEvents,
+  isSnapshotTokenValid,
   listActiveEdits,
   markTeamContextSeeded,
   MAX_DISPLAYED_EDITS_PER_SIBLING,
@@ -31,10 +40,13 @@ import {
   readTeamBoard,
   recordFileEdits,
   recordFileReads,
+  recordSnapshotIfRevisionMatches,
   registerTeamBoardRepo,
+  releaseSessionReservations,
   resetTeamBoard,
   resolveTeamLiveness,
   resolveTeamMember,
+  STALE_RESERVATION_TTL_MS,
   takeStaleReads,
   takeTeamEvents,
   teamIdFor,
@@ -65,7 +77,7 @@ function sessionLookup(sessions: Record<string, Session | undefined>) {
 }
 
 function boardStore() {
-  return processShared('team-board.v7', () => {
+  return processShared('team-board.v8', () => {
     throw new Error('team board store missing')
   })
 }
@@ -690,7 +702,9 @@ describe('team-board file edits and reads', () => {
         files: [fileA],
         memberCreatedAt: 0,
       }),
-    ).toEqual([{ file: fileA, editorSessionIDs: ['b'] }])
+    ).toEqual([
+      { file: fileA, editorSessionIDs: ['b'], readRevAdvanced: false, reservedMs: 15000 },
+    ])
   })
 })
 
@@ -714,7 +728,9 @@ describe('team-board stale writes', () => {
         files: [fileA],
         memberCreatedAt: 0,
       }),
-    ).toEqual([{ file: fileA, editorSessionIDs: ['b'] }])
+    ).toEqual([
+      { file: fileA, editorSessionIDs: ['b'], readRevAdvanced: false, reservedMs: 15000 },
+    ])
   })
 
   test('findStaleFilesForWrite collects all foreign editors since the last read', () => {
@@ -729,7 +745,9 @@ describe('team-board stale writes', () => {
         files: [fileA],
         memberCreatedAt: 0,
       }),
-    ).toEqual([{ file: fileA, editorSessionIDs: ['b', 'c'] }])
+    ).toEqual([
+      { file: fileA, editorSessionIDs: ['b', 'c'], readRevAdvanced: false, reservedMs: 15000 },
+    ])
 
     recordFileReads('root', 'a', [fileA])
     recordFileEdits('root', 'd', [fileA])
@@ -741,7 +759,9 @@ describe('team-board stale writes', () => {
         files: [fileA],
         memberCreatedAt: 0,
       }),
-    ).toEqual([{ file: fileA, editorSessionIDs: ['d'] }])
+    ).toEqual([
+      { file: fileA, editorSessionIDs: ['d'], readRevAdvanced: false, reservedMs: 15000 },
+    ])
   })
 
   test('an unread sibling is stale only when a foreign edit happened after it was created', () => {
@@ -756,7 +776,9 @@ describe('team-board stale writes', () => {
         files: [fileA],
         memberCreatedAt: 1000,
       }),
-    ).toEqual([{ file: fileA, editorSessionIDs: ['b'] }])
+    ).toEqual([
+      { file: fileA, editorSessionIDs: ['b'], readRevAdvanced: false, reservedMs: 15000 },
+    ])
     expect(
       findStaleFilesForWrite({
         teamID: 'root',
@@ -865,7 +887,7 @@ describe('team-board stale write formatting', () => {
     })
 
     expect(formatStaleWriteError({ teamID: 'root', tool: 'edit', staleFiles: stale })).toBe(
-      'Refusing to edit src/a.ts: edited by b since you last read it. Re-read the file (or the section you are editing) and retry — the file is not locked.',
+      'Refusing to edit src/a.ts: edited by b since you last read it. Re-read the file (or the section you are editing) and retry — the file is not locked. It is briefly reserved for you for 15s.',
     )
   })
 
@@ -883,13 +905,560 @@ describe('team-board stale write formatting', () => {
       [
         'Refusing to edit: files edited by siblings since you last read them. Re-read them and retry — none of these files are locked.',
         '- src/a.ts (edited by b)',
+        'Re-read the file (or the section you are editing) and retry — the file is not locked. It is briefly reserved for you for 15s.',
         '- src/b.ts (edited by b)',
+        'Re-read the file (or the section you are editing) and retry — the file is not locked. It is briefly reserved for you for 15s.',
       ].join('\n'),
     )
   })
 
   test('formatStaleWriteError ignores an empty stale list', () => {
     expect(formatStaleWriteError({ teamID: 'root', tool: 'edit', staleFiles: [] })).toBe('')
+  })
+})
+
+describe('team-board STORM stale writes', () => {
+  beforeEach(() => {
+    resetTeamBoard()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  test('findStaleFilesForWrite includes the exact unified diff and grants a 15s reservation', () => {
+    const before = 'line1\nline2\nline3\n'
+    const after = 'line1\nline2 changed\nline3\n'
+    recordFileReads('root', 'a', [fileA], undefined, new Map([[fileA.key, before]]))
+    recordFileEdits('root', 'b', [fileA], {
+      beforeContentByFile: new Map([[fileA.key, before]]),
+      afterContentByFile: new Map([[fileA.key, after]]),
+    })
+    const now = 10_000
+    const stale = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileA.key, after]]),
+      now,
+    })
+    const expectedDiff = [
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,3 +1,3 @@',
+      ' line1',
+      '-line2',
+      '+line2 changed',
+      ' line3',
+    ].join('\n')
+
+    expect(stale).toEqual([
+      {
+        file: fileA,
+        editorSessionIDs: ['b'],
+        diff: expectedDiff,
+        diffTruncated: false,
+        readRevAdvanced: true,
+        reservedMs: STALE_RESERVATION_TTL_MS,
+      },
+    ])
+    expect(boardStore().teams.get('root')!.reservations.get(fileA.key)).toEqual({
+      sessionID: 'a',
+      expiresAt: now + STALE_RESERVATION_TTL_MS,
+    })
+    const message = formatStaleWriteError({ teamID: 'root', tool: 'edit', staleFiles: stale })
+    expect(message).toContain('Refusing to edit src/a.ts: edited by b since you last read it.')
+    expect(message).toContain(`\`\`\`diff\n${expectedDiff}\n\`\`\``)
+    expect(message).toContain(
+      'Adjust your edit from the diff above and retry directly — no full re-read needed.',
+    )
+    expect(message).toContain('It is briefly reserved for you for 15s.')
+  })
+
+  test('an untruncated diff advances readRev so an immediate retry succeeds and releases the reservation', () => {
+    const before = 'a\nb\nc\n'
+    const after = 'a\nB\nc\n'
+    recordFileReads('root', 'a', [fileA], undefined, new Map([[fileA.key, before]]))
+    recordFileEdits('root', 'b', [fileA], {
+      beforeContentByFile: new Map([[fileA.key, before]]),
+      afterContentByFile: new Map([[fileA.key, after]]),
+    })
+    const stale = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileA.key, after]]),
+    })
+
+    expect(stale[0]?.readRevAdvanced).toBe(true)
+    expect(boardStore().teams.get('root')!.reads.get('a')?.get('f1')?.readRev).toBe(1)
+    expect(boardStore().teams.get('root')!.reservations.has(fileA.key)).toBe(true)
+    expect(
+      findStaleFilesForWrite({
+        teamID: 'root',
+        sessionID: 'a',
+        files: [fileA],
+        memberCreatedAt: 0,
+        currentContentByFile: new Map([[fileA.key, after]]),
+      }),
+    ).toEqual([])
+
+    recordFileEdits('root', 'a', [fileA], {
+      afterContentByFile: new Map([[fileA.key, 'a\nB2\nc\n']]),
+    })
+
+    expect(boardStore().teams.get('root')!.reservations.has(fileA.key)).toBe(false)
+  })
+
+  test('a post-rejection reservation blocks sibling writes with the holder label and remaining seconds', async () => {
+    const get = vi.fn(async ({ sessionID }: { sessionID: string }) => {
+      if (sessionID === 'a') return sessionInfo({ id: 'a', title: 'Theater' })
+      throw new Error('missing')
+    })
+    const { client } = createFakeForgeClient({ session: { get } })
+    await resolveTeamMember(client, 'a')
+    recordFileReads('root', 'a', [fileA])
+    recordFileEdits('root', 'b', [fileA])
+    const now = 10_000
+    findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      now,
+    })
+    const conflicts = findReservedFilesForWrite({
+      teamID: 'root',
+      sessionID: 'b',
+      files: [fileA],
+      now: now + 3000,
+    })
+
+    expect(conflicts).toEqual([
+      { file: fileA, holderSessionID: 'a', remainingMs: 12_000 },
+    ])
+    expect(
+      formatReservedWriteError({
+        teamID: 'root',
+        tool: 'edit',
+        reservedFiles: conflicts,
+        readerSessionID: 'b',
+      }),
+    ).toBe(
+      'Refusing to edit src/a.ts: briefly reserved by Theater (12s left) while retrying after a conflict. Work on another file or retry in a moment.',
+    )
+    expect(
+      findReservedFilesForWrite({
+        teamID: 'root',
+        sessionID: 'a',
+        files: [fileA],
+        now: now + 3000,
+      }),
+    ).toEqual([])
+  })
+
+  test('reservations expire after the TTL and release on explicit release or session forget', () => {
+    const now = 5000
+    recordFileReads('root', 'a', [fileA])
+    recordFileEdits('root', 'b', [fileA])
+    findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      now,
+    })
+
+    expect(
+      findReservedFilesForWrite({
+        teamID: 'root',
+        sessionID: 'b',
+        files: [fileA],
+        now: now + STALE_RESERVATION_TTL_MS - 1,
+      }),
+    ).toHaveLength(1)
+    expect(
+      findReservedFilesForWrite({
+        teamID: 'root',
+        sessionID: 'b',
+        files: [fileA],
+        now: now + STALE_RESERVATION_TTL_MS,
+      }),
+    ).toEqual([])
+    expect(boardStore().teams.get('root')!.reservations.has(fileA.key)).toBe(false)
+
+    resetTeamBoard()
+    recordFileReads('root', 'a', [fileA])
+    recordFileEdits('root', 'b', [fileA])
+    findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      now,
+    })
+    releaseSessionReservations('root', 'a')
+    expect(boardStore().teams.get('root')!.reservations.has(fileA.key)).toBe(false)
+
+    resetTeamBoard()
+    recordFileReads('root', 'a', [fileA])
+    recordFileEdits('root', 'b', [fileA])
+    findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      now,
+    })
+    forgetTeamSession('a')
+    expect(boardStore().teams.get('root')!.reservations.has(fileA.key)).toBe(false)
+  })
+
+  test('a truncated diff does not advance readRev and still grants the reservation', () => {
+    const before = Array.from({ length: 300 }, (_, index) => `old line ${index}`).join('\n')
+    const after = Array.from({ length: 300 }, (_, index) => `new line ${index}`).join('\n')
+    recordFileReads('root', 'a', [fileA], undefined, new Map([[fileA.key, before]]))
+    recordFileEdits('root', 'b', [fileA], {
+      beforeContentByFile: new Map([[fileA.key, before]]),
+      afterContentByFile: new Map([[fileA.key, after]]),
+    })
+    const stale = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileA.key, after]]),
+    })
+
+    expect(stale).toHaveLength(1)
+    expect(stale[0]?.diffTruncated).toBe(true)
+    expect(stale[0]?.diff?.endsWith('\n... (diff truncated)')).toBe(true)
+    expect(stale[0]?.readRevAdvanced).toBe(false)
+    expect(stale[0]?.reservedMs).toBe(STALE_RESERVATION_TTL_MS)
+    expect(boardStore().teams.get('root')!.reads.get('a')?.get('f1')?.readRev).toBe(0)
+    const message = formatStaleWriteError({ teamID: 'root', tool: 'edit', staleFiles: stale })
+    expect(message).toContain('The diff above was truncated; re-read the affected section and retry.')
+    expect(message).toContain('It is briefly reserved for you for 15s.')
+    expect(
+      findStaleFilesForWrite({
+        teamID: 'root',
+        sessionID: 'a',
+        files: [fileA],
+        memberCreatedAt: 0,
+        currentContentByFile: new Map([[fileA.key, after]]),
+      }),
+    ).toHaveLength(1)
+  })
+
+  test('an unread file gets no diff and no read state while still granting a reservation', () => {
+    recordFileEdits('root', 'b', [fileA], {
+      afterContentByFile: new Map([[fileA.key, 'now']]),
+    })
+    const stale = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileA.key, 'now']]),
+    })
+
+    expect(stale).toEqual([
+      { file: fileA, editorSessionIDs: ['b'], readRevAdvanced: false, reservedMs: 15000 },
+    ])
+    expect(boardStore().teams.get('root')!.reads.get('a')).toBeUndefined()
+    expect(boardStore().teams.get('root')!.reservations.has(fileA.key)).toBe(true)
+  })
+
+  test('binary and oversized snapshots are skipped without a diff while still reserving the file', () => {
+    const binaryBefore = 'a\u0000b'
+    const binaryAfter = 'c\u0000d'
+    recordFileReads('root', 'a', [fileA], undefined, new Map([[fileA.key, binaryBefore]]))
+    recordFileEdits('root', 'b', [fileA], {
+      beforeContentByFile: new Map([[fileA.key, binaryBefore]]),
+      afterContentByFile: new Map([[fileA.key, binaryAfter]]),
+    })
+    const binaryStale = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileA.key, binaryAfter]]),
+    })
+
+    expect(binaryStale[0]?.diff).toBeUndefined()
+    expect(binaryStale[0]?.reservedMs).toBe(15000)
+    expect(binaryStale[0]?.readRevAdvanced).toBe(false)
+    const team = boardStore().teams.get('root')!
+    expect(team.baselineSnapshots.get(fileA.key)).toBeUndefined()
+    expect(team.fileHistory.get(fileA.key)?.snapshots.size).toBe(0)
+
+    resetTeamBoard()
+    const oversized = 'x'.repeat(256 * 1024 + 1)
+    recordFileReads('root', 'a', [fileB], undefined, new Map([[fileB.key, oversized]]))
+    recordFileEdits('root', 'b', [fileB], {
+      beforeContentByFile: new Map([[fileB.key, oversized]]),
+      afterContentByFile: new Map([[fileB.key, `${oversized}y`]]),
+    })
+    const oversizedStale = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileB],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileB.key, `${oversized}y`]]),
+    })
+
+    expect(oversizedStale[0]?.diff).toBeUndefined()
+    expect(oversizedStale[0]?.reservedMs).toBe(15000)
+    expect(oversizedStale[0]?.readRevAdvanced).toBe(false)
+    const oversizedTeam = boardStore().teams.get('root')!
+    expect(oversizedTeam.baselineSnapshots.get(fileB.key)).toBeUndefined()
+    expect(oversizedTeam.fileHistory.get(fileB.key)?.snapshots.size).toBe(0)
+  })
+
+  test('file snapshots stay bounded keeping rev 0 and the latest revisions', () => {
+    const contents = (rev: number): string => `content ${rev}`
+    recordFileReads('root', 'a', [fileA], undefined, new Map([[fileA.key, contents(0)]]))
+    for (let rev = 1; rev <= 12; rev += 1) {
+      recordFileEdits('root', 'z', [fileA], {
+        beforeContentByFile: new Map([[fileA.key, contents(rev - 1)]]),
+        afterContentByFile: new Map([[fileA.key, contents(rev)]]),
+      })
+    }
+    const history = boardStore().teams.get('root')!.fileHistory.get(fileA.key)!
+
+    expect(history.snapshots.size).toBe(8)
+    expect(history.snapshots.has(0)).toBe(true)
+    expect(history.snapshots.has(12)).toBe(true)
+    expect(history.snapshots.has(6)).toBe(true)
+    expect(history.snapshots.has(5)).toBe(false)
+  })
+
+  test('a readRev advance stays stale for the same messageID until a new messageID arrives', () => {
+    const before = 'line1\nline2\n'
+    const after = 'line1\nline2 changed\n'
+    recordFileReads('root', 'a', [fileA], undefined, new Map([[fileA.key, before]]))
+    recordFileEdits('root', 'b', [fileA], {
+      beforeContentByFile: new Map([[fileA.key, before]]),
+      afterContentByFile: new Map([[fileA.key, after]]),
+    })
+    expect(captureSessionReadRevs('root', 'a', [fileA])).toEqual(new Map([[fileA.key, 0]]))
+    expect(captureSessionReadRevs('root', 'ghost', [fileA])).toEqual(new Map())
+
+    const first = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileA.key, after]]),
+      messageID: 'msg_1',
+    })
+    expect(first).toHaveLength(1)
+    expect(first[0]?.readRevAdvanced).toBe(true)
+    expect(boardStore().teams.get('root')!.reads.get('a')?.get('f1')).toMatchObject({
+      readRev: 1,
+      advancedFromRev: 0,
+      advancedFromMessageID: 'msg_1',
+    })
+
+    const sameTurn = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileA.key, after]]),
+      messageID: 'msg_1',
+    })
+    expect(sameTurn).toHaveLength(1)
+    expect(sameTurn[0]?.readRevAdvanced).toBe(true)
+    expect(sameTurn[0]?.diff).toContain('+line2 changed')
+
+    const concurrent = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileA.key, after]]),
+      entryReadRevByFile: new Map([[fileA.key, 0]]),
+    })
+    expect(concurrent).toHaveLength(1)
+
+    const nextTurn = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileA.key, after]]),
+      messageID: 'msg_2',
+      entryReadRevByFile: new Map([[fileA.key, 1]]),
+    })
+    expect(nextTurn).toEqual([])
+  })
+})
+
+describe('team-board lazy snapshot queries', () => {
+  beforeEach(() => {
+    resetTeamBoard()
+  })
+
+  test('filesNeedingStaleDiffSnapshot selects stale read files with a cached base snapshot', () => {
+    expect(
+      filesNeedingStaleDiffSnapshot({
+        teamID: 'ghost',
+        sessionID: 'a',
+        files: [fileA],
+      }),
+    ).toEqual([])
+
+    const before = 'one\ntwo\n'
+    recordFileReads('root', 'a', [fileA], undefined, new Map([[fileA.key, before]]))
+    recordFileEdits('root', 'b', [fileA])
+
+    expect(
+      filesNeedingStaleDiffSnapshot({
+        teamID: 'root',
+        sessionID: 'a',
+        files: [fileA],
+      }),
+    ).toEqual([{ file: fileA, rev: 1 }])
+    expect(
+      filesNeedingStaleDiffSnapshot({
+        teamID: 'root',
+        sessionID: 'newcomer',
+        files: [fileA],
+      }),
+    ).toEqual([])
+
+    recordSnapshotIfRevisionMatches('root', fileA.key, 1, 'cached')
+    expect(
+      filesNeedingStaleDiffSnapshot({
+        teamID: 'root',
+        sessionID: 'a',
+        files: [fileA],
+      }),
+    ).toEqual([])
+
+    recordFileReads('root', 'c', [fileB], undefined, new Map([[fileB.key, before]]))
+    recordFileEdits('root', 'c', [fileB])
+    expect(
+      filesNeedingStaleDiffSnapshot({
+        teamID: 'root',
+        sessionID: 'c',
+        files: [fileB],
+      }),
+    ).toEqual([])
+
+    resetTeamBoard()
+    recordFileReads('root', 'a', [fileA])
+    recordFileEdits('root', 'b', [fileA])
+    expect(
+      filesNeedingStaleDiffSnapshot({
+        teamID: 'root',
+        sessionID: 'a',
+        files: [fileA],
+      }),
+    ).toEqual([])
+  })
+
+  test('filesNeedingBeforeWriteSnapshot only asks when another reader lacks the current snapshot', () => {
+    expect(filesNeedingBeforeWriteSnapshot('ghost', 'c', [fileA])).toEqual([])
+
+    recordFileEdits('root', 'b', [fileA])
+    expect(filesNeedingBeforeWriteSnapshot('root', 'b', [fileA])).toEqual([])
+
+    recordFileReads('root', 'a', [fileA])
+    for (const writer of ['a', 'b', 'c', 'root']) {
+      expect(filesNeedingBeforeWriteSnapshot('root', writer, [fileA])).toEqual([
+        { file: fileA, rev: 1 },
+      ])
+    }
+
+    recordSnapshotIfRevisionMatches('root', fileA.key, 1, 'tree')
+    for (const writer of ['a', 'b', 'c', 'root']) {
+      expect(filesNeedingBeforeWriteSnapshot('root', writer, [fileA])).toEqual([])
+    }
+
+    resetTeamBoard()
+    recordFileReads('root', 'a', [fileB])
+    expect(filesNeedingBeforeWriteSnapshot('root', 'c', [fileB])).toEqual([
+      { file: fileB, rev: 0 },
+    ])
+    recordSnapshotIfRevisionMatches('root', fileB.key, 0, 'base')
+    expect(filesNeedingBeforeWriteSnapshot('root', 'c', [fileB])).toEqual([])
+  })
+
+  test('recordSnapshotIfRevisionMatches caches only when the revision still matches', () => {
+    recordSnapshotIfRevisionMatches('ghost', fileA.key, 0, 'ignored')
+
+    recordFileEdits('root', 'b', [fileA])
+    recordFileEdits('root', 'b', [fileA])
+    recordSnapshotIfRevisionMatches('root', fileA.key, 1, 'stale')
+    recordSnapshotIfRevisionMatches('root', fileA.key, 2, 'latest')
+    recordSnapshotIfRevisionMatches('root', fileA.key, 2, 'overwrite')
+
+    const history = boardStore().teams.get('root')!.fileHistory.get(fileA.key)!
+    expect(history.snapshots.get(1)).toBeUndefined()
+    expect(history.snapshots.get(2)).toBe('latest')
+
+    recordSnapshotIfRevisionMatches('root', fileB.key, 1, 'wrong-rev')
+    expect(boardStore().teams.get('root')!.baselineSnapshots.get(fileB.key)).toBeUndefined()
+    recordSnapshotIfRevisionMatches('root', fileB.key, 0, 'base')
+    recordSnapshotIfRevisionMatches('root', fileB.key, 0, 'overwrite')
+    expect(boardStore().teams.get('root')!.baselineSnapshots.get(fileB.key)).toBe('base')
+  })
+
+  test('in-flight writes and write epoch bumps reject snapshot tokens and contents', () => {
+    postNote('root', 'a', 'seed')
+    const initial = captureSnapshotToken('root', fileA.key)
+    expect(initial).toEqual({ rev: 0, writeEpoch: 0 })
+    expect(isSnapshotTokenValid('root', fileA.key, initial!)).toBe(true)
+
+    beginFileWrites('root', 'write_1', [fileA.key])
+    expect(captureSnapshotToken('root', fileA.key)).toBeNull()
+    expect(isSnapshotTokenValid('root', fileA.key, initial!)).toBe(false)
+    recordSnapshotIfRevisionMatches('root', fileA.key, 0, 'during', initial!.writeEpoch)
+    expect(boardStore().teams.get('root')!.baselineSnapshots.get(fileA.key)).toBeUndefined()
+
+    endFileWrites('write_1')
+    expect(captureSnapshotToken('root', fileA.key)).toEqual({ rev: 0, writeEpoch: 1 })
+    expect(isSnapshotTokenValid('root', fileA.key, initial!)).toBe(false)
+    recordSnapshotIfRevisionMatches('root', fileA.key, 0, 'stale-epoch', initial!.writeEpoch)
+    expect(boardStore().teams.get('root')!.baselineSnapshots.get(fileA.key)).toBeUndefined()
+
+    const fresh = captureSnapshotToken('root', fileA.key)!
+    recordSnapshotIfRevisionMatches('root', fileA.key, 0, 'fresh', fresh.writeEpoch)
+    expect(boardStore().teams.get('root')!.baselineSnapshots.get(fileA.key)).toBe('fresh')
+
+    beginFileWrites('root', 'write_2', [fileB.key])
+    expect(captureSnapshotToken('root', fileB.key)).toBeNull()
+    clearPendingReadRevisions('write_2')
+    expect(captureSnapshotToken('root', fileB.key)).toEqual({ rev: 0, writeEpoch: 1 })
+
+    beginFileWrites('root', 'write_3', [fileC.key])
+    recordFileReads('root', 'a', [fileC], 'read_c', new Map([[fileC.key, 'during']]))
+    expect(boardStore().teams.get('root')!.baselineSnapshots.get(fileC.key)).toBeUndefined()
+    clearPendingReadRevisions('write_3')
+  })
+
+  test('findStaleFilesForWrite caches currentContent at the history revision', () => {
+    const before = 'one\ntwo\n'
+    const after = 'one\nTWO\n'
+    recordFileReads('root', 'a', [fileA], undefined, new Map([[fileA.key, before]]))
+    recordFileEdits('root', 'b', [fileA])
+
+    const stale = findStaleFilesForWrite({
+      teamID: 'root',
+      sessionID: 'a',
+      files: [fileA],
+      memberCreatedAt: 0,
+      currentContentByFile: new Map([[fileA.key, after]]),
+    })
+
+    expect(stale[0]?.diff).toContain('-two')
+    expect(stale[0]?.diff).toContain('+TWO')
+    const history = boardStore().teams.get('root')!.fileHistory.get(fileA.key)!
+    expect(history.snapshots.get(history.rev)).toBe(after)
   })
 })
 

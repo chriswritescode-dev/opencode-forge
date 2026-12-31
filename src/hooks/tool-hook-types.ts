@@ -2,6 +2,7 @@ export interface ToolBeforeInput {
   tool: string
   sessionID: string
   callID: string
+  messageID?: string
 }
 
 export type ToolArgs = {

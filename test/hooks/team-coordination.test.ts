@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from 'fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { Session, SessionMessage, SessionStatus } from '../../src/client/port'
 import { FORGE_EVENT_TYPES } from '../../src/host/v2-events'
@@ -21,8 +21,10 @@ import {
   markTeamContextSeeded,
   postNote,
   readTeamBoard,
+  releaseSessionReservations,
   resetTeamBoard,
 } from '../../src/services/team-board'
+import { processShared } from '../../src/utils/process-shared'
 import { createFakeForgeClient } from '../helpers/fake-client'
 import { createMockLogger } from '../helpers/logger'
 
@@ -61,6 +63,7 @@ describe('team coordination', () => {
     statusImpl?: () => Promise<SessionStatus>
     createdAt?: Record<string, number>
     getSessionDirectory?: (sessionID: string) => Promise<string | null>
+    readSnapshot?: (filePath: string) => Promise<string | undefined>
     extraSessions?: Session[]
     messages?: Record<string, SessionMessage[]>
   } = {}) {
@@ -86,15 +89,51 @@ describe('team coordination', () => {
     const { client } = createFakeForgeClient({ session: { get, status, messages } })
     const logger = createMockLogger()
     const getSessionDirectory = options.getSessionDirectory ?? (async () => directory)
-    return { deps: { client, logger, getSessionDirectory }, get, status, messages, logger }
+    const deps = {
+      client,
+      logger,
+      getSessionDirectory,
+      ...(options.readSnapshot !== undefined ? { readSnapshot: options.readSnapshot } : {}),
+    }
+    return { deps, get, status, messages, logger }
   }
 
-  function input(tool: string, sessionID: string, args: ToolArgs, callID = 'call_1') {
-    return { tool, sessionID, callID }
+  function input(
+    tool: string,
+    sessionID: string,
+    args: ToolArgs,
+    callID = 'call_1',
+    messageID?: string,
+  ) {
+    return messageID === undefined
+      ? { tool, sessionID, callID }
+      : { tool, sessionID, callID, messageID }
   }
 
   function afterInput(tool: string, sessionID: string, args: ToolArgs, callID = 'call_1') {
     return { tool, sessionID, callID, args }
+  }
+
+  function writeWorkspaceFile(rel: string, content: string | Buffer) {
+    const full = join(directory, rel)
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, content)
+  }
+
+  function createReadSnapshotSpy() {
+    return vi.fn(async (filePath: string) => {
+      try {
+        return readFileSync(filePath, 'utf8')
+      } catch {
+        return undefined
+      }
+    })
+  }
+
+  function boardStore() {
+    return processShared('team-board.v8', () => {
+      throw new Error('team board store missing')
+    })
   }
 
   test('a root session edit without a team does nothing', async () => {
@@ -121,6 +160,58 @@ describe('team coordination', () => {
     await expect(
       beforeHook(input('edit', ROOT, { path: 'src/a.ts' }, 'call_root'), { args: { path: 'src/a.ts' } }),
     ).resolves.toBeUndefined()
+  })
+
+  test('a root edit concurrent with a child first read before any team exists never seeds post-edit baseline bytes', async () => {
+    let snapshotCalls = 0
+    let runRootEdit: (() => Promise<void>) | null = null
+    const readSnapshot = vi.fn(async (filePath: string) => {
+      snapshotCalls += 1
+      if (snapshotCalls === 1 && runRootEdit !== null) {
+        await runRootEdit()
+      }
+      try {
+        return readFileSync(filePath, 'utf8')
+      } catch {
+        return undefined
+      }
+    })
+    const { deps } = createDeps({ readSnapshot })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('src/a.ts', 'one\ntwo\n')
+
+    runRootEdit = async () => {
+      await beforeHook(input('edit', ROOT, { path: 'src/a.ts' }, 'edit_root'), {
+        args: { path: 'src/a.ts' },
+      })
+      writeWorkspaceFile('src/a.ts', 'one\nROOT\n')
+      await afterHook(afterInput('edit', ROOT, { path: 'src/a.ts' }, 'edit_root'))
+    }
+
+    await beforeHook(input('read', B, { path: 'src/a.ts' }, 'read_b'), {
+      args: { path: 'src/a.ts' },
+    })
+    await afterHook(afterInput('read', B, { path: 'src/a.ts' }, 'read_b'))
+
+    const team = boardStore().teams.get(ROOT)!
+    const key = [...(team.reads.get(B)?.keys() ?? [])][0]
+    expect(key).toBeDefined()
+    expect(team.baselineSnapshots.get(key!)).toBeUndefined()
+    expect(team.fileHistory.get(key!)?.rev).toBe(1)
+    expect(team.fileHistory.get(key!)?.snapshots.size).toBe(0)
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+
+    resetTeamBoard()
+    writeWorkspaceFile('src/a.ts', 'one\nsolo\n')
+    await beforeHook(input('edit', ROOT, { path: 'src/a.ts' }, 'edit_root_solo'), {
+      args: { path: 'src/a.ts' },
+    })
+    writeWorkspaceFile('src/a.ts', 'one\nSOLO\n')
+    await afterHook(afterInput('edit', ROOT, { path: 'src/a.ts' }, 'edit_root_solo'))
+
+    expect(hasTeam(ROOT)).toBe(false)
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
   })
 
   test('a non-file tool is ignored by the before-hook', async () => {
@@ -178,7 +269,7 @@ describe('team coordination', () => {
     await expect(
       beforeHook(input('edit', B, { path: 'src/a.ts' }, 'call_b'), { args: { path: 'src/a.ts' } }),
     ).rejects.toThrow(
-      'Refusing to edit src/a.ts: edited by Alice since you last read it. Re-read the file (or the section you are editing) and retry — the file is not locked.',
+      'Refusing to edit src/a.ts: edited by Alice since you last read it. Re-read the file (or the section you are editing) and retry — the file is not locked. It is briefly reserved for you for 15s.',
     )
 
     await afterHook(afterInput('read', B, { path: 'src/a.ts' }, 'read_b'))
@@ -234,6 +325,7 @@ describe('team coordination', () => {
       ),
     ).resolves.toBeUndefined()
     await afterHook(afterInput('edit', A, { path: 'src/b.ts' }, 'call_a_b'))
+    releaseSessionReservations(ROOT, B)
     await expect(
       beforeHook(
         input('edit', A, { path: 'src/a.ts' }, 'call_a_a'),
@@ -708,5 +800,519 @@ describe('team coordination', () => {
     const board = readTeamBoard({ teamID: ROOT, isLive: () => false, kind: 'completed' })
     expect(board).toContain('Added workspace filtering.')
     expect(board).not.toContain('Files changed:')
+  })
+
+  test('a stale write refusal includes the exact sibling diff and a retry succeeds without re-reading', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('src/a.ts', 'one\ntwo\nthree\n')
+
+    await afterHook(afterInput('read', A, { path: 'src/a.ts' }, 'read_a'))
+    await beforeHook(input('edit', B, { path: 'src/a.ts' }, 'edit_b'), { args: { path: 'src/a.ts' } })
+    writeWorkspaceFile('src/a.ts', 'one\ntwo changed\nthree\n')
+    await afterHook(afterInput('edit', B, { path: 'src/a.ts' }, 'edit_b'))
+
+    let message = ''
+    try {
+      await beforeHook(
+        input('edit', A, { path: 'src/a.ts' }, 'edit_a'),
+        { args: { path: 'src/a.ts' } },
+      )
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err)
+    }
+    const expectedDiff = [
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,3 +1,3 @@',
+      ' one',
+      '-two',
+      '+two changed',
+      ' three',
+    ].join('\n')
+    expect(message).toContain('Refusing to edit src/a.ts: edited by Bob since you last read it.')
+    expect(message).toContain(`\`\`\`diff\n${expectedDiff}\n\`\`\``)
+    expect(message).toContain(
+      'Adjust your edit from the diff above and retry directly — no full re-read needed.',
+    )
+    expect(message).toContain('It is briefly reserved for you for 15s.')
+
+    await expect(
+      beforeHook(
+        input('edit', A, { path: 'src/a.ts' }, 'edit_a_retry'),
+        { args: { path: 'src/a.ts' } },
+      ),
+    ).resolves.toBeUndefined()
+    writeWorkspaceFile('src/a.ts', 'one\ntwo changed by A\nthree\n')
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'edit_a_retry'))
+  })
+
+  test('a post-rejection reservation blocks a sibling retry until the holder session goes idle', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('src/a.ts', 'one\ntwo\n')
+
+    await afterHook(afterInput('read', A, { path: 'src/a.ts' }, 'read_a'))
+    await beforeHook(input('edit', B, { path: 'src/a.ts' }, 'edit_b'), { args: { path: 'src/a.ts' } })
+    writeWorkspaceFile('src/a.ts', 'one\nTWO\n')
+    await afterHook(afterInput('edit', B, { path: 'src/a.ts' }, 'edit_b'))
+
+    await expect(
+      beforeHook(input('edit', A, { path: 'src/a.ts' }, 'edit_a'), { args: { path: 'src/a.ts' } }),
+    ).rejects.toThrow('Refusing to edit src/a.ts: edited by Bob')
+    await expect(
+      beforeHook(
+        input('edit', B, { path: 'src/a.ts' }, 'edit_b_retry'),
+        { args: { path: 'src/a.ts' } },
+      ),
+    ).rejects.toThrow(
+      /Refusing to edit src\/a\.ts: briefly reserved by Alice \(\d+s left\) while retrying after a conflict/,
+    )
+
+    await createTeamEventHook(deps)({
+      event: { type: FORGE_EVENT_TYPES.sessionIdle, properties: { sessionID: A } },
+    })
+
+    await expect(
+      beforeHook(
+        input('edit', B, { path: 'src/a.ts' }, 'edit_b_retry2'),
+        { args: { path: 'src/a.ts' } },
+      ),
+    ).resolves.toBeUndefined()
+  })
+
+  test('a binary file degrades without a diff while still getting a reservation', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('src/a.ts', Buffer.from([0x61, 0x00, 0x62]))
+
+    await afterHook(afterInput('read', A, { path: 'src/a.ts' }, 'read_a'))
+    await beforeHook(input('edit', B, { path: 'src/a.ts' }, 'edit_b'), { args: { path: 'src/a.ts' } })
+    writeWorkspaceFile('src/a.ts', Buffer.from([0x61, 0x00, 0x63]))
+    await afterHook(afterInput('edit', B, { path: 'src/a.ts' }, 'edit_b'))
+
+    let message = ''
+    try {
+      await beforeHook(
+        input('edit', A, { path: 'src/a.ts' }, 'edit_a'),
+        { args: { path: 'src/a.ts' } },
+      )
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err)
+    }
+    expect(message).toContain('Refusing to edit src/a.ts: edited by Bob since you last read it.')
+    expect(message).not.toContain('```diff')
+    expect(message).toContain('It is briefly reserved for you for 15s.')
+  })
+
+  test('uncontended edits perform zero snapshot reads after the initial read', async () => {
+    const readSnapshot = createReadSnapshotSpy()
+    const { deps } = createDeps({ readSnapshot })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('src/a.ts', 'a0\n')
+    writeWorkspaceFile('src/b.ts', 'b0\n')
+
+    await beforeHook(input('read', A, { path: 'src/a.ts' }, 'read_a'), {
+      args: { path: 'src/a.ts' },
+    })
+    await afterHook(afterInput('read', A, { path: 'src/a.ts' }, 'read_a'))
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+
+    for (let index = 0; index < 5; index += 1) {
+      const callID = `edit_a_${index}`
+      await beforeHook(input('edit', A, { path: 'src/a.ts' }, callID), {
+        args: { path: 'src/a.ts' },
+      })
+      writeWorkspaceFile('src/a.ts', `a${index + 1}\n`)
+      await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, callID))
+    }
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+
+    await beforeHook(input('read', B, { path: 'src/b.ts' }, 'read_b'), {
+      args: { path: 'src/b.ts' },
+    })
+    await afterHook(afterInput('read', B, { path: 'src/b.ts' }, 'read_b'))
+    expect(readSnapshot).toHaveBeenCalledTimes(2)
+
+    for (let index = 0; index < 3; index += 1) {
+      const callID = `edit_b_${index}`
+      await beforeHook(input('edit', B, { path: 'src/b.ts' }, callID), {
+        args: { path: 'src/b.ts' },
+      })
+      writeWorkspaceFile('src/b.ts', `b${index + 1}\n`)
+      await afterHook(afterInput('edit', B, { path: 'src/b.ts' }, callID))
+    }
+    expect(readSnapshot).toHaveBeenCalledTimes(2)
+  })
+
+  test('stale conflicts read disk lazily once and cache the conflict snapshot for retries', async () => {
+    const readSnapshot = createReadSnapshotSpy()
+    const { deps } = createDeps({ readSnapshot })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('shared.ts', 'one\ntwo\nthree\n')
+
+    await beforeHook(input('read', A, { path: 'shared.ts' }, 'read_a'), {
+      args: { path: 'shared.ts' },
+    })
+    await afterHook(afterInput('read', A, { path: 'shared.ts' }, 'read_a'))
+    await beforeHook(input('read', B, { path: 'shared.ts' }, 'read_b'), {
+      args: { path: 'shared.ts' },
+    })
+    await afterHook(afterInput('read', B, { path: 'shared.ts' }, 'read_b'))
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+
+    await beforeHook(input('edit', B, { path: 'shared.ts' }, 'edit_b'), {
+      args: { path: 'shared.ts' },
+    })
+    writeWorkspaceFile('shared.ts', 'one\ntwo changed by B\nthree\n')
+    await afterHook(afterInput('edit', B, { path: 'shared.ts' }, 'edit_b'))
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+
+    let firstMessage = ''
+    try {
+      await beforeHook(input('edit', A, { path: 'shared.ts' }, 'edit_a'), {
+        args: { path: 'shared.ts' },
+      })
+    } catch (err) {
+      firstMessage = err instanceof Error ? err.message : String(err)
+    }
+    const firstDiff = [
+      '--- a/shared.ts',
+      '+++ b/shared.ts',
+      '@@ -1,3 +1,3 @@',
+      ' one',
+      '-two',
+      '+two changed by B',
+      ' three',
+    ].join('\n')
+    expect(firstMessage).toContain('Refusing to edit shared.ts: edited by Bob since you last read it.')
+    expect(firstMessage).toContain(`\`\`\`diff\n${firstDiff}\n\`\`\``)
+    expect(firstMessage).toContain(
+      'Adjust your edit from the diff above and retry directly — no full re-read needed.',
+    )
+    expect(firstMessage).toContain('It is briefly reserved for you for 15s.')
+    expect(readSnapshot).toHaveBeenCalledTimes(2)
+
+    await expect(
+      beforeHook(input('edit', A, { path: 'shared.ts' }, 'edit_a_retry'), {
+        args: { path: 'shared.ts' },
+      }),
+    ).resolves.toBeUndefined()
+    expect(readSnapshot).toHaveBeenCalledTimes(2)
+    writeWorkspaceFile('shared.ts', 'one\ntwo changed by A\nthree\n')
+    await afterHook(afterInput('edit', A, { path: 'shared.ts' }, 'edit_a_retry'))
+    expect(readSnapshot).toHaveBeenCalledTimes(2)
+
+    let secondMessage = ''
+    try {
+      await beforeHook(input('edit', B, { path: 'shared.ts' }, 'edit_b_stale'), {
+        args: { path: 'shared.ts' },
+      })
+    } catch (err) {
+      secondMessage = err instanceof Error ? err.message : String(err)
+    }
+    const secondDiff = [
+      '--- a/shared.ts',
+      '+++ b/shared.ts',
+      '@@ -1,3 +1,3 @@',
+      ' one',
+      '-two changed by B',
+      '+two changed by A',
+      ' three',
+    ].join('\n')
+    expect(secondMessage).toContain(
+      'Refusing to edit shared.ts: edited by Alice since you last read it.',
+    )
+    expect(secondMessage).toContain(`\`\`\`diff\n${secondDiff}\n\`\`\``)
+    expect(readSnapshot).toHaveBeenCalledTimes(3)
+  })
+
+  test('an orchestrator edit captures the pre-edit snapshot for a child that just edited', async () => {
+    const readSnapshot = createReadSnapshotSpy()
+    const { deps } = createDeps({ readSnapshot })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('x.ts', 'one\ntwo\n')
+
+    await beforeHook(input('edit', A, { path: 'x.ts' }, 'edit_a'), { args: { path: 'x.ts' } })
+    writeWorkspaceFile('x.ts', 'one\nby A\n')
+    await afterHook(afterInput('edit', A, { path: 'x.ts' }, 'edit_a'))
+    expect(readSnapshot).toHaveBeenCalledTimes(0)
+
+    await beforeHook(input('edit', ROOT, { path: 'x.ts' }, 'edit_root'), {
+      args: { path: 'x.ts' },
+    })
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+    writeWorkspaceFile('x.ts', 'one\nby root\n')
+    await afterHook(afterInput('edit', ROOT, { path: 'x.ts' }, 'edit_root'))
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+
+    let message = ''
+    try {
+      await beforeHook(input('edit', A, { path: 'x.ts' }, 'edit_a_stale'), {
+        args: { path: 'x.ts' },
+      })
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err)
+    }
+    const expectedDiff = [
+      '--- a/x.ts',
+      '+++ b/x.ts',
+      '@@ -1,2 +1,2 @@',
+      ' one',
+      '-by A',
+      '+by root',
+    ].join('\n')
+    expect(message).toContain('Refusing to edit x.ts: edited by orchestrator since you last read it.')
+    expect(message).toContain(`\`\`\`diff\n${expectedDiff}\n\`\`\``)
+    expect(readSnapshot).toHaveBeenCalledTimes(2)
+  })
+
+  test('a conflict against an already cached revision performs zero extra snapshot reads', async () => {
+    const C = 'ses_c'
+    const readSnapshot = createReadSnapshotSpy()
+    const { deps } = createDeps({
+      readSnapshot,
+      extraSessions: [sessionInfo(directory, C, { title: 'Carol', parentID: ROOT })],
+    })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('shared.ts', 'one\ntwo\nthree\n')
+
+    await beforeHook(input('read', A, { path: 'shared.ts' }, 'read_a'), {
+      args: { path: 'shared.ts' },
+    })
+    await afterHook(afterInput('read', A, { path: 'shared.ts' }, 'read_a'))
+    await beforeHook(input('read', B, { path: 'shared.ts' }, 'read_b'), {
+      args: { path: 'shared.ts' },
+    })
+    await afterHook(afterInput('read', B, { path: 'shared.ts' }, 'read_b'))
+    await beforeHook(input('read', C, { path: 'shared.ts' }, 'read_c'), {
+      args: { path: 'shared.ts' },
+    })
+    await afterHook(afterInput('read', C, { path: 'shared.ts' }, 'read_c'))
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+
+    await beforeHook(input('edit', B, { path: 'shared.ts' }, 'edit_b'), {
+      args: { path: 'shared.ts' },
+    })
+    writeWorkspaceFile('shared.ts', 'one\ntwo changed by B\nthree\n')
+    await afterHook(afterInput('edit', B, { path: 'shared.ts' }, 'edit_b'))
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+
+    await expect(
+      beforeHook(input('edit', A, { path: 'shared.ts' }, 'edit_a'), {
+        args: { path: 'shared.ts' },
+      }),
+    ).rejects.toThrow('Refusing to edit shared.ts: edited by Bob')
+    expect(readSnapshot).toHaveBeenCalledTimes(2)
+    releaseSessionReservations(ROOT, A)
+
+    let message = ''
+    try {
+      await beforeHook(input('edit', C, { path: 'shared.ts' }, 'edit_c'), {
+        args: { path: 'shared.ts' },
+      })
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err)
+    }
+    const expectedDiff = [
+      '--- a/shared.ts',
+      '+++ b/shared.ts',
+      '@@ -1,3 +1,3 @@',
+      ' one',
+      '-two',
+      '+two changed by B',
+      ' three',
+    ].join('\n')
+    expect(message).toContain('Refusing to edit shared.ts: edited by Bob since you last read it.')
+    expect(message).toContain(`\`\`\`diff\n${expectedDiff}\n\`\`\``)
+    expect(readSnapshot).toHaveBeenCalledTimes(2)
+  })
+
+  test('a revision bump during a stale-diff snapshot read does not corrupt the new snapshot', async () => {
+    let snapshotCalls = 0
+    let runSiblingEdit: (() => Promise<void>) | null = null
+    const readSnapshot = vi.fn(async (filePath: string) => {
+      snapshotCalls += 1
+      if (snapshotCalls === 2 && runSiblingEdit !== null) {
+        await runSiblingEdit()
+        return 'one\ntwo changed by B\nthree\n'
+      }
+      try {
+        return readFileSync(filePath, 'utf8')
+      } catch {
+        return undefined
+      }
+    })
+    const { deps } = createDeps({ readSnapshot })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    runSiblingEdit = async () => {
+      await beforeHook(input('edit', B, { path: 'shared.ts' }, 'edit_b2'), {
+        args: { path: 'shared.ts' },
+      })
+      writeWorkspaceFile('shared.ts', 'one\ntwo changed twice\nthree\n')
+      await afterHook(afterInput('edit', B, { path: 'shared.ts' }, 'edit_b2'))
+    }
+    writeWorkspaceFile('shared.ts', 'one\ntwo\nthree\n')
+
+    await beforeHook(input('read', A, { path: 'shared.ts' }, 'read_a'), {
+      args: { path: 'shared.ts' },
+    })
+    await afterHook(afterInput('read', A, { path: 'shared.ts' }, 'read_a'))
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+
+    await beforeHook(input('edit', B, { path: 'shared.ts' }, 'edit_b'), {
+      args: { path: 'shared.ts' },
+    })
+    writeWorkspaceFile('shared.ts', 'one\ntwo changed by B\nthree\n')
+    await afterHook(afterInput('edit', B, { path: 'shared.ts' }, 'edit_b'))
+    expect(readSnapshot).toHaveBeenCalledTimes(1)
+
+    let message = ''
+    try {
+      await beforeHook(input('edit', A, { path: 'shared.ts' }, 'edit_a'), {
+        args: { path: 'shared.ts' },
+      })
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err)
+    }
+    expect(message).toContain('Refusing to edit shared.ts: edited by Bob since you last read it.')
+    expect(message).not.toContain('```diff')
+    expect(message).toContain('It is briefly reserved for you for 15s.')
+    expect(readSnapshot).toHaveBeenCalledTimes(2)
+
+    const team = boardStore().teams.get(ROOT)!
+    const key = [...(team.reads.get(A)?.keys() ?? [])][0]
+    expect(key).toBeDefined()
+    const history = team.fileHistory.get(key!)!
+    expect(history.rev).toBe(2)
+    expect(history.snapshots.get(2)).toBeUndefined()
+    expect(history.snapshots.get(1)).toBeUndefined()
+    expect(team.reads.get(A)?.get(key!)?.readRev).toBe(0)
+  })
+
+  test('parallel edits from the same session all reject stale reads within one messageID', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('src/a.ts', 'one\ntwo\nthree\n')
+
+    await beforeHook(input('read', A, { path: 'src/a.ts' }, 'read_a'), {
+      args: { path: 'src/a.ts' },
+    })
+    await afterHook(afterInput('read', A, { path: 'src/a.ts' }, 'read_a'))
+    await beforeHook(input('edit', B, { path: 'src/a.ts' }, 'edit_b'), {
+      args: { path: 'src/a.ts' },
+    })
+    writeWorkspaceFile('src/a.ts', 'one\ntwo changed by B\nthree\n')
+    await afterHook(afterInput('edit', B, { path: 'src/a.ts' }, 'edit_b'))
+
+    const sameTurn = await Promise.allSettled([
+      beforeHook(input('edit', A, { path: 'src/a.ts' }, 'edit_a_1', 'msg_same'), {
+        args: { path: 'src/a.ts' },
+      }),
+      beforeHook(input('edit', A, { path: 'src/a.ts' }, 'edit_a_2', 'msg_same'), {
+        args: { path: 'src/a.ts' },
+      }),
+    ])
+    expect(sameTurn.map((result) => result.status)).toEqual(['rejected', 'rejected'])
+    for (const result of sameTurn) {
+      if (result.status === 'rejected') {
+        expect(String(result.reason)).toContain(
+          'Refusing to edit src/a.ts: edited by Bob since you last read it.',
+        )
+      }
+    }
+
+    await expect(
+      beforeHook(input('edit', A, { path: 'src/a.ts' }, 'edit_a_retry', 'msg_next'), {
+        args: { path: 'src/a.ts' },
+      }),
+    ).resolves.toBeUndefined()
+    writeWorkspaceFile('src/a.ts', 'one\ntwo changed by A\nthree\n')
+    await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'edit_a_retry'))
+  })
+
+  test('parallel edits with no messageID both reject a stale read', async () => {
+    const { deps } = createDeps()
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('src/a.ts', 'one\ntwo\nthree\n')
+
+    await beforeHook(input('read', A, { path: 'src/a.ts' }, 'read_a'), {
+      args: { path: 'src/a.ts' },
+    })
+    await afterHook(afterInput('read', A, { path: 'src/a.ts' }, 'read_a'))
+    await beforeHook(input('edit', B, { path: 'src/a.ts' }, 'edit_b'), {
+      args: { path: 'src/a.ts' },
+    })
+    writeWorkspaceFile('src/a.ts', 'one\ntwo changed by B\nthree\n')
+    await afterHook(afterInput('edit', B, { path: 'src/a.ts' }, 'edit_b'))
+
+    const results = await Promise.allSettled([
+      beforeHook(input('edit', A, { path: 'src/a.ts' }, 'edit_a_1'), {
+        args: { path: 'src/a.ts' },
+      }),
+      beforeHook(input('edit', A, { path: 'src/a.ts' }, 'edit_a_2'), {
+        args: { path: 'src/a.ts' },
+      }),
+    ])
+    expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected'])
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        expect(String(result.reason)).toContain(
+          'Refusing to edit src/a.ts: edited by Bob since you last read it.',
+        )
+      }
+    }
+  })
+
+  test('a concurrent edit during a read does not store post-edit bytes under rev 0', async () => {
+    let snapshotCalls = 0
+    let runConcurrentEdit: (() => Promise<void>) | null = null
+    const readSnapshot = vi.fn(async (filePath: string) => {
+      snapshotCalls += 1
+      if (snapshotCalls === 1 && runConcurrentEdit !== null) {
+        await runConcurrentEdit()
+      }
+      try {
+        return readFileSync(filePath, 'utf8')
+      } catch {
+        return undefined
+      }
+    })
+    const { deps } = createDeps({ readSnapshot })
+    const beforeHook = createTeamToolBeforeHook(deps)
+    const afterHook = createTeamToolAfterHook(deps)
+    writeWorkspaceFile('src/a.ts', 'one\ntwo\n')
+
+    runConcurrentEdit = async () => {
+      await beforeHook(input('edit', A, { path: 'src/a.ts' }, 'edit_a'), {
+        args: { path: 'src/a.ts' },
+      })
+      writeWorkspaceFile('src/a.ts', 'one\nTWO\n')
+      await afterHook(afterInput('edit', A, { path: 'src/a.ts' }, 'edit_a'))
+    }
+
+    await beforeHook(input('read', B, { path: 'src/a.ts' }, 'read_b'), {
+      args: { path: 'src/a.ts' },
+    })
+    await afterHook(afterInput('read', B, { path: 'src/a.ts' }, 'read_b'))
+
+    const team = boardStore().teams.get(ROOT)!
+    const key = [...(team.reads.get(B)?.keys() ?? [])][0]
+    expect(key).toBeDefined()
+    const history = team.fileHistory.get(key!)!
+    expect(history.rev).toBe(1)
+    expect(history.snapshots.get(0)).toBeUndefined()
+    expect(team.baselineSnapshots.get(key!)).toBeUndefined()
+    expect(team.reads.get(B)?.get(key!)?.readRev).toBe(0)
   })
 })

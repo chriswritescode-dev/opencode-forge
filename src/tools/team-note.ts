@@ -1,5 +1,6 @@
 import { tool, type ToolDefinition } from './tool'
 import type { ToolContext } from './types'
+import { formatLoopCheckQueueStatus, getLoopCheckQueueStatus } from '../loop/check-queue'
 import {
   TEAM_ENTRY_DETAILS_MAX_LENGTH,
   TEAM_ENTRY_KINDS,
@@ -59,7 +60,7 @@ export function createTeamReadTool(ctx: ToolContext): ToolDefinition {
         return 'Could not resolve this session, so the team board could not be read.'
       }
       const isLive = await resolveTeamLiveness(ctx.client).catch(() => () => false)
-      return readTeamBoard({
+      const board = readTeamBoard({
         teamID: teamIdFor(member),
         isLive,
         readerSessionID: context.sessionID,
@@ -71,6 +72,12 @@ export function createTeamReadTool(ctx: ToolContext): ToolDefinition {
         includeDetails: args.includeDetails,
         limit: args.limit,
       })
+      if (args.id !== undefined || args.ids !== undefined) return board
+      const activeLoop = await ctx.resolveActiveLoopForSession(context.sessionID).catch(() => null)
+      if (!activeLoop?.active) return board
+      const queueStatus = getLoopCheckQueueStatus(ctx.projectId, activeLoop.loopName)
+      if (queueStatus === null) return board
+      return `${board}\n\n${formatLoopCheckQueueStatus(queueStatus)}`
     },
   })
 }

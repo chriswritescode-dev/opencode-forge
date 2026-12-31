@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'vitest'
 import {
   diffAmendmentSnapshots,
+  formatUnifiedDiff,
   summarizeAmendmentSnapshots,
 } from '../../src/utils/amendment-diff'
 
@@ -199,5 +200,78 @@ describe('summarizeAmendmentSnapshots', () => {
 
   test('is zeroed for malformed input', () => {
     expect(summarizeAmendmentSnapshots('oops', 'oops')).toEqual({ added: 0, removed: 0, modified: 0 })
+  })
+})
+
+describe('formatUnifiedDiff', () => {
+  test('returns null when the texts are identical', () => {
+    expect(formatUnifiedDiff('same\ntext', 'same\ntext')).toBeNull()
+  })
+
+  test('produces standard hunks with exact 1-based line numbers and context', () => {
+    const before = Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join('\n')
+    const afterLines = before.split('\n')
+    afterLines[4] = 'line five'
+    const result = formatUnifiedDiff(before, afterLines.join('\n'), { filePath: 'src/a.ts' })
+
+    expect(result).toEqual({
+      diff: [
+        '--- a/src/a.ts',
+        '+++ b/src/a.ts',
+        '@@ -2,7 +2,7 @@',
+        ' line 2',
+        ' line 3',
+        ' line 4',
+        '-line 5',
+        '+line five',
+        ' line 6',
+        ' line 7',
+        ' line 8',
+      ].join('\n'),
+      truncated: false,
+    })
+  })
+
+  test('splits separate changes into hunks with exact line numbers', () => {
+    const before = Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join('\n')
+    const afterLines = before.split('\n')
+    afterLines[1] = 'line two'
+    afterLines[10] = 'line eleven'
+    const result = formatUnifiedDiff(before, afterLines.join('\n'), { filePath: 'src/a.ts' })
+
+    expect(result?.diff).toBe(
+      [
+        '--- a/src/a.ts',
+        '+++ b/src/a.ts',
+        '@@ -1,5 +1,5 @@',
+        ' line 1',
+        '-line 2',
+        '+line two',
+        ' line 3',
+        ' line 4',
+        ' line 5',
+        '@@ -8,5 +8,5 @@',
+        ' line 8',
+        ' line 9',
+        ' line 10',
+        '-line 11',
+        '+line eleven',
+        ' line 12',
+      ].join('\n'),
+    )
+  })
+
+  test('truncates cleanly on a line boundary at maxChars with truncated true', () => {
+    const before = Array.from({ length: 300 }, (_, index) => `old line ${index}`).join('\n')
+    const after = Array.from({ length: 300 }, (_, index) => `new line ${index}`).join('\n')
+    const result = formatUnifiedDiff(before, after, { filePath: 'src/a.ts', maxChars: 120 })
+
+    expect(result?.truncated).toBe(true)
+    expect(result?.diff.endsWith('\n... (diff truncated)')).toBe(true)
+    expect((result?.diff.length ?? 0) <= 120).toBe(true)
+    const lines = result?.diff.split('\n') ?? []
+    expect(lines[0]).toBe('--- a/src/a.ts')
+    expect(lines[1]).toBe('+++ b/src/a.ts')
+    expect(lines.at(-1)).toBe('... (diff truncated)')
   })
 })

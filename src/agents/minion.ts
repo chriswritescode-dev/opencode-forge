@@ -1,6 +1,7 @@
 import type { AgentDefinition } from './types'
 import { loadPrompt } from '../prompts/loader'
 import {
+  LOOP_CHECK_TOOL_NAME,
   LOOP_ONLY_STRUCTURAL_DENY_PERMISSIONS,
   LOOP_PHASE_TOOL_NAMES,
   SHARED_STRUCTURAL_DENY_PERMISSIONS,
@@ -10,6 +11,7 @@ const MINION_TOOL_EXCLUDES = [
   ...SHARED_STRUCTURAL_DENY_PERMISSIONS,
   ...LOOP_ONLY_STRUCTURAL_DENY_PERMISSIONS,
   ...LOOP_PHASE_TOOL_NAMES,
+  LOOP_CHECK_TOOL_NAME,
   'task',
 ]
 

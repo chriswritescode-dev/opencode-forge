@@ -107,7 +107,10 @@ function line(kind: AmendmentDiffLine['kind'], text: string): AmendmentDiffLine 
 }
 
 function splitLines(content: string): string[] {
-  return content.length === 0 ? [] : content.split('\n')
+  if (content.length === 0) return []
+  const lines = content.split('\n')
+  if (content.endsWith('\n')) lines.pop()
+  return lines
 }
 
 function lcsDiff(before: string[], after: string[]): AmendmentDiffLine[] {
@@ -181,7 +184,7 @@ function collapseContext(lines: AmendmentDiffLine[]): AmendmentDiffLine[] {
   return out
 }
 
-function diffContent(beforeText: string, afterText: string): AmendmentDiffLine[] {
+function fullDiffLines(beforeText: string, afterText: string): AmendmentDiffLine[] {
   if (beforeText === afterText) return []
   const before = splitLines(beforeText)
   const after = splitLines(afterText)
@@ -204,11 +207,88 @@ function diffContent(beforeText: string, afterText: string): AmendmentDiffLine[]
       ]
     : lcsDiff(middleBefore, middleAfter)
 
-  return collapseContext([
+  return [
     ...before.slice(0, start).map(text => line('context', text)),
     ...middle,
     ...before.slice(endBefore).map(text => line('context', text)),
-  ])
+  ]
+}
+
+function diffContent(beforeText: string, afterText: string): AmendmentDiffLine[] {
+  return collapseContext(fullDiffLines(beforeText, afterText))
+}
+
+export interface UnifiedDiffResult {
+  diff: string
+  truncated: boolean
+}
+
+const DEFAULT_MAX_DIFF_CHARS = 4000
+
+const DIFF_TRUNCATED_SUFFIX = '\n... (diff truncated)'
+
+function truncateUnifiedDiff(diff: string, maxChars: number): string {
+  const budget = Math.max(0, maxChars - DIFF_TRUNCATED_SUFFIX.length)
+  let cut = diff.slice(0, budget)
+  const lastNewline = cut.lastIndexOf('\n')
+  if (lastNewline > 0) cut = cut.slice(0, lastNewline)
+  return `${cut}${DIFF_TRUNCATED_SUFFIX}`
+}
+
+export function formatUnifiedDiff(
+  beforeText: string,
+  afterText: string,
+  options?: { filePath?: string; maxChars?: number },
+): UnifiedDiffResult | null {
+  if (beforeText === afterText) return null
+  const ops = fullDiffLines(beforeText, afterText)
+  const changeIndexes: number[] = []
+  for (let index = 0; index < ops.length; index += 1) {
+    if (ops[index].kind !== 'context') changeIndexes.push(index)
+  }
+  if (changeIndexes.length === 0) return null
+  const oldBefore = new Uint32Array(ops.length + 1)
+  const newBefore = new Uint32Array(ops.length + 1)
+  for (let index = 0; index < ops.length; index += 1) {
+    oldBefore[index + 1] = oldBefore[index] + (ops[index].kind === 'add' ? 0 : 1)
+    newBefore[index + 1] = newBefore[index] + (ops[index].kind === 'remove' ? 0 : 1)
+  }
+  const hunks: Array<{ start: number; end: number }> = []
+  let current: { start: number; end: number } | null = null
+  for (const changeIndex of changeIndexes) {
+    const start = Math.max(0, changeIndex - CONTEXT_LINES)
+    const end = Math.min(ops.length - 1, changeIndex + CONTEXT_LINES)
+    if (current === null || start > current.end + 1) {
+      if (current !== null) hunks.push(current)
+      current = { start, end }
+    } else {
+      current.end = Math.max(current.end, end)
+    }
+  }
+  if (current !== null) hunks.push(current)
+  const fileLabel = options?.filePath ?? 'file'
+  const lines: string[] = [`--- a/${fileLabel}`, `+++ b/${fileLabel}`]
+  for (const hunk of hunks) {
+    const slice = ops.slice(hunk.start, hunk.end + 1)
+    let oldCount = 0
+    let newCount = 0
+    for (const entry of slice) {
+      if (entry.kind !== 'add') oldCount += 1
+      if (entry.kind !== 'remove') newCount += 1
+    }
+    const oldStart = oldCount === 0 ? oldBefore[hunk.start] : oldBefore[hunk.start] + 1
+    const newStart = newCount === 0 ? newBefore[hunk.start] : newBefore[hunk.start] + 1
+    lines.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`)
+    for (const entry of slice) {
+      if (entry.kind === 'add') lines.push(`+${entry.text}`)
+      else if (entry.kind === 'remove') lines.push(`-${entry.text}`)
+      else lines.push(` ${entry.text}`)
+    }
+  }
+  const diff = lines.join('\n')
+  const maxChars = options?.maxChars ?? DEFAULT_MAX_DIFF_CHARS
+  if (diff.length <= maxChars) return { diff, truncated: false }
+  return { diff: truncateUnifiedDiff(diff, maxChars), truncated: true }
 }
 
 export function summarizeAmendmentSnapshots(beforeJson: string, afterJson: string): AmendmentChangeSummary {

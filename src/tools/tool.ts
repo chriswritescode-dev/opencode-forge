@@ -4,6 +4,8 @@ export interface ShellRunInput {
   command: string
   cwd: string
   timeoutMs: number
+  signal?: AbortSignal
+  background?: boolean
 }
 
 export interface ShellRunResult {

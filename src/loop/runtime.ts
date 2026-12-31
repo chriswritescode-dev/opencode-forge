@@ -27,7 +27,7 @@ import { resolveLoopPermissionOptionsForWorkspace } from '../utils/loop-permissi
 import { createLoopSessionWithWorkspace, deleteSessionBestEffort } from '../utils/loop-session'
 import { createAuditSession, promptAuditSession } from '../utils/audit-session'
 import { formatLoopSessionTitle, formatPostActionSessionTitle } from '../utils/session-titles'
-import { clearActiveToolCallsForSession, clearPromptPending, getActiveToolCalls, getPendingBackgroundWork, hasPendingBackgroundWork, isAwaitingBusy, isAwaitingBusyExpired, isPromptQueued, recordSuppressedIdle } from './idle-gate'
+import { clearActiveToolCallsForSession, clearPromptPending, getActiveToolCalls, getPendingBackgroundWork, hasPendingBackgroundWork, isAwaitingBusy, isAwaitingBusyExpired, isPromptQueued, recordSuppressedIdle, type PendingBackgroundWork } from './idle-gate'
 import {
   clearPromptInFlight,
   clearPromptInFlightBySession,
@@ -53,6 +53,7 @@ import {
 } from './code-graph'
 import { computeWorktreeState, listSnapshotChangedRanges } from '../utils/audit-snapshot'
 import { toWorktreeCwd, validateCheckClaims } from './checks'
+import { cancelLoopChecks, getPendingLoopCheckBackgroundWork, hasPendingLoopChecksForSession, listPendingLoopCheckLabels } from './check-queue'
 import { extractSectionFiles } from '../utils/plan-structure'
 import { clearStartInFlightForGeneration, isInterruptedStart } from './start-owner'
 
@@ -503,6 +504,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     let remaining: string[] | null = childSessions
     for (let round = 0; round < MAX_RETRIES; round++) {
       await abortChildSessions(state, remaining ?? [])
+      cancelLoopChecks(projectId, state.loopName)
       try {
         await client.session.abort({ sessionID: state.sessionId, directory: state.worktreeDir })
       } catch (err) {
@@ -626,6 +628,11 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         return { ok: false, error: `Wait for these subagent sessions to finish, then call the tool again: ${busyChildren.join(', ')}` }
       }
 
+      const pendingChecks = listPendingLoopCheckLabels(projectId, state.loopName)
+      if (pendingChecks.length > 0) {
+        return { ok: false, error: `Wait for these background loop-check runs to finish, then call the tool again: ${pendingChecks.join(', ')}` }
+      }
+
       const parsed = parseHandoffWriteInput(role, {
         loopName: state.loopName,
         sessionId: input.sessionId,
@@ -724,6 +731,10 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
       logger.log(`Loop: ${state.phase} turn ended without a handoff for ${loopName}; skipping the nudge because the session's background work will wake it`)
       return
     }
+    if (hasPendingLoopChecksForSession(state.sessionId)) {
+      logger.log(`Loop: ${state.phase} turn ended without a handoff for ${loopName}; skipping the nudge because queued loop-check results will wake it`)
+      return
+    }
 
     const owner = { sessionId: state.sessionId, phase: state.phase, iteration: state.iteration }
     const stored = handoffNudges.get(loopName)
@@ -765,6 +776,9 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     clearRetryTimeout(loopName)
     clearHandoffDeferTimer(loopName)
     handoffNudges.delete(loopName)
+    if (previousSessionId && previousSessionId !== newSessionId) {
+      cancelLoopChecks(projectId, loopName)
+    }
     loopService.registerLoopSession(newSessionId, loopName)
     sessionToLoop.set(newSessionId, loopName)
     if (previousSessionId) sessionToLoop.set(previousSessionId, loopName)
@@ -1119,6 +1133,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     clearRetryTimeout(loopName)
     clearProviderRefusalStateForLoop(loopName)
     pendingReviewStarts.delete(loopName)
+    cancelLoopChecks(projectId, loopName)
 
     clearHandoffDeferTimer(loopName)
     handoffNudges.delete(loopName)
@@ -1632,6 +1647,17 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     })
   }
 
+  const getCombinedPendingBackgroundWork = (sessionId: string): PendingBackgroundWork | null => {
+    const idleBackground = getPendingBackgroundWork(sessionId)
+    const checkBackground = getPendingLoopCheckBackgroundWork(sessionId)
+    if (!idleBackground) return checkBackground
+    if (!checkBackground) return idleBackground
+    return {
+      recordedAt: Math.max(idleBackground.recordedAt, checkBackground.recordedAt),
+      jobs: [...idleBackground.jobs, ...checkBackground.jobs],
+    }
+  }
+
   async function nudgeBackground(
     loopName: string,
     _state: LoopState,
@@ -1640,7 +1666,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     await withStateLock(loopName, async () => {
       const fresh = loopService.getActiveState(loopName)
       if (!fresh?.active) return
-      const pending = getPendingBackgroundWork(fresh.sessionId)
+      const pending = getCombinedPendingBackgroundWork(fresh.sessionId)
       if (!pending) return
       const role = handoffRoleForPhase(fresh.phase)
       if (!role) return
@@ -1680,7 +1706,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
     isProviderWaitPending: (loopName: string) => providerWaitLoops.has(loopName),
     resolveSessionLoopName,
     isPromptQueued,
-    getPendingBackgroundWork,
+    getPendingBackgroundWork: getCombinedPendingBackgroundWork,
     getActiveToolCalls,
   })
 
@@ -2750,6 +2776,8 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         if (state.status !== 'running') return { kind: 'ended', status: state.status }
         if (terminatingLoops.has(name) || pendingCodeGraphSnapshots.has(stateLockKey(name))) return { kind: 'in_transition' }
 
+        cancelLoopChecks(projectId, name)
+
         let childSessions: string[] = []
         try {
           childSessions = await findBusyChildSessions(state)
@@ -2772,6 +2800,7 @@ export function createLoop(deps: LoopRuntimeDeps): Loop {
         clearPromptInFlight(projectId, name)
 
         loopService.setStatus(name, 'paused')
+        cancelLoopChecks(projectId, name)
         logger.log(`Loop: paused loop=${name} session=${state.sessionId}`)
         return { kind: 'paused' }
       })

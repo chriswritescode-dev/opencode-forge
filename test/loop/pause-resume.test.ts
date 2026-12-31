@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest'
 import type { LoopState } from '../../src/loop/state'
 import { __resetLoopRuntimeSharedState, type Loop } from '../../src/loop/runtime'
+import { hasPendingLoopChecks, resetLoopCheckQueue, runOrQueueLoopCheck } from '../../src/loop/check-queue'
 import { __resetIdleGate } from '../../src/loop/idle-gate'
 import { __resetInFlightGuard } from '../../src/loop/in-flight-guard'
 import type { PluginConfig } from '../../src/types'
@@ -11,6 +12,14 @@ import { createFakeForgeClient } from '../helpers/fake-client'
 import { recordAuditorHandoff, recordCoderHandoff } from '../helpers/loop-handoff'
 
 const PROJECT_ID = 'test-project'
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
 
 const mockConfig: PluginConfig = {
   executionModel: 'test/model',
@@ -29,6 +38,7 @@ describe('loop pause and resume', () => {
   beforeEach(() => {
     testDb = createTestDb()
     db = testDb.db
+    resetLoopCheckQueue()
     __resetIdleGate()
     __resetInFlightGuard()
     __resetLoopRuntimeSharedState()
@@ -40,6 +50,7 @@ describe('loop pause and resume', () => {
       currentLoop = null
     }
     testDb.cleanup()
+    resetLoopCheckQueue()
     __resetIdleGate()
     __resetInFlightGuard()
     __resetLoopRuntimeSharedState()
@@ -306,6 +317,225 @@ describe('loop pause and resume', () => {
 
       await expect(loop.pause(state.loopName)).resolves.toEqual({ kind: 'paused' })
       expect(busy.size).toBe(0)
+    })
+
+    test('cancels a queued check before aborting the session when pausing during a foreground check', async () => {
+      const state = makeLoopState({ loopName: nextLoopName('pause-queued-check'), worktree: false })
+      const callerController = new AbortController()
+      const foregroundStarted = deferred<void>()
+      const queuedExecute = vi.fn(async () => 'queued result')
+      const delivered: string[] = []
+      const { client, calls } = createFakeForgeClient({
+        session: {
+          children: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 0))
+            return []
+          },
+          abort: async (params: { sessionID: string }) => {
+            if (params.sessionID === state.sessionId) callerController.abort()
+          },
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      loop.start({ state })
+      const deliver = async (resultText: string) => {
+        delivered.push(resultText)
+        await client.session.promptAsync({
+          sessionID: state.sessionId,
+          directory: state.worktreeDir,
+          parts: [{ type: 'text', text: resultText }],
+        })
+      }
+      const foreground = runOrQueueLoopCheck({
+        projectId: PROJECT_ID,
+        loopName: state.loopName,
+        sessionId: state.sessionId,
+        agentLabel: 'lead',
+        command: 'foreground-check',
+        cwd: '.',
+        timeoutMs: 1000,
+        signal: callerController.signal,
+        execute: async (signal) => {
+          foregroundStarted.resolve(undefined)
+          await new Promise<void>((resolve) => {
+            if (!signal || signal.aborted) resolve()
+            else signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+          return 'foreground result'
+        },
+        deliver,
+      })
+      await foregroundStarted.promise
+      await runOrQueueLoopCheck({
+        projectId: PROJECT_ID,
+        loopName: state.loopName,
+        sessionId: state.sessionId,
+        agentLabel: 'lead',
+        command: 'queued-check',
+        cwd: '.',
+        timeoutMs: 1000,
+        execute: queuedExecute,
+        deliver,
+      })
+
+      expect(hasPendingLoopChecks(PROJECT_ID, state.loopName)).toBe(true)
+
+      await expect(loop.pause(state.loopName)).resolves.toEqual({ kind: 'paused' })
+      await foreground
+
+      expect(queuedExecute).not.toHaveBeenCalled()
+      expect(delivered).toHaveLength(0)
+      expect(calls.filter((c) => c.method === 'session.promptAsync')).toHaveLength(0)
+      expect(hasPendingLoopChecks(PROJECT_ID, state.loopName)).toBe(false)
+    })
+
+    test('cancels an executing background check before abortLoopSessionTree when pausing', async () => {
+      const state = makeLoopState({ loopName: nextLoopName('pause-background-check'), worktree: false })
+      const foregroundFinish = deferred<string>()
+      const foregroundStarted = deferred<void>()
+      const backgroundStarted = deferred<void>()
+      const backgroundFinish = deferred<string>()
+      let backgroundSignal: AbortSignal | undefined
+      let backgroundAbortedBeforeAbort: boolean | null = null
+      const delivered: string[] = []
+      const { client, calls } = createFakeForgeClient({
+        session: {
+          children: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 0))
+            return []
+          },
+          abort: async (params: { sessionID: string }) => {
+            if (params.sessionID !== state.sessionId) return
+            backgroundAbortedBeforeAbort = backgroundSignal?.aborted ?? false
+            backgroundFinish.resolve('background result')
+            await new Promise((resolve) => setTimeout(resolve, 0))
+          },
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      loop.start({ state })
+      const deliver = async (resultText: string) => {
+        delivered.push(resultText)
+        await client.session.promptAsync({
+          sessionID: state.sessionId,
+          directory: state.worktreeDir,
+          parts: [{ type: 'text', text: resultText }],
+        })
+      }
+      const foreground = runOrQueueLoopCheck({
+        projectId: PROJECT_ID,
+        loopName: state.loopName,
+        sessionId: state.sessionId,
+        agentLabel: 'lead',
+        command: 'foreground-check',
+        cwd: '.',
+        timeoutMs: 1000,
+        execute: async () => {
+          foregroundStarted.resolve(undefined)
+          return await foregroundFinish.promise
+        },
+        deliver,
+      })
+      await foregroundStarted.promise
+      await runOrQueueLoopCheck({
+        projectId: PROJECT_ID,
+        loopName: state.loopName,
+        sessionId: state.sessionId,
+        agentLabel: 'lead',
+        command: 'background-check',
+        cwd: '.',
+        timeoutMs: 1000,
+        execute: async (signal) => {
+          backgroundSignal = signal
+          backgroundStarted.resolve(undefined)
+          return await backgroundFinish.promise
+        },
+        deliver,
+      })
+      foregroundFinish.resolve('foreground result')
+      await foreground
+      await backgroundStarted.promise
+
+      expect(hasPendingLoopChecks(PROJECT_ID, state.loopName)).toBe(true)
+
+      await expect(loop.pause(state.loopName)).resolves.toEqual({ kind: 'paused' })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+
+      expect(backgroundAbortedBeforeAbort).toBe(true)
+      expect(delivered).toHaveLength(0)
+      expect(calls.filter((c) => c.method === 'session.promptAsync')).toHaveLength(0)
+      expect(hasPendingLoopChecks(PROJECT_ID, state.loopName)).toBe(false)
+    })
+
+    test('cancels a check queued while finding busy child sessions before aborting the session', async () => {
+      const state = makeLoopState({ loopName: nextLoopName('pause-late-queued-check'), worktree: false })
+      const callerController = new AbortController()
+      const foregroundStarted = deferred<void>()
+      const queuedExecute = vi.fn(async () => 'queued result')
+      const delivered: string[] = []
+      let statusCalls = 0
+      const { client, calls } = createFakeForgeClient({
+        session: {
+          status: async () => {
+            statusCalls++
+            if (statusCalls === 1) {
+              void runOrQueueLoopCheck({
+                projectId: PROJECT_ID,
+                loopName: state.loopName,
+                sessionId: state.sessionId,
+                agentLabel: 'lead',
+                command: 'foreground-check',
+                cwd: '.',
+                timeoutMs: 1000,
+                signal: callerController.signal,
+                execute: async (signal) => {
+                  foregroundStarted.resolve(undefined)
+                  await new Promise<void>((resolve) => {
+                    if (!signal || signal.aborted) resolve()
+                    else signal.addEventListener('abort', () => resolve(), { once: true })
+                  })
+                  return 'foreground result'
+                },
+                deliver: async () => {},
+              })
+              await foregroundStarted.promise
+              await runOrQueueLoopCheck({
+                projectId: PROJECT_ID,
+                loopName: state.loopName,
+                sessionId: state.sessionId,
+                agentLabel: 'lead',
+                command: 'queued-check',
+                cwd: '.',
+                timeoutMs: 1000,
+                execute: queuedExecute,
+                deliver: async (resultText) => {
+                  delivered.push(resultText)
+                  await client.session.promptAsync({
+                    sessionID: state.sessionId,
+                    directory: state.worktreeDir,
+                    parts: [{ type: 'text', text: resultText }],
+                  })
+                },
+              })
+            }
+            return {}
+          },
+          children: async () => [],
+          abort: async (params: { sessionID: string }) => {
+            if (params.sessionID === state.sessionId) callerController.abort()
+          },
+        },
+      })
+      const { loop } = buildRuntime({ client })
+      loop.start({ state })
+
+      await expect(loop.pause(state.loopName)).resolves.toEqual({ kind: 'paused' })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+
+      expect(queuedExecute).not.toHaveBeenCalled()
+      expect(delivered).toHaveLength(0)
+      expect(calls.filter((c) => c.method === 'session.promptAsync')).toHaveLength(0)
+      expect(hasPendingLoopChecks(PROJECT_ID, state.loopName)).toBe(false)
     })
   })
 

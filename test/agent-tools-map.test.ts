@@ -81,14 +81,14 @@ describe('per-agent tools.exclude (regression guard)', () => {
     }
   })
 
-  test('loop-check is allowed for code-loop, lead-loop, auditor-loop, and minion only', () => {
+  test('loop-check is allowed for code-loop, lead-loop, and auditor-loop only', () => {
     const allowed = (role: keyof typeof agents, tool: string) =>
       !(agents[role].tools?.exclude ?? []).includes(tool)
 
     expect(allowed('code-loop', 'loop-check')).toBe(true)
     expect(allowed('lead-loop', 'loop-check')).toBe(true)
     expect(allowed('auditor-loop', 'loop-check')).toBe(true)
-    expect(allowed('minion', 'loop-check')).toBe(true)
+    expect(allowed('minion', 'loop-check')).toBe(false)
     expect(allowed('code', 'loop-check')).toBe(false)
     expect(allowed('architect', 'loop-check')).toBe(false)
     expect(allowed('auditor', 'loop-check')).toBe(false)

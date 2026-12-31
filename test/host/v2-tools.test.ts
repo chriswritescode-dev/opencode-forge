@@ -265,7 +265,10 @@ describe('createToolManifest', () => {
 describe('tool call runShell', () => {
   const input: ShellRunInput = { command: 'false | cat', cwd: '/project-a/pkg', timeoutMs: 50 }
 
-  async function runShell(execute: (input: unknown, context: Record<string, unknown>) => Promise<unknown>): Promise<ShellRunResult> {
+  async function runShell(
+    execute: (input: unknown, context: Record<string, unknown>) => Promise<unknown>,
+    options: { input?: ShellRunInput; progress?: (update: unknown) => Promise<void> } = {},
+  ): Promise<ShellRunResult> {
     const fake = createFakeV2Context({
       location: { directory: '/project-a' },
       session: { get: sessionAt('/project-a') },
@@ -276,12 +279,15 @@ describe('tool call runShell', () => {
       description: '',
       args: {},
       execute: async (_args, context) => {
-        result = await context.runShell(input)
+        result = await context.runShell(options.input ?? input)
         return ''
       },
     }
     unregisters.push(await registerForgeToolsV2(fake.ctx, Promise.resolve({ 'plan-read': planRead })))
-    await fake.tools.find((tool) => tool.name === 'plan-read')!.execute({}, callContext('ses_a'))
+    const toolContext = options.progress
+      ? { ...callContext('ses_a'), progress: options.progress }
+      : callContext('ses_a')
+    await fake.tools.find((tool) => tool.name === 'plan-read')!.execute({}, toolContext)
     return result!
   }
 
@@ -325,5 +331,38 @@ describe('tool call runShell', () => {
       throw new Error('Permission denied: shell')
     }
     await expect(runShell(refuse)).rejects.toThrow('Permission denied: shell')
+  })
+
+  test('suppresses host progress callbacks when running a background shell command', async () => {
+    const progress = vi.fn(async (_update: unknown) => {
+      throw new Error('Tool progress outside running call: call_v2')
+    })
+    const execute = async (_input: unknown, context: Record<string, unknown>) => {
+      await (context.progress as (update: unknown) => Promise<void>)({ shellID: 'sh_bg' })
+      return { output: { exitCode: 0, output: 'bg' } }
+    }
+
+    expect(await runShell(execute, {
+      input: { command: 'echo bg', cwd: '/project-a', timeoutMs: 50, background: true },
+      progress,
+    })).toEqual({ exitCode: 0, output: 'bg' })
+    expect(progress).not.toHaveBeenCalled()
+  })
+
+  test('ignores a throwing host progress callback on foreground shell runs', async () => {
+    const progress = vi.fn(async (_update: unknown) => {
+      throw new Error('Tool progress outside running call: call_v2')
+    })
+    const execute = async (_input: unknown, context: Record<string, unknown>) => {
+      await (context.progress as (update: unknown) => Promise<void>)({ shellID: 'sh_fg' })
+      return { output: { exitCode: 0, output: 'fg' } }
+    }
+
+    expect(await runShell(execute, {
+      input: { command: 'echo fg', cwd: '/project-a', timeoutMs: 50, background: false },
+      progress,
+    })).toEqual({ exitCode: 0, output: 'fg' })
+    expect(progress).toHaveBeenCalledTimes(1)
+    expect(progress).toHaveBeenCalledWith({ shellID: 'sh_fg' })
   })
 })
